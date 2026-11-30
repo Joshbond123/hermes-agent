@@ -8,7 +8,7 @@ This directory is copied into every sandbox at `/workspace/privacy` and re-appli
 | `identity.sh` | makes the machine's own identifiers generic for the current boot |
 | `browser.sh` | launches the browser through the layer with WebRTC and persistence removed |
 | `check.sh` | runs every probe and prints PASS/FAIL, exit 0 only when all pass |
-| `katzenpost.sh` | evaluates the Katzenpost mixnet; never routes traffic |
+| `katzenpost.sh` | installs and runs the Katzenpost client through Tor (messaging only), and reports what it cannot do |
 
 ## Path
 
@@ -54,10 +54,19 @@ Katzenpost is a mix network, not a tunnel. From the project's README
 (<https://github.com/katzenpost/katzenpost>): `kpclientd` is the client daemon, applications
 (`katzenqt`, `hushphone`) speak its own protocol, the public network is `namenlos`, and the project
 describes itself as "pre-alpha and has not been audited". There is no SOCKS or HTTP proxy
-interface, so it cannot carry the agent's web traffic. Its client traffic is UDP to a gateway,
-which the kill switch drops; opening that path would expose the machine's address to the gateway —
-a downgrade from the Tor chain. It is therefore a candidate for metadata-protected messaging only,
-and `katzenpost.sh probe` reports the capability matrix instead of pretending otherwise.
+interface, so it cannot carry the agent's web traffic.
+
+It does have an `[UpstreamProxy]` setting, and that is what makes it usable here. Measured on this
+sandbox: with `Type = "socks5"`, `Address = "127.0.0.1:9050"`, `kpclientd` 0.0.113 (installed from
+the official release, SHA256 checked against the published `SHA256SUMS`) reported
+`Connected to gateway haywood.` about five seconds after start, with the kill switch untouched and
+no UDP path opened. Without the upstream proxy it only listens: the gateway connection it wants is
+UDP, which the kill switch drops by design.
+
+So the honest verdict is: a metadata-protected *messaging* transport layered on Tor, reachable
+from this machine with no firewall exception, and not a general-purpose proxy, VPN, or Tor
+replacement. It is opt-in (`katzenpost.sh start|status|stop`) because it is pre-alpha and
+unaudited, and because nothing on this machine speaks its protocol yet.
 
 ## Limits, stated plainly
 
@@ -67,6 +76,10 @@ and `katzenpost.sh probe` reports the capability matrix instead of pretending ot
   machine-id, MAC, WebRTC, DNS, or IPv6 from a website's point of view, and that claim is tested
   by `check.sh`, not asserted.
 * Any process with root on the sandbox can read `identity.json` and undo the layer.
+* The identity rotates per container, not per request: two requests in the same boot share a
+  hostname and machine-id. `privacy.sh rotate` changes the exit circuit, not the machine.
+* A hardware identifier the runtime exposes to root (`/sys/class/dmi/id/*`) cannot be rewritten;
+  it is reported by `check.sh` and never sent anywhere unless an application does it.
 
 ## Recovery
 

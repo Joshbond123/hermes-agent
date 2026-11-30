@@ -14,6 +14,9 @@ set -uo pipefail
 STATE_DIR="${BT_PRIVACY_DIR:-/workspace/privacy}"
 IDENTITY="$STATE_DIR/identity.json"
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+# The kernel boot id is shared by every container on the host, so it cannot tell "same machine"
+# from "replacement machine". PID 1's start time can: a new container means a new identity.
+RUNTIME_ID="$BOOT_ID-$(stat -c %Y /proc/1 2>/dev/null || echo 0)"
 HOSTNAME_PREFIX="${BT_HOSTNAME_PREFIX:-sandbox}"
 # Measured on 2026-11-30: setting a new link address on eth0 stops egress for at least 60 s and
 # does not recover (gVisor keeps its own ARP/neighbour state). Off by default, opt-in per boot.
@@ -102,10 +105,10 @@ tunnel_ok() {
 }
 
 apply() {
-  local previous host machine mac_state="unchanged" old_mac="" refused="" host_ok=false mid_ok=false
+  local previous host machine mac_state="unchanged" old_mac="" live_mac="" refused="" host_ok=false mid_ok=false
   previous="$(cat "$IDENTITY" 2>/dev/null)"
 
-  if [ "$(json_get "$previous" boot_id)" = "$BOOT_ID" ] && [ -n "$(json_get "$previous" hostname)" ]; then
+  if [ "$(json_get "$previous" runtime_id)" = "$RUNTIME_ID" ] && [ -n "$(json_get "$previous" hostname)" ]; then
     host="$(json_get "$previous" hostname)"
     machine="$(json_get "$previous" machine_id)"
   else
@@ -120,6 +123,8 @@ apply() {
   set_timezone_utc || refused="$refused timezone"
   set_ipv6_off || refused="$refused ipv6"
 
+  live_mac="$(cat /sys/class/net/eth0/address 2>/dev/null)"
+  [ -n "$live_mac" ] || live_mac="$(ip -o link show eth0 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
   old_mac="$(json_get "$previous" mac)"
   case "$MAC_RANDOMIZE:$(cat /sys/class/net/eth0/address 2>/dev/null)" in
     0:*) mac_state="skipped: a link-address change breaks egress on this runtime (set BT_MAC_RANDOMIZE=1 to try)" ;;
@@ -150,9 +155,10 @@ apply() {
   cat > "$IDENTITY" <<EOF
 {
   "boot_id": "$BOOT_ID",
+  "runtime_id": "$RUNTIME_ID",
   "hostname": "$(hostname 2>/dev/null)",
   "machine_id": "$(cat /etc/machine-id 2>/dev/null)",
-  "mac": "${MAC_APPLIED:-$(json_get "$previous" mac)}",
+  "mac": "${MAC_APPLIED:-$live_mac}",
   "mac_state": "$mac_state",
   "timezone": "$(readlink -f /etc/localtime 2>/dev/null)",
   "locale": "${LANG:-C.UTF-8}",
