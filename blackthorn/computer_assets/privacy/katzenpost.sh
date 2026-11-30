@@ -22,6 +22,14 @@ API="https://api.github.com/repos/katzenpost/katzenpost/releases/latest"
 
 proxy() { set -a; . "$STATE_DIR/proxy.env" 2>/dev/null; set +a; }
 
+# The workspace survives a restart, /usr does not: the binary is unpacked here so the client is
+# still installed after the sandbox is replaced.
+kp_bin() {
+  if [ -x "$STATE_DIR/bin/kpclientd" ]; then echo "$STATE_DIR/bin/kpclientd"; return 0; fi
+  command -v kpclientd 2>/dev/null && return 0
+  return 1
+}
+
 # The asset name carries the version, so it is read from the release rather than guessed.
 release_json() { proxy; curl -fsS -m 40 "$API" 2>/dev/null; }
 
@@ -42,7 +50,8 @@ http_code() {
 
 probe() {
   local bin="absent" version="" url sums tag site udp
-  command -v kpclientd >/dev/null 2>&1 && { bin="present"; version="$(kpclientd --version 2>&1 | head -1)"; }
+  local path
+  if path="$(kp_bin)"; then bin="present"; version="$("$path" --version 2>&1 | head -1)"; fi
   url="$(deb_url)"
   sums="$(sums_url)"
   tag="$(release_json | tr ',' '\n' | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
@@ -98,7 +107,14 @@ install_client() {
     rm -rf "$tmp"
     return 1
   fi
-  sudo -n apt-get install -y -q "$tmp/$name" && kpclientd --version 2>&1 | head -1
+  mkdir -p "$STATE_DIR/bin" "$tmp/x"
+  if dpkg-deb -x "$tmp/$name" "$tmp/x" 2>/dev/null && [ -x "$tmp/x/usr/bin/kpclientd" ]; then
+    cp "$tmp/x/usr/bin/kpclientd" "$STATE_DIR/bin/kpclientd"
+    chmod 755 "$STATE_DIR/bin/kpclientd"
+    "$STATE_DIR/bin/kpclientd" --version 2>&1 | head -1
+  else
+    sudo -n apt-get install -y -q "$tmp/$name" && kpclientd --version 2>&1 | head -1
+  fi
   rm -rf "$tmp"
 }
 
@@ -121,13 +137,13 @@ ensure_config() {
 gateway_seen() { grep -q "Connected to gateway" "$STATE_DIR/kpclientd.log" 2>/dev/null; }
 
 start_client() {
-  local cfg
-  command -v kpclientd >/dev/null 2>&1 || { echo "kpclientd is not installed (katzenpost.sh install)" >&2; return 3; }
+  local cfg bin
+  bin="$(kp_bin)" || { echo "kpclientd is not installed (katzenpost.sh install)" >&2; return 3; }
   cfg="$(ensure_config)" || return 1
   pgrep -f "kpclientd -c $cfg" >/dev/null 2>&1 && { echo '{"ok":true,"already":"running"}'; return 0; }
   : > "$STATE_DIR/kpclientd.log"
   ( export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p "$XDG_RUNTIME_DIR/katzenpost"
-    setsid kpclientd -c "$cfg" >> "$STATE_DIR/kpclientd.log" 2>&1 < /dev/null & )
+    setsid "$bin" -c "$cfg" >> "$STATE_DIR/kpclientd.log" 2>&1 < /dev/null & )
   sleep 12
   if gateway_seen; then
     echo "{\"ok\":true,\"gateway\":\"$(sed -n 's/.*Connected to gateway \([^ ]*\).*/\1/p' "$STATE_DIR/kpclientd.log" | head -1)\",\"via\":\"tor socks 127.0.0.1:9050\"}"
