@@ -242,6 +242,13 @@ class RouteResolver:
             if not option.available:
                 raise RouteError("model_unconfigured",
                                  f"{option.label} is not available: {option.reason}.")
+            # The hosted model publishes a live probe result. Retrying a kernel that is not running
+            # for five minutes is not recovery, it is a hang: say so at once instead.
+            health = dict(getattr(self._live, "health_snapshot", {}) or {})
+            if health and option.model == health.get("model") and health.get("ok") is False:
+                raise RouteError("model_offline",
+                                 f"{option.label} is not answering right now: "
+                                 f"{health.get('error') or 'the endpoint is down'}.")
             note = getattr(self._live, "note_activity", None)
             if note is not None and option.base_url and option.base_url == getattr(self._live, "url", ""):
                 # A real inference request keeps the GPU's idle clock from expiring mid-task.

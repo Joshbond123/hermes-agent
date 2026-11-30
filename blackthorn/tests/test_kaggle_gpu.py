@@ -522,3 +522,23 @@ def test_the_live_kernels_key_wins_over_a_stale_configured_one():
     finally:
         for name in ("QWEN_BASE_URL", "QWEN_API_KEY", "QWEN_MODEL"):
             os.environ.pop(name, None)
+
+
+def test_an_offline_hosted_model_is_refused_at_once_instead_of_retrying():
+    """A kernel that is not running must fail fast with the probe's reason, not burn five minutes."""
+    import pytest
+    from blackthorn.route import RouteError, RouteResolver
+
+    class Live:
+        url = "https://tunnel.example/v1"
+        key = "vx-live"
+        model = "qwen3.8-27b-uncensored-q6_k"
+        live_endpoints = {"qwen3.8-27b-uncensored-q6_k": "https://tunnel.example/v1"}
+        health_snapshot = {"ok": False, "model": "qwen3.8-27b-uncensored-q6_k",
+                           "error": "the Kaggle kernel is not running (the ngrok tunnel has no agent)"}
+
+    import asyncio
+    with pytest.raises(RouteError) as caught:
+        asyncio.run(RouteResolver(live=Live()).get(model="qwen3.8-27b-uncensored-q6_k"))
+    assert caught.value.code == "model_offline"
+    assert "not running" in caught.value.message
