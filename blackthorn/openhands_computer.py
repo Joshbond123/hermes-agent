@@ -604,6 +604,9 @@ class OpenHandsComputer:
             rec = await self._resolve(timeout)
             await self._attach(rec, timeout)
             await self._after_start()
+            # A boot that outlasts the idle window (a fresh sandbox, a slow image) must not be
+            # paused the moment it becomes usable: the clock starts when the machine is ready.
+            self.note_activity("ready")
             self._state = "ON"
             await self.ledger.open_interval(self._sandbox_id)
             await self._save_state()

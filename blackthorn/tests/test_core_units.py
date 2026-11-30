@@ -1,5 +1,6 @@
 import itertools
 
+import httpx
 import pytest
 
 from blackthorn import prompts
@@ -133,3 +134,37 @@ async def test_usage_ledger_counts_only_observed_running_intervals():
     import json
     store.values[UsageLedger.KEY] = json.dumps([{"name": "cs-1", "start": 0.0, "end": 3600.0}])
     assert await UsageLedger(store).seconds_this_month(now=time.time()) < 1.0
+
+
+async def test_a_slow_boot_starts_the_idle_clock_when_the_machine_is_ready(monkeypatch):
+    """A sandbox that takes longer to boot than the idle window must not be paused on arrival.
+
+    Real boots spend a minute in image pull and the privacy layer; the accelerated shutdown test
+    (BLACKTHORN_IDLE_STOP_SECONDS=40) exposed the old clock, which started before the boot and had
+    already expired by the time the machine answered.
+    """
+    import time as _time
+
+    from blackthorn.openhands_computer import OpenHandsComputer
+
+    computer = OpenHandsComputer(httpx.AsyncClient(), object(), idle_stop_s=5, sandbox_id="slowBoot00001")
+    computer._last_activity = _time.time() - 600
+
+    async def slow_boot(*_a, **_k):
+        _time.sleep(0)          # a real boot blocks for minutes; the clock must not care
+        computer._last_activity = _time.time() - 600
+        return {"id": "slowBoot00001", "status": "RUNNING", "session_api_key": "k",
+                "exposed_urls": [{"name": "AGENT_SERVER", "url": "https://agent.invalid"}]}
+
+    async def attach(*_a, **_k):
+        computer._last_activity = _time.time() - 600     # boot time still counts as idle
+
+    async def after_start(*_a, **_k):
+        return None
+
+    computer._resolve, computer._attach, computer._after_start = slow_boot, attach, after_start
+    await computer.ensure_running(timeout=1)
+
+    assert computer._state == "ON"
+    assert computer.idle_seconds() < 1, "the window starts when the machine is ready, not when it is asked for"
+    assert (await computer.maybe_stop())["reason"] == "recent_activity"
