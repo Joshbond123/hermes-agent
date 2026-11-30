@@ -121,16 +121,21 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
     )
     # A self-hosted Qwen is served by llama.cpp over an OpenAI-compatible API; it needs a base URL
     # (typically the notebook's tunnel) and, for llamacpp, no API key is required but one is accepted.
-    qwen_url = (_env_or("QWEN_BASE_URL") or _env_or("QWEN38_BASE_URL") or "").rstrip("/")
-    qwen_key = _env_or("QWEN_API_KEY") or _env_or("QWEN38_API_KEY") or "sk-local"
+    # The self-hosted Qwen is served by llama.cpp on the Kaggle GPU over an OpenAI-compatible API.
+    # KAGGLE_MODEL_* is the deployment's own spelling; QWEN_* stays supported so an existing
+    # environment keeps working.
+    qwen_url = (_env_or("QWEN_BASE_URL") or _env_or("QWEN38_BASE_URL")
+                or _env_or("KAGGLE_MODEL_URL") or "").rstrip("/")
+    qwen_key = _env_or("QWEN_API_KEY") or _env_or("QWEN38_API_KEY") or _env_or("KAGGLE_MODEL_KEY") or "sk-local"
+    qwen_model = _env_or("QWEN_MODEL") or _env_or("KAGGLE_MODEL_ID") or QWEN_MODEL_ID
     qwen = ModelOption(
-        key=_env_or("QWEN_MODEL", QWEN_MODEL_ID) or QWEN_MODEL_ID,
-        label=QWEN_LABEL,
+        key=qwen_model,
+        label=_env_or("KAGGLE_MODEL_LABEL") or QWEN_LABEL,
         provider="llamacpp" if qwen_url else "openai",
-        model=_env_or("QWEN_MODEL", QWEN_MODEL_ID) or QWEN_MODEL_ID,
+        model=qwen_model,
         base_url=qwen_url,
         api_key=qwen_key if qwen_url else "",
-        detail="Q4_K_M · served by llama.cpp · tool calling",
+        detail="Q6_K · served by llama.cpp on the Kaggle GPU · tool calling",
     )
     return [nvidia, qwen]
 
@@ -179,10 +184,19 @@ class RouteResolver:
         if not live:
             return options
         out: List[ModelOption] = []
+        live_key = str(getattr(self._live, "key", "") or "")
+        live_url = str(getattr(self._live, "url", "") or "")
+        served = str(getattr(self._live, "model", "") or "")
         for option in options:
             url = live.get(option.key) or live.get(option.model)
-            if url and not option.base_url:
-                option = replace(option, base_url=url, api_key=option.api_key or "sk-local",
+            # The kernel publishes the id it actually serves, which need not equal the id this
+            # deployment was configured with; the self-hosted slot follows the GPU regardless.
+            adopt = served if (url is None and not option.base_url and option.provider != "nvidia") else ""
+            if url is None and adopt and live_url:
+                url = live_url
+            if url and (not option.base_url or url != option.base_url or (adopt and adopt != option.model)):
+                option = replace(option, base_url=url, api_key=option.api_key or live_key or "sk-local",
+                                 model=(adopt or option.model),
                                  detail=(option.detail + " · served by the Kaggle GPU").strip(" ·"))
             out.append(option)
         return out
@@ -201,9 +215,20 @@ class RouteResolver:
     def describe_all(self, *, active: str = "") -> dict:
         options = self.options()
         chosen = (active or "").strip() or options[0].key
-        return {"models": [o.as_dict(active=o.key == chosen or o.model == chosen) for o in options],
-                "active": chosen,
-                "default": options[0].key}
+        # The Kaggle endpoint publishes its own probe result, so the picker can show a live
+        # connection state and latency instead of a guess.
+        health = dict(getattr(self._live, "health_snapshot", {}) or {})
+        models = []
+        for option in options:
+            entry = option.as_dict(active=option.key == chosen or option.model == chosen)
+            if health and option.model == health.get("model"):
+                entry["status"] = health.get("status") or ("ONLINE" if health.get("ok") else "DOWN")
+                entry["latency_ms"] = health.get("latency_ms")
+                entry["checked_at"] = health.get("checked_at")
+                if not health.get("ok"):
+                    entry["reason"] = str(health.get("error") or entry.get("reason") or "")[:200]
+            models.append(entry)
+        return {"models": models, "active": chosen, "default": options[0].key}
 
     async def get(self, *, force: bool = False, model: str = "") -> Route:
         wanted = (model or "").strip()
@@ -215,6 +240,10 @@ class RouteResolver:
             if not option.available:
                 raise RouteError("model_unconfigured",
                                  f"{option.label} is not available: {option.reason}.")
+            note = getattr(self._live, "note_activity", None)
+            if note is not None and option.base_url and option.base_url == getattr(self._live, "url", ""):
+                # A real inference request keeps the GPU's idle clock from expiring mid-task.
+                await note(f"{option.label} inference")
             return Route(url=option.base_url, api_key=option.api_key, model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key)
         now = time.monotonic()

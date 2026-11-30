@@ -333,8 +333,8 @@ class FileStack:
         self.settings = Settings(store="sqlite", heartbeat_s=0.5, tool_timeout_s=5.0)
         self.services = build_services(self.settings, executor=self.executor, static_dir=static_dir)
         # a real manager over a fake transport: the tool path exercised here is the production one
-        from .fake_codespaces import attach_fake_codespace
-        attach_fake_codespace(self.services, self.backend_srv.url)
+        from .fake_computer import attach_fake_computer
+        attach_fake_computer(self.services, self.backend_srv.url)
         self.app_srv = ServerThread(create_app(self.settings, services=self.services)).start()
         self.url = self.app_srv.url
 

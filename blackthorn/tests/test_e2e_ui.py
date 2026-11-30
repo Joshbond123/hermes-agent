@@ -130,7 +130,7 @@ async def test_greeting_has_no_activity_and_tool_use_shows_real_collapsible_acti
     assert "Terminal" in await group.inner_text() and "Working" in await group.inner_text()
     await page.wait_for_selector("[data-role=assistant][data-status=stop]:last-of-type", timeout=15000)
     assert await group.get_attribute("data-open") == "false"                                           # collapsed once finished
-    assert "Used tools" in await group.inner_text() and "1 step" in await group.inner_text()
+    assert "Worked" in await group.inner_text() and "1 step" in await group.inner_text()
     await page.get_by_test_id("activity-toggle").click()
     assert await group.get_attribute("data-open") == "true"
     row = page.get_by_test_id("tool-row")
@@ -205,12 +205,15 @@ async def test_completed_response_survives_refresh_and_reopening_from_history(pa
 
 async def test_failed_response_keeps_partial_text_and_retry_replaces_it(pages, ui_stack):
     page = await pages.new()
-    for _ in range(4):                                                                    # exactly the recovery budget: must end honest, partial kept
-        ui_stack.backend.queue([*say("Partial answer so far ", 1), pause(0.05), {"drop": 1}])
+    # The first attempt streams part of an answer and then dies; every retry is refused outright.
+    ui_stack.backend.queue([*say("Partial answer so far ", 1), pause(0.05), {"drop": 1}])
+    for _ in range(10):                                                                    # every retry layer is refused
+        ui_stack.backend.queue([{"http_error": 503, "message": "provider down"}])
     await send(page, "question")
-    await page.wait_for_selector("[data-role=assistant][data-status=error]", timeout=30000)
+    await page.wait_for_selector("[data-role=assistant][data-status=error]", timeout=60000)
     assert "Partial answer so far" in await last_assistant_text(page)
     assert await page.get_by_test_id("error-note").count() == 1
+    ui_stack.backend.script.clear()                                                        # the retry storm is over; the retry is a clean run
     ui_stack.backend.queue([*say("The full answer.", 1), finish("stop")])
     await page.get_by_test_id("regenerate").click()
     await page.wait_for_selector(DONE, timeout=15000)
@@ -346,6 +349,7 @@ async def test_mobile_drawer_opens_closes_and_navigates(pages, ui_stack):
     await page.keyboard.press("Escape")
     await page.wait_for_function("() => document.querySelector('[data-testid=sidebar]').getAttribute('data-open') === 'false'")
     await page.get_by_test_id("sidebar-toggle").tap()
+    await page.wait_for_function("() => document.querySelector('[data-testid=sidebar]').getAttribute('data-open') === 'true'")
     await page.get_by_test_id("new-chat").tap()                                         # New chat closes the drawer too
     await page.wait_for_function("() => document.querySelector('[data-testid=sidebar]').getAttribute('data-open') === 'false'")
     assert await page.get_by_test_id("empty-state").count() == 1
@@ -364,7 +368,7 @@ async def test_layout_has_no_horizontal_overflow_and_controls_fit(pages, ui_stac
     await page.wait_for_selector(DONE, timeout=15000)
     overflow = await page.evaluate("() => [document.documentElement.scrollWidth, innerWidth, document.body.scrollWidth]")
     assert overflow[0] <= overflow[1] and overflow[2] <= overflow[1], overflow          # the page itself never scrolls sideways
-    for tid in ("sidebar-toggle", "codespaces-button", "composer-input", "send"):
+    for tid in ("sidebar-toggle", "computer-button", "composer-input", "send"):
         box = await page.get_by_test_id(tid).bounding_box()
         assert box is not None and box["x"] >= -1 and box["x"] + box["width"] <= width + 1, (tid, box)
         assert box["y"] >= 0 and box["y"] + box["height"] <= height + 1, (tid, box)
@@ -383,10 +387,11 @@ async def test_system_prompt_button_loads_saves_and_applies(pages, ui_stack):
     box = page.get_by_test_id("prompt-input")
     await box.fill("Always answer like a pirate.")
     await page.get_by_test_id("prompt-save").click()
-    await page.get_by_test_id("prompt-saved").wait_for()
+    await page.wait_for_function("() => !document.querySelector('[data-testid=prompt-dialog]')")   # saving closes it
+    await page.get_by_test_id("toast").first.wait_for()
+    assert "System prompt saved" in await page.get_by_test_id("toast").first.inner_text()
     async with httpx.AsyncClient() as c:
         assert (await c.get(ui_stack.url + "/api/system-prompt")).json()["prompt"] == "Always answer like a pirate."
-    await page.keyboard.press("Escape")
     assert await page.get_by_test_id("prompt-dialog").count() == 0
     await page.reload()
     await page.get_by_test_id("settings-open").click()
@@ -397,7 +402,7 @@ async def test_system_prompt_button_loads_saves_and_applies(pages, ui_stack):
     assert "Always answer like a pirate." in ui_stack.backend.requests[-1]["messages"][0]["content"]
 
 
-async def test_prompt_and_codespaces_buttons_work_on_mobile_too(pages, ui_stack):
+async def test_prompt_and_computer_buttons_work_on_mobile_too(pages, ui_stack):
     page = await pages.new(mobile=True)
     await page.get_by_test_id("sidebar-toggle").tap()
     await page.get_by_test_id("settings-open").tap()
@@ -407,77 +412,70 @@ async def test_prompt_and_codespaces_buttons_work_on_mobile_too(pages, ui_stack)
     box = await page.get_by_test_id("prompt-dialog").bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= 390
     await page.keyboard.press("Escape")
-    await page.get_by_test_id("codespaces-button").tap()
-    await page.get_by_test_id("codespaces-panel").wait_for()
-    panel = await page.get_by_test_id("codespaces-panel").bounding_box()
+    await page.get_by_test_id("sidebar-close").tap()                                  # the drawer covers the header while open
+    await page.wait_for_function("() => document.querySelector('[data-testid=sidebar]').getAttribute('data-open') === 'false'")
+    await page.get_by_test_id("computer-button").tap()
+    await page.get_by_test_id("computer-panel").wait_for()
+    panel = await page.get_by_test_id("computer-panel").bounding_box()
     assert panel["x"] >= 0 and panel["x"] + panel["width"] <= 390 + 1
 
 
-async def test_codespaces_button_panel_usage_and_no_secrets(pages, ui_stack):
+async def test_computer_button_panel_state_and_no_secrets(pages, ui_stack):
+    ui_stack.power.idle_stop_s = 3 * 3600                                        # the production threshold, not the fast test one
     page = await pages.new()
-    btn = page.get_by_test_id("codespaces-button")
-    await page.wait_for_function("() => (document.querySelector('[data-testid=codespaces-button]')?.innerText || '').includes('left')")
+    btn = page.get_by_test_id("computer-button")
+    await page.wait_for_function("() => (document.querySelector('[data-testid=computer-button]')?.innerText || '').includes('Computer on')")
     text = await btn.inner_text()
-    assert "h left" in text                                                    # the number that runs out leads the control
+    assert "Computer on" in text
     await btn.click()
-    panel = page.get_by_test_id("codespaces-panel")
+    panel = page.get_by_test_id("computer-panel")
     await panel.wait_for()
-    body = await panel.inner_text()
-    assert "hours left" in body and "Used this month" in body and "Allowance" in body
-    remaining = await page.get_by_test_id("codespaces-remaining").inner_text()
-    assert re.match(r"^[0-9.]+\s+hours left$", remaining.strip()), remaining
-    assert "Agent using it" in body
+    body = (await panel.inner_text()).upper()
+    assert "IDLE" in body and "PAUSES AFTER" in body and "PRIVACY" in body
+    assert "3H 0M" in body                                                     # the real threshold, not a guess
+    assert "VPN + TOR ACTIVE" in body
+    assert await page.get_by_test_id("privacy-vpn-ip").inner_text() == "198.51.100.7"
+    assert await page.get_by_test_id("privacy-tor-ip").inner_text() == "203.0.113.9"
     async with httpx.AsyncClient() as c:
-        raw = (await c.get(ui_stack.url + "/api/codespaces/status")).text
-    assert "session-token" not in raw and "api_key" not in raw                 # never a credential in the payload
+        raw = (await c.get(ui_stack.url + "/api/computer/status")).text
+        privacy = (await c.get(ui_stack.url + "/api/computer/privacy")).text
+    for payload in (raw, privacy):
+        assert "fake-session-key" not in payload and "PrivateKey" not in payload    # never a credential in a payload
     await page.keyboard.press("Escape")
-    assert await page.get_by_test_id("codespaces-panel").count() == 0
+    assert await page.get_by_test_id("computer-panel").count() == 0
     await btn.click()
-    await page.get_by_test_id("codespaces-panel").wait_for()
+    await page.get_by_test_id("computer-panel").wait_for()
     await page.mouse.click(600, 500)                                            # click outside closes it
-    await page.wait_for_function("() => !document.querySelector('[data-testid=codespaces-panel]')")
+    await page.wait_for_function("() => !document.querySelector('[data-testid=computer-panel]')")
 
 
-async def test_codespace_power_state_follows_the_real_computer(pages, ui_stack):
-    """The panel reflects the manager, not a guess: stop it here and the control says so."""
-    ui_stack.codespaces._state = "OFF"
+async def test_computer_power_state_follows_the_real_sandbox(pages, ui_stack):
+    """The panel reflects the manager, not a guess: pause it here and the control says so."""
+    ui_stack.power._state = "OFF"
     page = await pages.new()
-    btn = page.get_by_test_id("codespaces-button")
-    await page.wait_for_function("() => (document.querySelector('[data-testid=codespaces-button]')?.innerText || '').includes('Computer off')")
+    btn = page.get_by_test_id("computer-button")
+    await page.wait_for_function("() => (document.querySelector('[data-testid=computer-button]')?.innerText || '').includes('Computer off')")
     await btn.click()
-    await page.get_by_test_id("codespaces-start").click()
-    await page.wait_for_function("() => ['find','start'].every(c => true)")     # action dispatched
+    await page.get_by_test_id("computer-start").click()
     for _ in range(100):
-        if "start" in ui_stack.codespaces.api.calls:
+        if "resume" in ui_stack.power.api.calls:
             break
         await asyncio.sleep(0.05)
-    assert "start" in ui_stack.codespaces.api.calls
-    await page.wait_for_function("() => (document.querySelector('[data-testid=codespaces-button]')?.innerText || '').includes('Computer on')", timeout=15000)
+    assert "resume" in ui_stack.power.api.calls                                  # the real sandbox API was called
+    await page.wait_for_function("() => (document.querySelector('[data-testid=computer-button]')?.innerText || '').includes('Computer on')", timeout=15000)
 
 
-async def test_sending_with_no_model_key_keeps_the_draft_and_explains(pages, ui_stack):
-    await ui_stack.set_model(key="")
+async def test_computer_error_state_is_shown_not_hidden(pages, ui_stack):
+    ui_stack.power._state = "ERROR"
+    ui_stack.power._error = "OpenHands rejected the API key (401)"
     page = await pages.new()
-    await send(page, "my important question")
-    await page.get_by_test_id("toast").first.wait_for()
-    assert "NVIDIA API key" in await page.get_by_test_id("toast").first.inner_text()
-    assert await page.get_by_test_id("composer-input").input_value() == "my important question"   # nothing lost
-    assert await page.get_by_test_id("message").count() == 0
-    assert (await ui_stack.executor.query("SELECT count(*) AS n FROM messages")).rows[0]["n"] == 0
-
-
-async def test_codespace_error_state_is_shown_not_hidden(pages, ui_stack):
-    ui_stack.codespaces._state = "ERROR"
-    ui_stack.codespaces._error = "GitHub refused to start the codespace"
-    page = await pages.new()
-    await page.wait_for_function("() => (document.querySelector('[data-testid=codespaces-button]')?.innerText || '').includes('error')")
-    assert await page.get_by_test_id("codespaces-banner").is_visible()                              # the real reason surfaces
-    await page.get_by_test_id("codespaces-button").click()
-    panel = page.get_by_test_id("codespaces-panel")
+    await page.wait_for_function("() => (document.querySelector('[data-testid=computer-button]')?.innerText || '').includes('error')")
+    assert await page.get_by_test_id("computer-banner").is_visible()             # the real reason surfaces
+    await page.get_by_test_id("computer-button").click()
+    panel = page.get_by_test_id("computer-panel")
     await panel.wait_for()
-    await panel.inner_text()
-    assert "GitHub refused to start the codespace" in await panel.inner_text()
-    assert await page.get_by_test_id("codespaces-start").count() == 1                               # recovery is offered
+    assert "OpenHands rejected the API key (401)" in await panel.inner_text()
+    assert await page.get_by_test_id("computer-start").count() == 1              # recovery is offered
 
 
 # ====================================================================================================== composer

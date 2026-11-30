@@ -61,7 +61,7 @@ def test_the_previously_cancelled_packages_install_normally_now(inst, monkeypatc
     monkeypatch.setattr(inst, "save", lambda reg: None)
     reg = {"base": []}
     inst.apt_base(reg)
-    # These used to cancel the old notebook session, so they were skipped. A codespace is a normal
+    # These used to cancel the old notebook session, so they were skipped. An OpenHands sandbox is a normal
     # Ubuntu container: they must be in the apt line and nothing may be skipped.
     for pkg in ("hydra", "john", "hashcat", "aircrack-ng"):
         assert pkg in inst.APT_BASE, pkg

@@ -579,7 +579,7 @@ class _Activity:
 
 async def test_every_run_marks_the_computer_busy_and_always_releases_it(stack):
     rec = _Activity()
-    stack.services.codespaces = rec
+    stack.services.power = rec
     stack.backend.queue([sh("echo hi", cid="a1"), finish("tool_calls")], [*say("done"), finish("stop")])
     out = await stack.stream({"message": "run something"})
     assert out.end["status"] == "stop" and rec.events == ["start", "touch", "finish"]
@@ -600,8 +600,8 @@ async def test_every_run_marks_the_computer_busy_and_always_releases_it(stack):
 
 
 async def test_chat_activity_resets_the_real_computers_idle_clock(stack):
-    """Real chats must move the codespace's idle clock, so an automatic stop cannot fire mid-task."""
-    computer = stack.codespaces
+    """Real chats must move the computer's idle clock, so an automatic pause cannot fire mid-task."""
+    computer = stack.power
     computer._last_activity = time.time() - 3600
     assert computer.idle_seconds() > 3000
     stack.backend.queue([*say("hello"), finish("stop")])

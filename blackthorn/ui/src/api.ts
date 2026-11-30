@@ -1,5 +1,5 @@
 import type { ModelCatalogue } from './models'
-import type { CodespaceStatus, CodespaceUsage, Message, Session, VersionInfo } from './types'
+import type { ComputerStatus, ComputerUsage, Message, PrivacyStatus, Session, VersionInfo } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -65,12 +65,16 @@ export const api = {
       request<{ session: Session }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', ...json(body) }).then((r) => r.session),
     remove: (id: string) => request<{ ok: boolean }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
-  codespaces: {
-    status: (refresh = false) => request<CodespaceStatus>(`/api/codespaces/status${refresh ? '?refresh=true' : ''}`, { timeoutMs: 30000 }),
-    usage: () => request<CodespaceUsage>('/api/codespaces/usage', { timeoutMs: 30000 }),
-    start: () => request<{ ok: boolean }>('/api/codespaces/start', { method: 'POST', timeoutMs: 240000 }),
-    stop: () => request<{ ok: boolean; stopped?: boolean; reason?: string; detail?: string }>('/api/codespaces/stop', { method: 'POST', timeoutMs: 180000 }),
-    restart: () => request<{ ok: boolean }>('/api/codespaces/restart', { method: 'POST', timeoutMs: 420000 }),
+  computer: {
+    status: (refresh = false) => request<ComputerStatus>(`/api/computer/status${refresh ? '?refresh=true' : ''}`, { timeoutMs: 45000 }),
+    usage: () => request<ComputerUsage>('/api/computer/usage', { timeoutMs: 30000 }),
+    start: () => request<{ ok: boolean }>('/api/computer/start', { method: 'POST', timeoutMs: 300000 }),
+    stop: () => request<{ ok: boolean; stopped?: boolean; reason?: string; detail?: string }>('/api/computer/stop', { method: 'POST', timeoutMs: 180000 }),
+    restart: () => request<{ ok: boolean }>('/api/computer/restart', { method: 'POST', timeoutMs: 480000 }),
+    privacy: () => request<PrivacyStatus>('/api/computer/privacy', { timeoutMs: 60000 }),
+    verify: () => request<PrivacyStatus & { ok?: boolean }>('/api/computer/privacy/verify', { method: 'POST', timeoutMs: 420000 }),
+    setMode: (mode: 'vpn' | 'vpn+tor') =>
+      request<PrivacyStatus>('/api/computer/privacy/mode', { method: 'POST', ...json({ mode }), timeoutMs: 420000 }),
   },
   models: {
     list: (sessionId?: string | null) =>
@@ -80,15 +84,14 @@ export const api = {
       request<{ session: Session; model: string; applies_to: string; active_run?: { id: string; model: string; note: string } }>(
         `/api/chat/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', ...json({ model }) }),
   },
-  gpu: {
-    status: () => request<import('./gpu').GpuStatus>('/api/gpu/status'),
-    usage: () => request<import('./gpu').GpuUsage>('/api/gpu/usage'),
-    start: () => request<{ state: string }>('/api/gpu/start', { method: 'POST', ...json({}) }),
-    /** The server may refuse a stop while work is running — that refusal is the guarantee. */
-    stop: (force = false) => request<{ state: string }>(`/api/gpu/stop?force=${force ? 'true' : 'false'}`, { method: 'POST', ...json({}) }),
-    install: () => request<{ ok: boolean; kernel: string }>('/api/gpu/install', { method: 'POST', ...json({}) }),
-    setSettings: (body: { idle_minutes?: number; weekly_hours?: number }) =>
-      request<{ settings: unknown }>('/api/gpu/settings', { method: 'PATCH', ...json(body) }),
+  kaggle: {
+    status: () => request<import('./kaggle').KaggleStatus>('/api/kaggle/status', { timeoutMs: 45000 }),
+    start: () => request<{ ok: boolean; state: string }>('/api/gpu/start', { method: 'POST', timeoutMs: 60000 }),
+    stop: () => request<{ ok: boolean; state: string }>('/api/gpu/stop', { method: 'POST', timeoutMs: 60000 }),
+    saveSettings: (patch: { idle_minutes?: number; weekly_hours?: number }) =>
+      request<{ settings: import('./kaggle').KaggleSettings }>('/api/gpu/settings', { method: 'PATCH', ...json(patch) }),
+    recover: () => request<{ ok: boolean; status?: string; error?: string }>('/api/kaggle/recover', { method: 'POST', timeoutMs: 900000 }),
+    test: () => request<import('./kaggle').KaggleTest>('/api/kaggle/test', { method: 'POST', ...json({}), timeoutMs: 180000 }),
   },
   prompt: {
     get: () => request<{ prompt: string }>('/api/system-prompt').then((r) => r.prompt),

@@ -4,7 +4,7 @@ import pytest
 
 from blackthorn import prompts
 from blackthorn.agent import ThinkFilter
-from blackthorn.codespaces import UsageLedger
+from blackthorn.openhands_computer import UsageLedger
 from blackthorn.route import DEFAULT_MODEL, RouteResolver, context_tokens
 
 

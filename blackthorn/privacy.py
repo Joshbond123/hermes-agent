@@ -1,0 +1,198 @@
+"""Persistent privacy architecture applied to every OpenHands sandbox.
+
+The manager is the Python side of ``computer_assets/privacy/privacy.sh``: it ships the script and the
+WireGuard profile to the sandbox (over the same exec channel the tools use), runs ``apply`` under
+``sudo`` on every boot, and reads back the measured state. The script itself does the work; this
+module exists so the app can decide *when* to (re)apply and so the API can report something honest.
+
+What is actually protected, and what is not, is written down in ``PRIVACY.md``. The short version:
+
+* remote sites see the Proton exit (VPN mode) or a Tor exit (default ``vpn+tor``) — never the
+  sandbox's own address;
+* DNS is answered inside the tunnel (Tor's DNSPort when Tor is on, Proton's resolver otherwise);
+* IPv6 has no route on this image and the kill switch drops it anyway;
+* the kill switch is an nftables ``drop`` policy that keeps holding when the tunnel process dies;
+* hardware identifiers (DMI UUIDs, disk serials, machine-id) remain readable *locally*; they are not
+  sent to websites, and this layer does not pretend to rewrite them.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+log = logging.getLogger("blackthorn.privacy")
+
+ASSET_DIR = Path(__file__).resolve().parent / "computer_assets" / "privacy"
+REMOTE_DIR = "/workspace/privacy"
+REMOTE_SCRIPT = f"{REMOTE_DIR}/privacy.sh"
+MODES = ("vpn", "vpn+tor")
+
+
+class PrivacyError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class PrivacyManager:
+    """Owns the privacy layer of one computer (upload, apply, report, switch mode)."""
+
+    def __init__(self, *, store: Any = None, mode: str = "vpn+tor", kill_switch: bool = True,
+                 proton_private_key: str = "", proton_peer_public_key: str = "", proton_endpoint: str = "",
+                 proton_address: str = "10.2.0.2/32", proton_dns: str = "10.2.0.1",
+                 exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR):
+        self.store = store
+        self.mode = mode if mode in MODES else "vpn+tor"
+        self.kill_switch = bool(kill_switch)
+        self.profile = {
+            "BT_PROTON_PRIVATE_KEY": (proton_private_key or "").strip(),
+            "BT_PROTON_PEER_PUBLIC_KEY": (proton_peer_public_key or "").strip(),
+            "BT_PROTON_ENDPOINT": (proton_endpoint or "").strip(),
+            "BT_PROTON_ADDRESS": (proton_address or "").strip(),
+            "BT_PROTON_DNS": (proton_dns or "").strip(),
+            "BT_EXCLUDE_NODES": (exclude_nodes or "").strip() or "{us}",
+        }
+        self.remote_dir = remote_dir.rstrip("/")
+        self._script_sha = ""
+        self._applied: Dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ config
+    @property
+    def configured(self) -> bool:
+        return bool(self.profile["BT_PROTON_PRIVATE_KEY"] and self.profile["BT_PROTON_PEER_PUBLIC_KEY"]
+                    and self.profile["BT_PROTON_ENDPOINT"])
+
+    def summary(self) -> Dict[str, Any]:
+        """What the API may say out loud: never the key, only whether one is set."""
+        return {"configured": self.configured, "mode": self.mode, "kill_switch": self.kill_switch,
+                "endpoint": self.profile["BT_PROTON_ENDPOINT"], "profile": "proton-wireguard",
+                "private_key_set": bool(self.profile["BT_PROTON_PRIVATE_KEY"])}
+
+    # --------------------------------------------------------------- transport
+    @staticmethod
+    async def _put(shell: Any, path: str, text: str, *, mode: int = 0o644) -> None:
+        data = base64.b64encode(text.encode()).decode()
+        await shell.exec(f"mkdir -p {os.path.dirname(path)} && : > /tmp/btput.b64", timeout=60)
+        for start in range(0, len(data), 32_000):
+            res = await shell.exec(f"printf %s {data[start:start + 32_000]} >> /tmp/btput.b64", timeout=60)
+            if res.get("exit_code") != 0:
+                raise PrivacyError("upload_failed", f"could not transfer {path}")
+        res = await shell.exec(f"base64 -d /tmp/btput.b64 > {path} && chmod {mode:o} {path} && rm -f /tmp/btput.b64",
+                              timeout=120)
+        if res.get("exit_code") != 0:
+            raise PrivacyError("upload_failed", f"could not write {path}: {str(res.get('output'))[:160]}")
+
+    async def _ship(self, shell: Any) -> None:
+        script = (ASSET_DIR / "privacy.sh").read_text()
+        digest = hashlib.sha256(script.encode()).hexdigest()
+        if self._script_sha != digest:
+            await self._put(shell, f"{self.remote_dir}/privacy.sh", script, mode=0o755)
+            self._script_sha = digest
+        profile = dict(self.profile)
+        profile["BT_MODE"] = self.mode
+        profile["BT_KILL_SWITCH"] = "1" if self.kill_switch else "0"
+        body = "# generated by Blackthorn; 0600 so no secret is ever on a command line\n" + "".join(
+            f"export {k}={json.dumps(v)}\n" for k, v in profile.items())
+        await self._put(shell, f"{self.remote_dir}/profile.env", body, mode=0o600)
+
+    async def _run(self, shell: Any, *args: str, timeout: float = 300) -> Dict[str, Any]:
+        cmd = f"sudo -n bash {self.remote_dir}/privacy.sh " + " ".join(args)
+        res = await shell.exec(cmd, timeout=timeout)
+        out = str(res.get("stdout") or "")
+        return {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code"), "output": out,
+                "error": str(res.get("stderr") or "")[:400]}
+
+    # ---------------------------------------------------------------- commands
+    async def ensure(self, shell: Any) -> Dict[str, Any]:
+        """Make the privacy layer live on this boot. Idempotent; safe to call on every attach."""
+        if not self.configured:
+            self._applied = {"ok": False, "mode": "none", "error": "no Proton WireGuard profile configured"}
+            return self._applied
+        await self._ship(shell)
+        res = await self._run(shell, "apply", timeout=420)
+        state = await self.status(shell)
+        state["apply"] = {"ok": res["ok"], "exit_code": res["exit_code"]}
+        if not res["ok"]:
+            state["error"] = (res.get("error") or res.get("output") or "")[:300]
+        self._applied = state
+        return state
+
+    async def _read_json(self, shell: Any, name: str) -> Dict[str, Any]:
+        """Read one report file, as the agent user and then as root.
+
+        ``apply`` runs under sudo, so a file it publishes can briefly belong to root; the panel must
+        still show the measured state instead of "not applied".
+        """
+        for prefix in ("", "sudo -n "):
+            try:
+                res = await shell.exec(f"{prefix}cat {self.remote_dir}/{name} 2>/dev/null", timeout=30)
+                text = str(res.get("stdout") or "").strip()
+                if text:
+                    return json.loads(text)
+            except Exception:  # noqa: BLE001 - try the next reader, never fail the report
+                continue
+        return {}
+
+    async def status(self, shell: Any) -> Dict[str, Any]:
+        if shell is None:
+            return dict(self._applied)
+        data = await self._read_json(shell, "status.json")
+        if not data:
+            return {"ok": False, "mode": "none", "applied": False,
+                    "error": "the privacy layer has not been applied on this computer yet"}
+        data["applied"] = True
+        data["profile"] = self.summary()
+        return data
+
+    async def verify(self, shell: Any) -> Dict[str, Any]:
+        """Run the leak probes inside the sandbox and return what they measured."""
+        if not self.configured:
+            return {"ok": False, "error": "no Proton WireGuard profile configured"}
+        res = await self._run(shell, "verify", timeout=420)
+        data = await self._read_json(shell, "verify.json")
+        if not data:
+            return {"ok": False, "error": (res.get("error") or res.get("output") or "verify produced no result")[:300]}
+        data["ok"] = True
+        return data
+
+    async def set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:
+        if mode not in MODES:
+            raise PrivacyError("bad_mode", f"mode must be one of {', '.join(MODES)}")
+        self.mode = mode
+        if not self.configured:
+            return {"ok": False, "mode": mode, "error": "no Proton WireGuard profile configured"}
+        await self._ship(shell)
+        await self._run(shell, "mode", mode, timeout=420)
+        return await self.status(shell)
+
+    async def off(self, shell: Any) -> Dict[str, Any]:
+        res = await self._run(shell, "off", timeout=120)
+        return {"ok": res["ok"], "stopped": True}
+
+    async def curl_proxy(self, shell: Any) -> str:
+        """The proxy arguments a fetch must use so it cannot bypass the layer."""
+        if shell is None or not self.configured:
+            return ""
+        state = await self.status(shell)
+        if not state.get("applied"):
+            return ""
+        mode = str(state.get("mode") or self.mode)
+        if mode == "vpn+tor" and state.get("tor") == "up":
+            return "--socks5-hostname 127.0.0.1:9050"
+        return "--socks5-hostname 127.0.0.1:25344"
+
+    @staticmethod
+    def env_prefix() -> str:
+        """Shell prefix that puts the agent's own commands behind the layer.
+
+        Every exec runs through this, so ``curl``/``pip``/``git``/``npm`` in the sandbox use the
+        tunnel without the agent having to remember a flag.
+        """
+        return "set -a; . /workspace/privacy/proxy.env 2>/dev/null; set +a; "

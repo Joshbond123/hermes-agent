@@ -2,84 +2,84 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GpuPanel } from './GpuPanel'
-import type { GpuStatus, GpuUsage, GpuView } from '../gpu'
+import type { KaggleStatus, KaggleView } from '../kaggle'
 
 afterEach(() => { cleanup(); vi.clearAllMocks() })
 
-const status = (over: Partial<GpuStatus> = {}): GpuStatus => ({
-  provider: 'Kaggle GPU', state: 'OFF', running: false, serving: false, base_url: '', phase: '',
-  loaded_seconds: null, weights_source: '', reconnected: false, session_seconds: 0, last_activity: null,
-  last_activity_reason: '', stop_requested: false, error: '', dataset: '', kaggle_user: 'Joshbond123',
-  busy: '', settings: { idle_minutes: 15, idle_choices: [5, 10, 15, 30, 45, 60], weekly_hours: 30 },
+const status = (over: Partial<KaggleStatus> = {}): KaggleStatus => ({
+  provider: 'kaggle-gpu', label: 'Qwen3.8 27B (Kaggle GPU)',
+  kernel: 'black797/vexa-direct-gpu-endpoint', model: 'qwen3.8-27b-uncensored-q6_k',
+  url: 'https://example.ngrok-free.dev/v1', configured: true, restartable: true, last_restart: 0,
+  health: { ok: true, status: 'ONLINE', model: 'qwen3.8-27b-uncensored-q6_k', latency_ms: 212,
+    models: ['qwen3.8-27b-uncensored-q6_k'], model_served: true, checked_at: 1795981935 },
   ...over,
 })
 
-const usage: GpuUsage = {
-  hours_total: 30, hours_used: 1.25, hours_remaining: 28.75, percent_used: 4.2,
-  current_session_seconds: 754, sessions_this_week: 2, week_label: '2026-11-07',
-  usage_source: 'measured from observed GPU sessions',
-  hours_basis: ("Kaggle's published minimum is 30 GPU hours per week (resets Saturday 00:00 UTC). "
-    + "Kaggle exposes no usage API, so this allowance is a labelled setting you can correct to the "
-    + "figure in your account; hours used are measured here."),
-}
-
-const view = (over: Partial<GpuView> = {}): GpuView => ({
-  status: status(), usage, loading: false, busy: false, error: '',
-  refresh: vi.fn(), start: vi.fn(async () => {}), stop: vi.fn(async () => {}),
-  setTimer: vi.fn(async () => {}), install: vi.fn(async () => {}),
+const view = (over: Partial<KaggleView> = {}): KaggleView => ({
+  status: status(), test: null, loading: false, busy: false, error: '',
+  refresh: vi.fn(), recover: vi.fn(async () => {}), runTest: vi.fn(async () => {}),
+  power: vi.fn(async () => {}), saveSettings: vi.fn(async () => {}),
   ...over,
 })
 
-const open = (gpu: GpuView) => render(<GpuPanel gpu={gpu} open onToggle={vi.fn()} onClose={vi.fn()} />)
+const open = (kaggle: KaggleView) => render(<GpuPanel kaggle={kaggle} open onToggle={vi.fn()} onClose={vi.fn()} />)
 
-describe('the GPU control', () => {
-  it('shows the real state and measured hours, and says where the allowance came from', () => {
+describe('the self-hosted model panel', () => {
+  it('reports the measured state and latency instead of a guess', () => {
     open(view())
-    expect(screen.getByTestId('gpu-state').textContent).toBe('GPU off')
-    expect(screen.getByTestId('gpu-hours-total').textContent).toBe('30.0 h')
-    expect(screen.getByTestId('gpu-hours-used').textContent).toBe('1.25 h')
-    expect(screen.getByTestId('gpu-hours-left').textContent).toBe('28.75 h')
-    expect(screen.getByTestId('gpu-percent').textContent).toBe('4.2%')
-    expect(screen.getByTestId('gpu-session-usage').textContent).toBe('12:34')
-    // the panel must never imply Kaggle told us the quota
-    expect(screen.getByTestId('gpu-basis').textContent).toContain('no usage API')
+    expect(screen.getByTestId('gpu-state').textContent).toBe('ONLINE')
+    expect(screen.getByTestId('gpu-latency').textContent).toBe('212 ms')
+    expect(screen.getByText('qwen3.8-27b-uncensored-q6_k')).toBeTruthy()
   })
 
-  it('switches the GPU on with one press', () => {
-    const gpu = view()
-    open(gpu)
-    fireEvent.click(screen.getByTestId('gpu-on'))
-    expect(gpu.start).toHaveBeenCalledTimes(1)
+  it('says why the endpoint is down and offers recovery', async () => {
+    const kaggle = view({ status: status({ health: { ok: false, status: 'UNREACHABLE', model: 'x', error: 'ConnectTimeout' } }) })
+    open(kaggle)
+    expect(screen.getByTestId('gpu-state').textContent).toBe('UNREACHABLE')
+    expect(screen.getByTestId('gpu-error').textContent).toContain('ConnectTimeout')
+    fireEvent.click(screen.getByTestId('gpu-recover'))
+    expect(kaggle.recover).toHaveBeenCalled()
   })
 
-  it('cannot be switched off while a task is running, and says why', () => {
-    const gpu = view({ status: status({ state: 'READY', running: true, serving: true, busy: '1 task(s) running',
-      weights_source: 'persistent cache (Q4_K_M)' }) })
-    open(gpu)
-    expect(screen.getByTestId('gpu-state').textContent).toBe('GPU on')
-    expect((screen.getByTestId('gpu-off') as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByTestId('gpu-busy').textContent).toContain('will not be switched off mid-task')
-    expect(screen.getByTestId('gpu-serving').textContent).toContain('persistent cache')
+  it('shows the timing of a real streamed answer once one has run', () => {
+    open(view({ test: { ok: true, model: 'qwen', url: 'u', ttft_ms: 430, total_ms: 910, chars: 2, tool_calls: 0, answer: 'OK' } }))
+    expect(screen.getByTestId('gpu-test-result').textContent).toContain('430 ms')
+    expect(screen.getByTestId('gpu-test-result').textContent).toContain('OK')
   })
 
-  it('offers exactly the idle timers requested, plus a custom value', () => {
-    const gpu = view()
-    open(gpu)
-    const select = screen.getByTestId('gpu-timer') as HTMLSelectElement
-    expect([...select.options].map((o) => Number(o.value))).toEqual([5, 10, 15, 30, 45, 60])
-    fireEvent.change(select, { target: { value: '45' } })
-    expect(gpu.setTimer).toHaveBeenCalledWith(45)
+  it('cannot run a test prompt while the endpoint is offline', () => {
+    open(view({ status: status({ health: { ok: false, status: 'DOWN', model: 'x' } }) }))
+    expect((screen.getByTestId('gpu-test') as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('shows the reason when the GPU could not start', () => {
-    open(view({ status: status({ state: 'ERROR', error: 'Kaggle did not bring the GPU up in time.' }) }))
-    expect(screen.getByTestId('gpu-error').textContent).toContain('did not bring the GPU up')
+  it('switches the GPU on and off from the panel', () => {
+    const off = view({ status: status({ power: { on: false, stop_requested: true, stop_reason: 'idle 21 min', starting: false, last_activity: null, last_activity_reason: '', busy: '' },
+      health: { ok: false, status: 'STOPPING', model: 'x', error: 'idle 21 min' } }) })
+    open(off)
+    expect(screen.getByTestId('gpu-power-state').textContent).toBe('Off')
+    expect(screen.getByTestId('gpu-power').textContent).toContain('Turn GPU on')
+    expect(screen.getByTestId('gpu-state').textContent).toBe('OFF')
+    fireEvent.click(screen.getByTestId('gpu-power'))
+    expect(off.power).toHaveBeenCalledWith(true)
   })
 
-  it('offers the one-time install when Kaggle has no model yet', () => {
-    const gpu = view({ status: status({ kernels: { install: 'error' } }) })
-    open(gpu)
-    fireEvent.click(screen.getByTestId('gpu-install'))
-    expect(gpu.install).toHaveBeenCalledTimes(1)
+  it('turns a running GPU off and refuses to pretend a busy one is idle', () => {
+    const on = view({ status: status({ power: { on: true, stop_requested: false, stop_reason: '', starting: false, last_activity: 1795981935, last_activity_reason: 'inference', busy: '1 task(s) running' } }) })
+    open(on)
+    expect(screen.getByTestId('gpu-power').textContent).toContain('Turn GPU off')
+    expect(screen.getByText(/will not stop now/)).toBeTruthy()
+    fireEvent.click(screen.getByTestId('gpu-power'))
+    expect(on.power).toHaveBeenCalledWith(false)
+  })
+
+  it('plots measured hours against the weekly allowance', () => {
+    open(view({ status: status({ usage: { hours_total: 30, hours_used: 7.5, hours_remaining: 22.5, percent_used: 25,
+      current_session_seconds: 3720, sessions_this_week: 3, idle_minutes: 20, week_label: '2026-11-28',
+      hours_basis: 'measured', usage_source: 'measured from observed GPU sessions' },
+      settings: { idle_minutes: 20, idle_choices: [5, 10, 15, 20, 30, 45, 60], weekly_hours: 30 } }) }))
+    expect(screen.getByTestId('gpu-quota-numbers').textContent).toBe('7.5 / 30 h')
+    expect(screen.getByTestId('gpu-quota-legend').textContent).toContain('22.5 h left')
+    expect(screen.getByTestId('gpu-quota-bar').getAttribute('aria-valuenow')).toBe('25')
+    expect(screen.getByTestId('gpu-quota-bar').querySelector('i')?.getAttribute('style')).toContain('25%')
   })
 })

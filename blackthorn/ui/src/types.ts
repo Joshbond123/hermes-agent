@@ -66,42 +66,60 @@ export interface Session {
   model?: string
 }
 
-export type CodespaceState = 'ON' | 'OFF' | 'STARTING' | 'STOPPING' | 'ERROR'
+export type ComputerState = 'ON' | 'OFF' | 'STARTING' | 'STOPPING' | 'ERROR'
 
-export interface CodespaceStatus {
-  state: CodespaceState | string
+/** What the privacy layer reports for the computer (measured inside the sandbox). */
+export interface PrivacyStatus {
+  configured?: boolean
+  applied?: boolean
+  mode?: 'vpn' | 'vpn+tor' | 'none'
+  kill_switch?: boolean
+  wireproxy?: 'up' | 'down'
+  tor?: 'up' | 'down'
+  privoxy?: 'up' | 'down'
+  exit_ip?: string
+  tor_exit_ip?: string
+  dns?: string
+  boot_id?: string
+  endpoint?: string
+  applied_at?: number
+  error?: string
+  profile?: { configured: boolean; mode: string; kill_switch: boolean; endpoint: string; private_key_set: boolean }
+}
+
+export interface ComputerStatus {
+  state: ComputerState | string
   name: string
+  sandbox?: string
   error: string
   agent_using: boolean
   agent_connected?: boolean
   runs_active?: number
   idle_seconds: number
   idle_stop_seconds: number
+  idle_stop_hours?: number
+  last_activity?: string
   workspace: string
   provider: string
-  link?: { connected?: boolean; last_seen_s?: number; registered?: boolean; version?: string }
-  codespace?: { name?: string; state?: string; machine?: string; last_used_at?: string; error?: string }
+  agent_server?: string
+  boot?: string
+  privacy?: PrivacyStatus
+  checkpoint?: { enabled?: boolean; last?: { ok?: boolean; at?: number; bytes?: number } }
 }
 
-export interface CodespaceUsage {
+export interface ComputerUsage {
   provider: string
-  state: CodespaceState | string
+  state: ComputerState | string
   running: boolean
   agent_using: boolean
   agent_connected: boolean
-  name: string
-  machine: string
-  cores: number
-  hours_total: number
+  sandbox: string
   hours_used: number
-  hours_remaining: number
-  percent_used: number
-  hours_basis: string
   usage_source: string
+  idle_stop_seconds?: number
+  idle_stop_hours?: number
   month: string
   updated_at: number
-  projected_hours?: number
-  idle_stop_seconds?: number
 }
 
 export interface VersionInfo {

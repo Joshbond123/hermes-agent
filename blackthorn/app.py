@@ -17,9 +17,6 @@ from . import __version__
 from .auth import AuthMiddleware, router as auth_router
 from .api import Services, router
 from .config import Settings, get_settings
-from .codespace_channel import CodespaceChannel
-from .codespace_computer import CodespaceComputer
-from .codespaces import CodespaceAPI, CodespaceError
 from .llm import new_http_client
 from .route import RouteResolver
 from .runs import RunManager
@@ -61,34 +58,59 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     resolver = RouteResolver(store)
     runs = RunManager(ttl=settings.run_ttl_s, max_active=settings.max_active_runs)
     # ---------------------------------------------------------------- the computer
-    # GitHub Codespaces is the agent's computer: a machine that is created on demand, keeps its disk
-    # across stop/start, and is reached through a channel its own agent opens outwards. The token is
-    # the private drive PAT that already lives in the environment; without it the app still runs,
-    # it simply has no computer and says so.
-    codespaces = None
-    computer = None
-    channel = None
-    repo = (os.environ.get("CODESPACE_REPO") or "jadeniran21/Computer-drive").strip()
-    cs_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or os.environ.get("CODESPACE_GITHUB_TOKEN") or "").strip()
-    if cs_token:
-        channel = CodespaceChannel(store)
-        api = CodespaceAPI(http, cs_token, repo=repo, owner=(os.environ.get("CODESPACE_OWNER") or "").strip(),
-                           machine=(os.environ.get("CODESPACE_MACHINE") or "").strip(),
-                           idle_timeout_minutes=int(os.environ.get("CODESPACE_IDLE_MINUTES") or 30),
-                           retention_minutes=int(os.environ.get("CODESPACE_RETENTION_MINUTES") or 4320))
-        computer = CodespaceComputer(
-            http, api, channel=channel, store=store,
-            idle_stop_s=int(os.environ.get("CODESPACE_IDLE_STOP_SECONDS") or 300),
-            busy=lambda: bool(runs.active_count() if hasattr(runs, "active_count") else False))
-        codespaces = computer
-        log.info("computer: GitHub Codespaces (%s)", repo)
-    else:
-        from .codespace_computer import UnconfiguredComputer
-        computer = UnconfiguredComputer()
-        log.warning("computer: no Codespaces token configured; computer tools will report it unavailable")
+    # An OpenHands sandbox is the agent's computer: a full Linux machine with a terminal, a
+    # filesystem, Python and a browser tool, reached through its own agent server. It is paused
+    # after three hours of genuine inactivity and resumed on the next task; its disk keeps the
+    # workspace, the installed software and the privacy layer's keys and binaries.
+    from .openhands_computer import CheckpointStore, OpenHandsComputer, SandboxAPI, UnconfiguredComputer
+    from .privacy import PrivacyManager
 
-    # Skills + tools live in the GitHub drive and are restored onto every computer and
-    # lab VM, so a replaced microVM never loses its capability catalog.
+    def _env(*names: str) -> str:
+        """First non-empty spelling wins; Proton's config files use the short names."""
+        for name in names:
+            value = (os.environ.get(name) or "").strip()
+            if value:
+                return value
+        return ""
+
+    oh_key = _env("OPENHANDS_API_KEY")
+    privacy = PrivacyManager(
+        store=store,
+        mode=(os.environ.get("BLACKTHORN_PRIVACY_MODE") or "vpn+tor").strip(),
+        kill_switch=(os.environ.get("BLACKTHORN_PRIVACY_KILL_SWITCH") or "1").strip() not in ("0", "false", "no"),
+        proton_private_key=_env("PROTON_WG_PRIVATE_KEY", "PROTON_PRIVATE_KEY"),
+        proton_peer_public_key=_env("PROTON_WG_PEER_PUBLIC_KEY", "PROTON_PEER_PUBLIC_KEY"),
+        proton_endpoint=_env("PROTON_WG_ENDPOINT", "PROTON_ENDPOINT"),
+        proton_address=_env("PROTON_WG_ADDRESS", "PROTON_ADDRESS") or "10.2.0.2/32",
+        proton_dns=_env("PROTON_WG_DNS", "PROTON_DNS") or "10.2.0.1",
+        exclude_nodes=(os.environ.get("BLACKTHORN_PRIVACY_EXCLUDE_NODES") or "{us}").strip())
+    checkpoint = None
+    drive_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or "").strip()
+    drive_repo = (os.environ.get("COMPUTER_DRIVE_REPO") or "").strip()
+    if drive_token and drive_repo:
+        try:
+            from .computer_drive import GitHubComputerDrive
+            checkpoint = CheckpointStore(GitHubComputerDrive(drive_repo, drive_token))
+        except Exception as exc:  # noqa: BLE001 - checkpoints are durability, not a startup requirement
+            log.warning("checkpoint drive unavailable: %s", type(exc).__name__)
+    if oh_key:
+        computer = OpenHandsComputer(
+            http, SandboxAPI(http, oh_key, (os.environ.get("OPENHANDS_BASE_URL") or "https://app.all-hands.dev").strip()),
+            store=store,
+            workspace=(os.environ.get("BLACKTHORN_WORKSPACE") or "/workspace").strip(),
+            idle_stop_s=int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60 * 60)),
+            busy=lambda: bool(runs.active_count() if hasattr(runs, "active_count") else False),
+            sandbox_id=(os.environ.get("OPENHANDS_SANDBOX_ID") or "").strip(),
+            checkpoint=checkpoint, privacy=privacy)
+        power = computer
+        log.info("computer: OpenHands sandbox (idle stop %ss)", computer.idle_stop_s)
+    else:
+        computer = UnconfiguredComputer()
+        power = None
+        log.warning("computer: no OPENHANDS_API_KEY configured; computer tools will report it unavailable")
+
+    # Skills + tools live in the GitHub drive and are restored onto every computer, so a replaced
+    # sandbox never loses its capability catalog.
     capabilities = None
     try:
         from .capabilities import from_env as _capabilities_from_env
@@ -113,34 +135,26 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             log.error("malware lab unavailable: %s", type(exc).__name__)
             lab = None
     # ---------------------------------------------------------------- the Kaggle GPU
-    # A second, on-demand accelerator that serves a local model. It costs a limited free quota, so it
-    # is off unless asked for, and its endpoint is handed to the router so Qwen becomes selectable the
-    # moment its kernel registers.
-    gpu = None
-    try:
-        from .kaggle_gpu import KaggleGPU
-        gpu = KaggleGPU(
-            store, http, runs=runs,
-            username=(os.environ.get("KAGGLE_USERNAME") or "").strip(),
-            key=(os.environ.get("KAGGLE_KEY") or "").strip(),
-            dataset=(os.environ.get("KAGGLE_MODEL_DATASET") or "").strip(),
-            serve_slug=(os.environ.get("KAGGLE_SERVE_SLUG") or "blackthorn-qwen-serve").strip(),
-            install_slug=(os.environ.get("KAGGLE_INSTALL_SLUG") or "blackthorn-qwen-install").strip(),
-            public_url=(os.environ.get("BLACKTHORN_PUBLIC_URL") or "").strip(),
-            kernel_token=(os.environ.get("BLACKTHORN_GPU_TOKEN") or "").strip(),
-            hf_token=(os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY") or "").strip(),
-            kaggle_fallbacks=_kaggle_fallbacks(os.environ))
-        log.info("gpu: Kaggle GPU provider (%s)", gpu.username or "unconfigured")
-    except Exception as exc:  # noqa: BLE001 - the app runs without a GPU
-        log.error("gpu unavailable: %s", type(exc).__name__)
-        gpu = None
-    if gpu is not None:
-        # The catalogue resolves the hosted model against the GPU's live endpoint while it serves.
-        resolver._live = gpu
+    # The model Blackthorn serves itself: llama.cpp on a Kaggle T4, reached over its own endpoint.
+    # The endpoint is discovered from the kernel source, probed, and re-run when it stops answering.
+    from .kaggle_endpoint import KaggleDirectEndpoint
+
+    kaggle = KaggleDirectEndpoint(
+        http, store=store,
+        url=(os.environ.get("KAGGLE_MODEL_URL") or "").strip(),
+        key=(os.environ.get("KAGGLE_MODEL_KEY") or "").strip(),
+        model=(os.environ.get("KAGGLE_MODEL_ID") or "").strip(),
+        label=(os.environ.get("KAGGLE_MODEL_LABEL") or "").strip() or "Qwen3.8 27B (Kaggle GPU)",
+        username=(os.environ.get("KAGGLE_USERNAME") or "").strip(),
+        kaggle_key=(os.environ.get("KAGGLE_KEY") or "").strip(),
+        kernel=(os.environ.get("KAGGLE_KERNEL") or "black797/vexa-direct-gpu-endpoint").strip(),
+        runs=runs)
+    # The catalogue resolves the hosted model against the endpoint's live address and health.
+    resolver._live = kaggle
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,
                     tavily=TavilyKeys(store), computer=computer, runs=runs,
-                    codespaces=codespaces, static_dir=static_dir or STATIC_DIR, channel=channel,
-                    lab=lab, capabilities=capabilities, gpu=gpu)
+                    power=power, static_dir=static_dir or STATIC_DIR,
+                    lab=lab, capabilities=capabilities, gpu=kaggle)
 
 
 
@@ -192,62 +206,69 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
         if overlay_status().get("active"):
             log.error("INTEGRITY: a code overlay was extracted over the checkout at build time; running code may differ from Git")
         gpu_task = None
+        gpu_task = None
         if bt.gpu is not None:
             import asyncio
 
-            async def _gpu_power_loop() -> None:
-                """Adopt a GPU that is still serving, and switch it off when it is genuinely idle.
+            async def _kaggle_health_loop() -> None:
+                """Keep the served model's health current, and recover it when it stops answering.
 
-                This runs on the server, so closing the browser or losing the connection cannot keep
-                a GPU (and its quota) alive; and a stop is never ordered while a task is running.
+                The probe result is what the model picker shows, so it must be refreshed even when
+                nobody is chatting; and a dead endpoint is re-run on the GPU rather than silently
+                failing every request. Nothing here can stop a sandbox or a kernel that is working.
                 """
-                try:
-                    await bt.gpu.rehydrate()
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("gpu state not restored: %s", type(exc).__name__)
                 while True:
-                    await asyncio.sleep(60)
                     try:
+                        await bt.gpu.ensure()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the loop must outlive any failure
+                        log.warning("kaggle health check failed: %s", type(exc).__name__)
+                    try:
+                        # The GPU is billed by the second: stop it after the idle window, but never
+                        # while a task is running (check_idle refuses to stop a busy GPU).
                         await bt.gpu.check_idle()
-                    except Exception as exc:  # noqa: BLE001 - the loop must survive anything
-                        log.warning("gpu idle check failed: %s", type(exc).__name__)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("kaggle idle check failed: %s", type(exc).__name__)
+                    await asyncio.sleep(60)
 
-            gpu_task = asyncio.create_task(_gpu_power_loop())
+            gpu_task = asyncio.create_task(_kaggle_health_loop())
         power_task = None
-        if bt.codespaces is not None:
+        if bt.power is not None:
             import asyncio
 
-            async def _codespace_power_loop() -> None:
-                """Automatic power management: adopt a running machine, stop it when genuinely idle.
+            async def _computer_power_loop() -> None:
+                """Automatic power management: adopt a running sandbox, pause it when genuinely idle.
 
                 ``maybe_stop`` refuses while a run is executing, while a tool call is in flight and
-                while the idle window has not elapsed, so a task is never cut off mid-command. The
-                task starts the computer on demand instead (any computer tool call does), so this
-                loop only ever has to switch it off — and, if it was left running by a previous
-                process, to notice and adopt it.
+                while the three-hour window has not elapsed, so a task is never cut off mid-command.
+                The task starts the computer on demand (any computer tool call does), so this loop
+                only ever has to switch it off — and, if a previous process left it running, to
+                notice and adopt it.
                 """
                 interval = 30.0
                 try:
-                    interval = float(os.environ.get("CODESPACE_POWER_INTERVAL_SECONDS") or 30)
+                    interval = float(os.environ.get("BLACKTHORN_POWER_INTERVAL_SECONDS") or 30)
                 except ValueError:
                     interval = 30.0
                 while True:
                     try:
-                        # First make sure we know which machine is ours: a redeploy forgets it
-                        # while GitHub keeps the codespace (and its meter) running.
-                        adopted = await bt.codespaces.adopt()
+                        # A redeploy forgets which sandbox is ours while OpenHands keeps it running.
+                        adopted = await bt.power.adopt()
                         if adopted.get("adopted"):
-                            log.info("adopted running codespace %s", adopted.get("name"))
-                        result = await bt.codespaces.maybe_stop()
+                            log.info("adopted running sandbox %s", adopted.get("sandbox"))
+                        result = await bt.power.maybe_stop()
                         if result.get("stopped"):
-                            log.info("codespace stopped automatically (%s idle)", result.get("reason"))
+                            log.info("sandbox paused automatically (%s idle)", result.get("reason"))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - the loop must outlive any single failure
-                        log.error("codespace power check failed: %s", type(exc).__name__)
+                        log.error("computer power check failed: %s", type(exc).__name__)
                     await asyncio.sleep(interval)
 
-            power_task = asyncio.create_task(_codespace_power_loop())
+            power_task = asyncio.create_task(_computer_power_loop())
         try:
             yield
         finally:

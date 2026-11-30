@@ -246,6 +246,7 @@ class AuthMiddleware:
             # refused inside the handler.
             or path.startswith("/api/gpu/register")
             or path.startswith("/api/gpu/heartbeat")
+            or path.startswith("/api/direct/announce")
         ):
             await self.app(scope, receive, send)
             return

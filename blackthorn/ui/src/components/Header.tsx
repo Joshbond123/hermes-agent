@@ -1,28 +1,28 @@
-import type { CodespacesView } from '../codespaces'
+import type { ComputerView } from '../computer'
+import type { KaggleView } from '../kaggle'
 import type { ModelsView } from '../models'
-import type { GpuView } from '../gpu'
-import { CodespacesButton, CodespacesPanel } from './CodespacesPanel'
+import { ComputerButton, ComputerPanel } from './ComputerPanel'
 import { GpuPanel } from './GpuPanel'
 import { MenuIcon, PlusIcon } from './Icons'
 import { ModelPicker } from './ModelPicker'
 
-export function Header({ title, sidebarOpen, onToggleSidebar, onNew, codespaces, csOpen, onToggleCodespaces, onCloseCodespaces,
+export function Header({ title, sidebarOpen, onToggleSidebar, onNew, computer, computerOpen, onToggleComputer, onCloseComputer,
   models, modelOpen, onToggleModels, onChooseModel, onCloseModels,
-  gpu, gpuOpen, onToggleGpu, onCloseGpu }: {
+  kaggle, gpuOpen, onToggleGpu, onCloseGpu }: {
   title: string
   sidebarOpen: boolean
   onToggleSidebar: () => void
   onNew: () => void
-  codespaces: CodespacesView
-  csOpen: boolean
-  onToggleCodespaces: () => void
-  onCloseCodespaces: () => void
+  computer: ComputerView
+  computerOpen: boolean
+  onToggleComputer: () => void
+  onCloseComputer: () => void
   models: ModelsView
   modelOpen: boolean
   onToggleModels: () => void
   onChooseModel: (id: string) => void
   onCloseModels: () => void
-  gpu: GpuView
+  kaggle: KaggleView
   gpuOpen: boolean
   onToggleGpu: () => void
   onCloseGpu: () => void
@@ -33,10 +33,10 @@ export function Header({ title, sidebarOpen, onToggleSidebar, onNew, codespaces,
       <h1 className="title" data-testid="chat-title" title={title}>{title || 'New chat'}</h1>
       <div className="header-actions">
         <ModelPicker models={models} open={modelOpen} onToggle={onToggleModels} onChoose={onChooseModel} onClose={onCloseModels} />
-        <GpuPanel gpu={gpu} open={gpuOpen} onToggle={onToggleGpu} onClose={onCloseGpu} />
+        <GpuPanel kaggle={kaggle} open={gpuOpen} onToggle={onToggleGpu} onClose={onCloseGpu} />
         <div className="rel">
-          <CodespacesButton codespaces={codespaces} open={csOpen} onToggle={onToggleCodespaces} />
-          {csOpen && <CodespacesPanel codespaces={codespaces} onClose={onCloseCodespaces} />}
+          <ComputerButton computer={computer} open={computerOpen} onToggle={onToggleComputer} />
+          {computerOpen && <ComputerPanel computer={computer} onClose={onCloseComputer} />}
         </div>
         <button type="button" className="icon-btn only-narrow" onClick={onNew} aria-label="New chat" data-testid="new-chat-header"><PlusIcon /></button>
       </div>

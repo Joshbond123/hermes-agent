@@ -40,9 +40,8 @@ class Services:
     tavily: Any
     computer: Any
     runs: RunManager
-    codespaces: Any             # the CodespaceComputer: the agent's own computer (power-managed)
+    power: Any                  # the OpenHandsComputer: the agent's own computer (power-managed)
     static_dir: Path
-    channel: Any = None         # command channel to the in-codespace agent
     lab: Any = None             # dedicated malware/ransomware execution lab (own provider account)
     capabilities: Any = None    # drive-hosted skills/tools restored onto every machine
     gpu: Any = None             # the Kaggle GPU that serves the local Qwen model
@@ -51,7 +50,7 @@ class Services:
 
     def deps(self) -> Deps:
         return Deps(settings=self.settings, store=self.store, resolver=self.resolver, registry=self.registry,
-                    http=self.http, tavily=self.tavily, computer=self.computer, activity=self.codespaces,
+                    http=self.http, tavily=self.tavily, computer=self.computer, activity=self.power,
                     lab=self.lab)
 
     async def user_prompt(self) -> str:
@@ -346,12 +345,12 @@ async def chat_stream(body: StreamRequest, request: Request):
         raise _err(429, "busy", "The assistant is handling several requests right now. Try again in a moment.")
     if body.session_id and s.runs.live_for_session(body.session_id):
         raise _err(409, "run_in_progress", "This conversation is still generating a response.")
-    # Real work keeps the GPU awake; the idle timer measures this clock, not page loads.
-    if getattr(s, "gpu", None) is not None:
+    # A message is real work for the computer: the idle clock measures this, not page loads.
+    if getattr(s, "computer", None) is not None:
         try:
-            await s.gpu.note_activity("chat")
+            await s.computer.keepalive()
         except Exception as exc:  # noqa: BLE001 - accounting must never block a message
-            log.debug("gpu activity note failed: %s", exc)
+            log.debug("computer keepalive failed: %s", exc)
     # Which model answers this message: an explicit override, else the one this conversation already
     # uses (that is what makes switching in the header feel like switching inside ChatGPT).
     requested = (body.model or "").strip()
@@ -484,239 +483,131 @@ class AutoOffBody(BaseModel):
 
 
 
-def _computer(request: Request) -> Any:
-    computer = svc(request).codespaces
-    if computer is None:
-        raise _err(503, "computer_unconfigured", "No codespace computer is configured on this server.")
-    return computer
+def _power(request: Request) -> Any:
+    power = svc(request).power
+    if power is None:
+        raise _err(503, "computer_unconfigured",
+                   "No OpenHands sandbox is configured on this server (OPENHANDS_API_KEY is missing).")
+    return power
 
 
-# ----------------------------------------------------------------- codespaces: power
-CODESPACE_CORE_HOURS_DEFAULT = 120.0     # GitHub's included Codespaces core-hours per month
-
-
-def _cores(machine: str) -> int:
-    """Core count from a machine type name (``basicLinux32gb`` -> 2, ``standardLinux32gb`` -> 4)."""
-    table = {"basiclinux32gb": 2, "standardlinux32gb": 4, "premiumlinux64gb": 8}
-    return table.get(str(machine or "").lower(), 2)
-
-
-@router.get("/api/codespaces/status")
-async def codespaces_status(request: Request, refresh: bool = False):
-    """Everything the usage controller shows: power state, live link, and measured hours."""
-    s = svc(request)
-    computer = s.codespaces
-    if computer is None:
-        raise _err(503, "computer_unconfigured", "No codespace computer is configured on this server.")
+# ------------------------------------------------------------------- computer: power
+@router.get("/api/computer/status")
+async def computer_status(request: Request, refresh: bool = False):
+    """Power state, idle clock, workspace and the privacy layer, as measured on the computer."""
+    power = _power(request)
     try:
-        out = await computer.status()
+        out = await power.lifecycle_snapshot() if refresh else await power.status()
     except Exception as exc:  # noqa: BLE001
-        log.warning("codespace status failed: %s", exc)
-        raise _err(502, "codespace_status_failed", f"{type(exc).__name__}: {str(exc)[:160]}") from exc
-    out["link"] = s.channel.presence(out.get("name") or "") if s.channel is not None else {}
-    out["channel"] = s.channel.summary() if s.channel is not None else {}
-    if refresh:
-        try:
-            out["codespace"] = (await computer.lifecycle_snapshot()).get("codespace") or {}
-        except Exception as exc:  # noqa: BLE001
-            out["codespace"] = {"error": type(exc).__name__}
+        log.warning("computer status failed: %s", exc)
+        raise _err(502, "computer_status_failed", f"{type(exc).__name__}: {str(exc)[:160]}") from exc
+    try:
+        out["privacy"] = await power.privacy_status()
+    except Exception as exc:  # noqa: BLE001 - the panel still shows the computer without it
+        out["privacy"] = {"applied": False, "error": type(exc).__name__}
     return out
 
 
-@router.post("/api/codespaces/start")
-async def codespaces_start(request: Request):
-    computer = _computer(request)
+@router.post("/api/computer/start")
+async def computer_start(request: Request):
+    power = _power(request)
     try:
-        return await computer.ensure_running()
+        return await power.ensure_running()
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "codespace_start_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _err(502, "computer_start_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
-@router.post("/api/codespaces/stop")
-async def codespaces_stop(request: Request, force: bool = False):
-    computer = _computer(request)
+@router.post("/api/computer/stop")
+async def computer_stop(request: Request, force: bool = False):
+    power = _power(request)
     try:
-        return await computer.stop(reason="manual", force=force)
+        return await power.stop(reason="manual", force=force)
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "codespace_stop_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _err(502, "computer_stop_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
-@router.post("/api/codespaces/restart")
-async def codespaces_restart(request: Request):
-    """Resume unfinished work: stop and start the same codespace, keeping its disk."""
-    computer = _computer(request)
+@router.post("/api/computer/restart")
+async def computer_restart(request: Request):
+    """Checkpoint, pause, resume: the same computer with a clean boot and its work intact."""
+    power = _power(request)
     try:
-        return await computer.handover(reason="manual")
+        return await power.handover(reason="manual")
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "codespace_restart_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _err(502, "computer_restart_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
-@router.get("/api/codespaces/usage")
-async def codespaces_usage(request: Request):
-    """Monthly Codespaces hours: the allowance, what has been measured, what is left.
+@router.get("/api/computer/usage")
+async def computer_usage(request: Request):
+    """Measured running time for this month, plus the configured idle window.
 
-    The consumed figure is measured from the intervals the app itself observed (recorded while the
-    codespace was running). When the GitHub token also carries the Plan permission, GitHub's own
-    billing figure is returned instead and labelled as such — the panel never invents a number.
+    OpenHands does not publish a billing figure through this API, so the number is what the app
+    itself observed and it says so; it is never presented as a provider invoice.
     """
-    computer = _computer(request)
-    status = await computer.status()
-    state = str(status.get("state") or "OFF")
-    machine = ((await computer.lifecycle_snapshot()).get("codespace") or {}).get("machine") or ""
-    machine = machine if isinstance(machine, str) else str((machine or {}).get("name") or "")
-    cores = _cores(machine)
-    allowance_core_hours = float(os.environ.get("CODESPACES_CORE_HOURS") or CODESPACE_CORE_HOURS_DEFAULT)
-    if os.environ.get("CODESPACES_MONTHLY_HOURS"):
-        allowance_hours = float(os.environ["CODESPACES_MONTHLY_HOURS"])
-        basis = "configured monthly hours (CODESPACES_MONTHLY_HOURS)"
-    else:
-        allowance_hours = allowance_core_hours / max(1, cores)
-        basis = f"{allowance_core_hours:g} included core-hours per month / {cores} cores"
-    measured_s = await computer.ledger.seconds_this_month()
-    out: Dict[str, Any] = {
-        "provider": "GitHub Codespaces",
-        "state": state,
-        "running": state == "ON",
-        "agent_using": bool(status.get("agent_using")),
-        "agent_connected": bool(status.get("agent_connected")),
-        "last_activity": status.get("last_activity") or "",   # what last touched the idle clock
-        "name": status.get("name") or "",
-        "machine": machine or "basicLinux32gb",
-        "cores": cores,
-        "hours_total": round(allowance_hours, 2),
-        "hours_used": round(measured_s / 3600.0, 2),
-        "hours_basis": basis,
-        "usage_source": "measured" if measured_s else "measured (nothing recorded yet this month)",
-        "month": time.strftime("%Y-%m", time.gmtime()),
-        "updated_at": int(time.time()),
-        "idle_stop_seconds": status.get("idle_stop_seconds"),
-    }
-    out["hours_remaining"] = round(max(0.0, allowance_hours - out["hours_used"]), 2)
-    out["percent_used"] = round(min(100.0, (out["hours_used"] / allowance_hours) * 100.0), 1) if allowance_hours else 0.0
-    if state == "ON":
-        # Live projection: what the month will cost if the current session keeps running.
-        session_s = float(status.get("idle_seconds") or 0)
-        out["projected_hours"] = round(out["hours_used"] + session_s / 3600.0, 2)
-    return out
+    power = _power(request)
+    status = await power.status()
+    measured_s = await power.ledger.seconds_this_month()
+    return {"provider": "OpenHands sandbox", "state": status.get("state"),
+            "running": status.get("state") == "ON", "sandbox": status.get("sandbox") or "",
+            "agent_using": bool(status.get("agent_using")), "agent_connected": bool(status.get("agent_connected")),
+            "last_activity": status.get("last_activity") or "",
+            "hours_used": round(measured_s / 3600.0, 2), "usage_source": "measured by Blackthorn",
+            "idle_stop_seconds": status.get("idle_stop_seconds"),
+            "idle_stop_hours": status.get("idle_stop_hours"),
+            "month": time.strftime("%Y-%m", time.gmtime()), "updated_at": int(time.time())}
 
 
-# ------------------------------------------------------- codespaces: agent channel
-class RegisterBody(BaseModel):
-    name: str
-    port: int = 8787
-    token: str
-    version: str = ""
+# ---------------------------------------------------------------- computer: privacy
+@router.get("/api/computer/privacy")
+async def computer_privacy(request: Request):
+    power = _power(request)
+    return await power.privacy_status()
 
 
-@router.post("/api/codespaces/register")
-async def codespaces_register(request: Request, body: RegisterBody):
-    """An agent inside a codespace announces itself, proving identity with its GitHub token.
-
-    The token must belong to the configured owner *and* be able to read the very codespace that is
-    registering; only then is its session token accepted.
-    """
-    s = svc(request)
-    if s.codespaces is None or s.channel is None:
-        raise _err(503, "computer_unconfigured", "No codespace computer is configured on this server.")
-    header = request.headers.get("authorization") or ""
-    github_token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    if not github_token:
-        raise _err(401, "missing_token", "Registration requires the codespace's GitHub token.")
-    api = s.codespaces.api
+@router.post("/api/computer/privacy/verify")
+async def computer_privacy_verify(request: Request):
+    """Run the leak probes on the computer itself: direct egress, DNS, IPv6, kill-switch failover."""
+    power = _power(request)
     try:
-        me = await _github_get(s.http, github_token, "/user")
-        login = str((me or {}).get("login") or "")
-        if not login:
-            raise _err(401, "bad_token", "The supplied token is not a valid GitHub token.")
-        if api.owner and login.lower() != api.owner.lower():
-            raise _err(403, "wrong_owner", f"This token belongs to {login}, not to the configured owner.")
-        cs = await _github_get(s.http, github_token, f"/user/codespaces/{body.name}")
-        owner = str(((cs or {}).get("owner") or {}).get("login") or "")
-        if not cs or not cs.get("name"):
-            raise _err(404, "codespace_unknown", "That codespace is not visible to the supplied token.")
-        if owner and owner.lower() != login.lower():
-            raise _err(403, "foreign_codespace", "That codespace belongs to a different account.")
-    except HTTPException:
-        raise
+        return await power.privacy_verify()
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "github_unreachable", f"Could not verify the token with GitHub: {type(exc).__name__}") from exc
-    await s.channel.accept_registration(body.name, body.token)
-    s.channel.touch(body.name, version=body.version, port=body.port)
-    log.info("codespace agent registered: %s (%s)", body.name, body.version)
-    return {"ok": True, "name": body.name, "owner": login}
+        raise _err(502, "privacy_verify_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
-@router.get("/api/codespaces/pull")
-async def codespaces_pull(request: Request, name: str = "", version: str = "", port: int = 0):
-    """Long-poll: the agent asks for the next unit of work."""
-    s = svc(request)
-    if s.channel is None:
-        raise _err(503, "computer_unconfigured", "No codespace channel is configured on this server.")
-    if not name:
-        raise _err(400, "missing_name", "The agent must identify its codespace.")
-    header = request.headers.get("authorization") or ""
-    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    expected = await s.channel.token_for(name)
-    if not expected or token != expected:
-        raise _err(401, "unknown_agent", "This codespace agent is not registered.")
-    # A poll proves the machine is alive (presence is updated inside ``pull``); it does NOT prove a
-    # task needs it. Counting polls as activity kept the idle clock at zero for ever, so an idle
-    # codespace would never stop and its hours were wasted.
-    return await s.channel.pull(name, version=version, port=port)
+class PrivacyModeBody(BaseModel):
+    mode: Literal["vpn", "vpn+tor"]
 
 
-@router.post("/api/codespaces/result/{job_id}")
-async def codespaces_result(request: Request, job_id: str):
-    """The agent posts the outcome of one job."""
-    s = svc(request)
-    if s.channel is None:
-        raise _err(503, "computer_unconfigured", "No codespace channel is configured on this server.")
-    body = await request.json()
-    # The caller of the job (``CodespaceComputer.call``) already made the machine busy and touches the
-    # idle clock when it finishes; a result arriving late must not extend the session on its own.
-    accepted = s.channel.submit_result(job_id, body if isinstance(body, dict) else {})
-    return {"ok": True, "accepted": accepted}
-
-
-async def _github_get(http: httpx.AsyncClient, token: str, path: str) -> Dict[str, Any]:
-    resp = await http.get(f"https://api.github.com{path}", timeout=30.0,
-                          headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Blackthorn-Codespaces"})
-    if resp.status_code != 200:
-        raise _err(resp.status_code if resp.status_code in (401, 403, 404) else 502, "github_error",
-                   f"GitHub {path} returned HTTP {resp.status_code}")
+@router.post("/api/computer/privacy/mode")
+async def computer_privacy_mode(request: Request, body: PrivacyModeBody):
+    power = _power(request)
     try:
-        return resp.json()
-    except ValueError:
-        return {}
+        return await power.set_privacy_mode(body.mode)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "privacy_mode_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
 # ----------------------------------------------------------------- computer session
 @router.get("/api/computer/session")
 async def computer_session(request: Request):
-    """Computer session state for the operator: power state, live link, workspace and events."""
-    s = svc(request)
-    out: Dict[str, Any] = {"provider": "GitHub Codespaces"}
-    computer = s.codespaces
-    if computer is None:
-        out["session"] = {"state": "OFF", "error": "unconfigured"}
-        return out
+    """Computer session state for the operator: power, workspace, checkpoint and privacy."""
+    power = svc(request).power
+    if power is None:
+        return {"provider": "OpenHands sandbox", "session": {"state": "OFF", "error": "unconfigured"}}
     try:
-        out["session"] = await computer.lifecycle_snapshot()
+        session = await power.lifecycle_snapshot()
     except Exception as exc:  # noqa: BLE001
-        out["session"] = {"error": type(exc).__name__}
-    out["link"] = s.channel.presence(out["session"].get("name") or "") if s.channel is not None else {}
+        session = {"error": type(exc).__name__}
+    out: Dict[str, Any] = {"provider": "OpenHands sandbox", "session": session}
     try:
-        raw = await s.store.get_setting("codespace_events")
-        out["lifecycle_events"] = (json.loads(raw) if raw else [])[-10:]
-    except Exception:  # noqa: BLE001
-        out["lifecycle_events"] = []
+        out["privacy"] = await power.privacy_status()
+    except Exception as exc:  # noqa: BLE001
+        out["privacy"] = {"applied": False, "error": type(exc).__name__}
     return out
 
 
 @router.post("/api/computer/checkpoint")
 async def computer_checkpoint(request: Request):
-    """Durability barrier: the codespace writes its checkpoint to the persistent disk."""
+    """Durability barrier: publish the workspace snapshot that a replacement sandbox restores."""
     try:
         result = await svc(request).computer.call("/computer/checkpoint", {}, timeout=230.0,
                                                   idempotent=False)
@@ -728,19 +619,73 @@ async def computer_checkpoint(request: Request):
     return result
 
 
-# ------------------------------------------------------------------- Kaggle GPU
-# The GPU is the only part of Blackthorn that spends a limited, unmeterable resource, so every
-# endpoint here answers with the real state rather than an optimistic one.
+# --------------------------------------------------------------- Kaggle GPU model
+# The model Blackthorn serves itself. Every answer here is measured, not assumed: the probe is a
+# real round-trip to the endpoint, and the test route is a real streaming completion.
+def _kaggle(request: Request) -> Any:
+    gpu = getattr(svc(request), "gpu", None)
+    if gpu is None:
+        raise _err(503, "kaggle_unconfigured", "No Kaggle endpoint is configured on this server.")
+    return gpu
+
+
+@router.get("/api/kaggle/status")
+async def kaggle_status(request: Request):
+    """Connection state, latency, power, idle policy and measured weekly usage, in one call."""
+    return await _kaggle(request).panel()
+
+
+@router.get("/api/gpu/status")
+async def gpu_status(request: Request):
+    """Backwards-compatible alias for the panel that used to manage the GPU kernel."""
+    return await _kaggle(request).panel()
+
+
+@router.get("/api/gpu/usage")
+async def gpu_usage(request: Request):
+    """Weekly GPU hours: measured consumption, labelled allowance, live session length."""
+    return await _kaggle(request).usage()
+
+
 class GPUSettingsBody(BaseModel):
-    idle_minutes: Optional[int] = None
-    weekly_hours: Optional[float] = None
+    idle_minutes: Optional[int] = Field(default=None, ge=1, le=600)
+    weekly_hours: Optional[float] = Field(default=None, ge=1, le=200)
 
 
-def _gpu(request: Request) -> Any:
-    s = svc(request)
-    if getattr(s, "gpu", None) is None:
-        raise _err(503, "gpu_unconfigured", "No Kaggle GPU is configured on this server.")
-    return s.gpu
+@router.patch("/api/gpu/settings")
+async def gpu_update_settings(request: Request, body: GPUSettingsBody):
+    """Change the idle window (how long an unused GPU keeps running) or the weekly allowance."""
+    gpu = _kaggle(request)
+    try:
+        settings = await gpu.update_settings(idle_minutes=body.idle_minutes, weekly_hours=body.weekly_hours)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(422, getattr(exc, "code", "gpu_bad_settings"),
+                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
+    return {"settings": settings, "status": await gpu.status()}
+
+
+@router.post("/api/gpu/start")
+async def gpu_start(request: Request):
+    """Turn the GPU on: clear any stop order and run the kernel if it is not serving."""
+    gpu = _kaggle(request)
+    try:
+        result = await gpu.start()
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, getattr(exc, "code", "gpu_start_failed"),
+                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
+    return {**result, "panel": await gpu.panel()}
+
+
+@router.post("/api/gpu/stop")
+async def gpu_stop(request: Request, force: bool = False):
+    """Turn the GPU off. A kernel that is working is not stopped unless ``force`` says so."""
+    gpu = _kaggle(request)
+    try:
+        result = await gpu.stop(force=force)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(409, getattr(exc, "code", "gpu_stop_failed"),
+                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
+    return {**result, "panel": await gpu.panel()}
 
 
 def _kernel_token_ok(request: Request, gpu: Any) -> bool:
@@ -749,96 +694,113 @@ def _kernel_token_ok(request: Request, gpu: Any) -> bool:
     return bool(gpu.kernel_token) and token == gpu.kernel_token
 
 
-@router.get("/api/gpu/status")
-async def gpu_status(request: Request):
-    """Power state, live endpoint, idle clock and what Kaggle says about our kernels."""
-    gpu = _gpu(request)
-    out = await gpu.status()
-    try:
-        out["kernels"] = await gpu.kernel_state()
-    except Exception as exc:  # noqa: BLE001 - the panel still works without Kaggle
-        out["kernels"] = {"error": type(exc).__name__}
-    return out
-
-
-@router.post("/api/gpu/start")
-async def gpu_start(request: Request):
-    gpu = _gpu(request)
-    try:
-        return await gpu.start()
-    except Exception as exc:
-        code = getattr(exc, "code", "gpu_start_failed")
-        raise _err(502, code, getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
-
-
-@router.post("/api/gpu/stop")
-async def gpu_stop(request: Request, force: bool = False):
-    gpu = _gpu(request)
-    try:
-        return await gpu.stop(reason="manual", force=force)
-    except Exception as exc:
-        raise _err(409, getattr(exc, "code", "gpu_stop_failed"),
-                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
-
-
-@router.post("/api/gpu/install")
-async def gpu_install(request: Request):
-    """Download the weights once, into persistent Kaggle storage (CPU session, no GPU quota)."""
-    gpu = _gpu(request)
-    try:
-        return await gpu.install()
-    except Exception as exc:
-        raise _err(502, getattr(exc, "code", "gpu_install_failed"),
-                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
-
-
-@router.post("/api/gpu/installed")
-async def gpu_installed(request: Request):
-    gpu = _gpu(request)
-    return await gpu.mark_installed()
-
-
-@router.get("/api/gpu/usage")
-async def gpu_usage(request: Request):
-    """Weekly GPU hours: measured consumption, labelled allowance, live session length."""
-    gpu = _gpu(request)
-    return await gpu.usage()
-
-
-@router.patch("/api/gpu/settings")
-async def gpu_update_settings(request: Request, body: GPUSettingsBody):
-    gpu = _gpu(request)
-    try:
-        settings = await gpu.update_settings(idle_minutes=body.idle_minutes, weekly_hours=body.weekly_hours)
-    except Exception as exc:
-        raise _err(422, getattr(exc, "code", "gpu_bad_settings"),
-                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
-    return {"settings": settings, "status": await gpu.status()}
-
-
 @router.post("/api/gpu/register")
 async def gpu_register(request: Request):
     """A kernel that is serving Qwen announces its tunnel (authenticated with the GPU token)."""
-    gpu = _gpu(request)
+    gpu = _kaggle(request)
     if not _kernel_token_ok(request, gpu):
         raise _err(401, "gpu_bad_token", "This kernel is not authorised to register.")
     body = await request.json()
     body = body if isinstance(body, dict) else {}
     if not str(body.get("base_url") or "").startswith("http"):
         raise _err(400, "gpu_bad_url", "The kernel must report the public URL it is serving on.")
-    return await gpu.register(base_url=str(body["base_url"]), session=str(body.get("session") or ""),
-                              version=str(body.get("version") or ""),
-                              loaded_seconds=float(body.get("loaded_seconds") or 0),
-                              weights_source=str(body.get("weights_source") or ""))
+    return await gpu.register(base_url=str(body["base_url"]), session=str(body.get("session") or ""))
 
 
 @router.post("/api/gpu/heartbeat")
 async def gpu_heartbeat(request: Request):
     """The kernel asks whether to stop. A busy kernel is never told to stop."""
-    gpu = _gpu(request)
+    gpu = _kaggle(request)
     if not _kernel_token_ok(request, gpu):
         raise _err(401, "gpu_bad_token", "This kernel is not authorised to heartbeat.")
     body = await request.json()
     body = body if isinstance(body, dict) else {}
     return await gpu.heartbeat(busy=bool(body.get("busy")), base_url=str(body.get("base_url") or ""),
                                phase=str(body.get("phase") or ""))
+
+
+@router.post("/api/direct/announce")
+async def direct_announce(request: Request):
+    """The kernel publishes its URL here and asks whether to keep running.
+
+    This is the stop channel for the notebook that actually serves Qwen: it polls every 30 s, so an
+    idle stop or an operator switch reaches the GPU without anyone touching Kaggle.
+    """
+    gpu = _kaggle(request)
+    key = request.headers.get("x-runtime-key") or ""
+    if not gpu.kernel_token or key != gpu.kernel_token:
+        raise _err(401, "gpu_bad_token", "This kernel is not authorised to announce.")
+    body = await request.json()
+    body = body if isinstance(body, dict) else {}
+    if str(body.get("url") or "").startswith("http"):
+        await gpu.register(base_url=str(body["url"]))
+    order = await gpu.heartbeat(busy=False)
+    return {"ok": True, "stop": bool(order.get("stop")), "reason": order.get("reason", "")}
+
+
+@router.post("/api/kaggle/recover")
+async def kaggle_recover(request: Request):
+    """Probe, and re-run the kernel if the endpoint is not answering."""
+    gpu = _kaggle(request)
+    try:
+        return await gpu.ensure()
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "kaggle_recover_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
+class KaggleTestBody(BaseModel):
+    prompt: str = Field(default="Reply with exactly: OK", max_length=400)
+    max_tokens: int = Field(default=512, ge=1, le=2048)
+
+
+@router.post("/api/kaggle/test")
+async def kaggle_test(request: Request, body: Optional[KaggleTestBody] = None):
+    """One real streamed completion, timed end to end (first token, total, tokens, tool calls)."""
+    gpu = _kaggle(request)
+    body = body or KaggleTestBody()
+    state = await gpu.health()
+    if not state.get("ok"):
+        raise _err(502, "kaggle_unreachable", str(state.get("error") or state.get("status") or "offline"))
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+               "ngrok-skip-browser-warning": "1"}
+    if gpu.key:
+        headers["Authorization"] = f"Bearer {gpu.key}"
+    payload = {"model": gpu.model, "stream": True, "max_tokens": body.max_tokens,
+               "messages": [{"role": "user", "content": body.prompt}]}
+    started = time.monotonic()
+    ttft = None
+    text: List[str] = []
+    tool_calls = 0
+    try:
+        async with svc(request).http.stream("POST", f"{gpu.url}/chat/completions", headers=headers,
+                                            json=payload, timeout=httpx.Timeout(180.0, connect=20.0)) as resp:
+            if resp.status_code >= 400:
+                detail = (await resp.aread()).decode("utf-8", "replace")[:200]
+                raise _err(502, "kaggle_test_failed", f"HTTP {resp.status_code}: {detail}")
+            async for line in resp.aiter_lines():
+                line = (line or "").strip()
+                if not line.startswith("data:"):
+                    continue
+                piece = line[5:].strip()
+                if not piece or not piece.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(piece)
+                except ValueError:
+                    continue
+                delta = ((event.get("choices") or [{}])[0] or {}).get("delta") or {}
+                if delta.get("tool_calls"):
+                    tool_calls += 1
+                if delta.get("content"):
+                    if ttft is None:
+                        ttft = int((time.monotonic() - started) * 1000)
+                    text.append(str(delta["content"]))
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "kaggle_test_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+    total = int((time.monotonic() - started) * 1000)
+    answer = "".join(text).strip()
+    return {"ok": bool(answer) or tool_calls > 0, "model": gpu.model, "url": gpu.url,
+            "ttft_ms": ttft, "total_ms": total, "chars": len(answer), "tool_calls": tool_calls,
+            "answer": answer[:400]}

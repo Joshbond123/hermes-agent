@@ -1,0 +1,161 @@
+import { idleText, summarize, type ComputerView } from '../computer'
+import type { PrivacyStatus } from '../types'
+import { Popover } from './Menu'
+
+const STATE_TEXT: Record<string, string> = {
+  ON: 'On', OFF: 'Off', STARTING: 'Starting', STOPPING: 'Pausing', ERROR: 'Error',
+}
+
+/** Header button: state dot, what the computer is doing, and how long it has been idle. */
+export function ComputerButton({ computer, open, onToggle }: { computer: ComputerView; open: boolean; onToggle: () => void }) {
+  const sum = summarize(computer)
+  return (
+    <button
+      type="button"
+      className={`cs-btn tone-${sum.tone}${open ? ' open' : ''}`}
+      onClick={onToggle}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      data-popover-trigger
+      aria-label={`Computer: ${sum.label}${sum.idle ? `, idle ${sum.idle}` : ''}`}
+      title={sum.detail}
+      data-testid="computer-button"
+    >
+      <span className="cs-dot" aria-hidden />
+      <span className="cs-label">{sum.label}</span>
+      {sum.idle && <span className="cs-hours" data-testid="computer-idle">{sum.idle}</span>}
+    </button>
+  )
+}
+
+function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div className="cs-kv">
+      <span>{label}</span>
+      <span className={strong ? 'cs-strong' : undefined}>{value}</span>
+    </div>
+  )
+}
+
+function PrivacyBody({ privacy, busy, onVerify, onMode }: {
+  privacy: PrivacyStatus | null
+  busy: ComputerView['busy']
+  onVerify: () => void
+  onMode: (mode: 'vpn' | 'vpn+tor') => void
+}) {
+  if (!privacy) return <p className="muted small">Reading the privacy layer…</p>
+  if (!privacy.configured) {
+    return (
+      <p className="muted small" data-testid="privacy-state">
+        No WireGuard profile is configured on this server, so the privacy layer is not active.
+      </p>
+    )
+  }
+  if (!privacy.applied) {
+    return (
+      <p className="muted small" data-testid="privacy-state">
+        {privacy.error || 'The privacy layer is not applied on this computer yet; it is applied when the computer starts.'}
+      </p>
+    )
+  }
+  const tor = privacy.mode === 'vpn+tor'
+  const healthy = privacy.kill_switch && privacy.wireproxy === 'up' && (!tor || privacy.tor === 'up')
+  return (
+    <>
+      <div className={`cs-pill tone-${healthy ? 'ok' : 'bad'}`} data-testid="privacy-state">
+        {healthy ? (tor ? 'VPN + Tor active' : 'VPN active') : 'Privacy degraded'}
+      </div>
+      <div className="cs-grid">
+        <div><div className="cs-kv-label">Exit (VPN)</div><div className="cs-kv-value" data-testid="privacy-vpn-ip">{privacy.exit_ip || '—'}</div></div>
+        <div><div className="cs-kv-label">Exit (Tor)</div><div className="cs-kv-value" data-testid="privacy-tor-ip">{privacy.tor_exit_ip || '—'}</div></div>
+        <div><div className="cs-kv-label">DNS</div><div className="cs-kv-value">{privacy.dns || '—'}</div></div>
+        <div><div className="cs-kv-label">Kill switch</div><div className="cs-kv-value">{privacy.kill_switch ? 'on' : 'off'}</div></div>
+      </div>
+      <Row label="WireGuard" value={privacy.wireproxy === 'up' ? 'connected' : 'down'} />
+      <Row label="Tor" value={privacy.tor === 'up' ? 'bootstrapped' : 'down'} />
+      <Row label="Endpoint" value={privacy.endpoint || '—'} />
+      <div className="cs-actions">
+        <button type="button" className="btn" onClick={onVerify} disabled={busy !== null} data-testid="privacy-verify">
+          {busy === 'verify' ? 'Testing…' : 'Run leak test'}
+        </button>
+        <button type="button" className="btn ghost" onClick={() => onMode(tor ? 'vpn' : 'vpn+tor')} disabled={busy !== null} data-testid="privacy-mode">
+          {tor ? 'Use VPN only' : 'Use VPN + Tor'}
+        </button>
+      </div>
+    </>
+  )
+}
+
+/** The computer panel: power, the idle clock, the workspace, and the privacy layer's measured state. */
+export function ComputerPanel({ computer, onClose }: { computer: ComputerView; onClose: () => void }) {
+  const { status, usage, privacy, verify, error, busy } = computer
+  const state = status?.state || usage?.state || 'OFF'
+  const canStop = state === 'ON' || state === 'ERROR'
+  const idle = status ? idleText(status.idle_seconds) : ''
+  const window = status ? idleText(status.idle_stop_seconds) : '3h 0m'
+  return (
+    <Popover className="cs-panel" onClose={onClose} testId="computer-panel">
+      <div className="cs-panel-head">
+        <div>
+          <div className="cs-panel-title">Computer</div>
+          <div className="muted small">{status?.workspace || '/workspace'} · OpenHands sandbox</div>
+        </div>
+        <span className={`cs-pill tone-${state === 'ON' ? 'ok' : state === 'ERROR' ? 'bad' : state === 'OFF' ? 'off' : 'warn'}`} data-testid="computer-state">
+          {STATE_TEXT[state] || state}
+        </span>
+      </div>
+
+      <div className="cs-grid">
+        <div><div className="cs-kv-label">Idle</div><div className="cs-kv-value" data-testid="computer-idle">{state === 'ON' ? idle : '—'}</div></div>
+        <div><div className="cs-kv-label">Pauses after</div><div className="cs-kv-value">{window}</div></div>
+        <div><div className="cs-kv-label">Agent using it</div><div className="cs-kv-value">{status?.agent_using ? 'yes' : 'no'}</div></div>
+        <div><div className="cs-kv-label">Ran this month</div><div className="cs-kv-value">{usage ? `${usage.hours_used.toFixed(1)} h` : '—'}</div></div>
+      </div>
+      {status?.sandbox && <Row label="Sandbox" value={status.sandbox} />}
+      {status?.boot && <Row label="Boot" value={status.boot.slice(0, 8)} />}
+      {(error || status?.error) && <p className="muted small" data-testid="computer-error">{error || status?.error}</p>}
+
+      <div className="cs-actions">
+        {state === 'OFF' || state === 'ERROR' ? (
+          <button type="button" className="btn" onClick={() => void computer.start()} disabled={busy !== null} data-testid="computer-start">
+            {busy === 'start' ? 'Starting…' : 'Start computer'}
+          </button>
+        ) : (
+          <button type="button" className="btn" onClick={() => void computer.stop()} disabled={busy !== null || !canStop} data-testid="computer-stop">
+            {busy === 'stop' ? 'Pausing…' : 'Pause computer'}
+          </button>
+        )}
+        <button type="button" className="btn ghost" onClick={() => void computer.restart()} disabled={busy !== null} data-testid="computer-restart">
+          {busy === 'restart' ? 'Restarting…' : 'Restart'}
+        </button>
+      </div>
+
+      <div className="cs-panel-head" style={{ marginTop: 14 }}>
+        <div>
+          <div className="cs-panel-title">Privacy</div>
+          <div className="muted small">applied on every boot, to every sandbox</div>
+        </div>
+      </div>
+      <PrivacyBody privacy={privacy} busy={busy} onVerify={() => void computer.verifyLeaks()} onMode={(m) => void computer.setMode(m)} />
+      {verify && (
+        <div className="cs-grid" data-testid="privacy-verify-result">
+          <div><div className="cs-kv-label">Direct route</div><div className="cs-kv-value">{(verify as { direct_egress?: string }).direct_egress || '—'}</div></div>
+          <div><div className="cs-kv-label">IPv6</div><div className="cs-kv-value">{(verify as { ipv6_egress?: string }).ipv6_egress || '—'}</div></div>
+          <div><div className="cs-kv-label">DNS resolver</div><div className="cs-kv-value">{(verify as { dns_resolver_ip?: string }).dns_resolver_ip || '—'}</div></div>
+          <div><div className="cs-kv-label">Kill switch</div><div className="cs-kv-value">{(verify as { kill_switch_failover?: string }).kill_switch_failover || '—'}</div></div>
+        </div>
+      )}
+
+      <p className="muted small">
+        A task starts the computer by itself and pauses it after three hours without work. Pausing never deletes
+        files: the workspace, installed packages and privacy configuration survive, so unfinished work resumes.
+      </p>
+      {status?.agent_using && (
+        <p className="cs-note">A task is using the computer, so it will not be paused until the task finishes.</p>
+      )}
+      <div className="cs-foot muted small">
+        Updated {new Date(computer.fetchedAt || Date.now()).toLocaleTimeString()} · refreshes every few seconds
+      </div>
+    </Popover>
+  )
+}

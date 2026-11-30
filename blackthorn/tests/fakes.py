@@ -199,7 +199,7 @@ class FakeBackend:
         async def info(request: Request):
             if not authed(request):
                 return JSONResponse({"detail": "no"}, status_code=401)
-            return {"workspace": "/workspace", "hostname": "fake-codespace", "gpu": "none (GitHub Codespace)",
+            return {"workspace": "/workspace", "hostname": "fake-sandbox", "gpu": "none (OpenHands sandbox)",
                     "disk_free_gb": 26.4, "disk_total_gb": 32.0, "cuda_available": False, "platform": "Linux",
                     "python": "3.12"}
 

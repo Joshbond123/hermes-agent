@@ -1,0 +1,247 @@
+"""The GPU controller: on/off, the 20-minute idle stop, and measured weekly hours.
+
+These exercise the real ``KaggleDirectEndpoint`` power path against an in-memory store and a fake
+task registry, so the numbers and decisions asserted here are the ones that ship.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+
+import httpx
+import pytest
+
+from blackthorn import kaggle_endpoint as mod
+from blackthorn.kaggle_endpoint import KaggleDirectEndpoint, KaggleEndpointError
+
+
+class FakeStore:
+    def __init__(self):
+        self.settings = {}
+
+    async def get_setting(self, key):
+        return self.settings.get(key)
+
+    async def set_setting(self, key, value):
+        self.settings[key] = value
+
+
+class FakeRuns:
+    def __init__(self, active=0):
+        self._active = active
+
+    def active_count(self):
+        return self._active
+
+
+def make_endpoint(*, runs_active=0, serving=True):
+    ep = KaggleDirectEndpoint(http=None, store=FakeStore(), url="https://tunnel.example/v1",
+                              key="sk-local", model="qwen3.8-27b-uncensored-q6_k",
+                              runs=FakeRuns(runs_active), username="u", kaggle_key="k")
+    if serving:
+        ep._health = {"ok": True, "status": "ONLINE", "model": ep.model, "url": ep.url,
+                      "checked_at": int(time.time())}
+        ep._checked = time.time()  # inside the TTL: the probe result is reused, not re-run
+    return ep
+
+
+async def test_the_idle_window_defaults_to_twenty_minutes():
+    ep = make_endpoint()
+    settings = await ep.settings()
+    assert settings["idle_minutes"] == 20
+    assert 20 in settings["idle_choices"]
+
+
+async def test_a_gpu_idle_past_the_window_is_told_to_stop():
+    ep = make_endpoint()
+    await ep._save_power(last_activity=time.time() - 21 * 60)
+    await ep.check_idle()
+    assert (await ep._power())["stop_requested"] is True
+    assert ep.live_endpoints == {}, "a stopped GPU must leave the model catalogue at once"
+
+
+async def test_a_gpu_inside_the_window_keeps_running():
+    ep = make_endpoint()
+    await ep._save_power(last_activity=time.time() - 19 * 60)
+    await ep.check_idle()
+    assert (await ep._power()).get("stop_requested") in (None, False)
+
+
+async def test_a_running_task_is_never_stopped_and_restarts_the_clock():
+    ep = make_endpoint(runs_active=1)
+    await ep._save_power(last_activity=time.time() - 21 * 60)
+    await ep.check_idle()
+    power = await ep._power()
+    assert not power.get("stop_requested")
+    assert time.time() - float(power["last_activity"]) < 5
+
+
+async def test_the_switch_turns_the_gpu_back_on_and_the_kernel_is_told():
+    ep = make_endpoint(serving=False)
+    await ep.stop()
+    assert ep.live_endpoints == {}
+    result = await ep.start()
+    assert result["ok"] is True
+    assert (await ep._power())["stop_requested"] is False
+    assert ep._stop_flag is False
+
+
+async def test_a_switched_off_gpu_is_not_restarted_by_the_health_loop(monkeypatch):
+    ep = make_endpoint(serving=False)
+    await ep.stop()
+    calls = []
+
+    async def fake_restart(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(ep, "restart", fake_restart)
+    state = await ep.ensure()
+    assert calls == [], "recovery must not spend quota behind an operator who switched it off"
+    assert state["recovery"]["ok"] is False
+
+
+async def test_a_busy_gpu_refuses_a_stop_unless_it_is_forced():
+    ep = make_endpoint(runs_active=1)
+    with pytest.raises(KaggleEndpointError):
+        await ep.stop()
+    await ep.stop(force=True)
+    assert (await ep._power())["stop_requested"] is True
+
+
+async def test_the_kernel_heartbeat_carries_the_stop_order():
+    ep = make_endpoint()
+    assert (await ep.heartbeat(busy=False))["stop"] is False
+    await ep.stop()
+    assert (await ep.heartbeat(busy=False))["stop"] is True
+    await ep.start()
+    assert (await ep.heartbeat(busy=False))["stop"] is False
+
+
+async def test_a_busy_kernel_is_never_told_to_stop():
+    ep = make_endpoint()
+    await ep.stop()
+    assert (await ep.heartbeat(busy=True))["stop"] is False
+
+
+async def test_weekly_hours_are_measured_from_observed_sessions():
+    ep = make_endpoint()
+    now = time.time()
+    await ep._write(mod.SESSIONS_KEY, [
+        {"start": now - 7200, "end": now - 3600},      # one hour, this week
+        {"start": now - 1800, "end": None},            # the session that is open now
+    ])
+    usage = await ep.usage()
+    assert usage["hours_used"] >= 1.0
+    assert usage["hours_total"] == 30.0
+    assert 0 < usage["hours_remaining"] < 30
+    assert usage["sessions_this_week"] == 2
+    assert "measured" in usage["usage_source"]
+
+
+async def test_the_allowance_is_a_labelled_setting_that_can_be_corrected():
+    ep = make_endpoint()
+    settings = await ep.update_settings(weekly_hours=45.5, idle_minutes=30)
+    assert settings["weekly_hours"] == 45.5 and settings["idle_minutes"] == 30
+    assert (await ep.settings())["idle_minutes"] == 30
+    with pytest.raises(KaggleEndpointError):
+        await ep.update_settings(weekly_hours=0)
+
+
+async def test_the_panel_reports_power_quota_and_settings_together():
+    ep = make_endpoint()
+    panel = await ep.panel()
+    assert panel["power"]["on"] is True
+    assert panel["usage"]["hours_total"] == 30.0
+    assert panel["settings"]["idle_minutes"] == 20
+    assert panel["health"]["ok"] is True
+
+
+# --------------------------------------------------------------------- stop channel
+def _notebook(cell_source: str) -> str:
+    return json.dumps({"cells": [{"cell_type": "markdown", "source": "x"},
+                                 {"cell_type": "code", "source": cell_source}],
+                       "metadata": {}, "nbformat": 4, "nbformat_minor": 5})
+
+
+KERNEL_CELL = '''CONFIG = _vexa_json.loads("{\\"servedModel\\":\\"m\\",\\"announceUrl\\":\\"\\",\\"announceKey\\":\\"\\"}")
+
+
+def announce_loop(url):
+    while not stop_event.is_set():
+        stop_event.wait(300)
+        if not stop_event.is_set():
+            announce(url)
+
+
+def direct_main():
+    threading.Thread(target=announce_loop, args=(url,), daemon=True).start()
+'''
+
+
+def test_the_patched_kernel_polls_this_deployment_for_a_stop_order():
+    out = mod.patch_kernel_source(_notebook(KERNEL_CELL), announce_url="https://app.example/",
+                                  announce_key="vx-secret")
+    code = "".join(json.loads(out)["cells"][1]["source"])
+    assert '\\"announceUrl\\":\\"https://app.example\\"' in code
+    assert '\\"announceKey\\":\\"vx-secret\\"' in code
+    assert "def control_loop(url):" in code and "target=control_loop" in code
+    compile(code, "kernel", "exec")
+
+
+def test_a_kernel_that_changed_shape_is_refused_instead_of_half_patched():
+    with pytest.raises(KaggleEndpointError):
+        mod.patch_kernel_source(_notebook("print('hello')\n"), announce_url="https://app.example",
+                                announce_key="k")
+    with pytest.raises(KaggleEndpointError):
+        mod.patch_kernel_source("not json", announce_url="https://app.example", announce_key="k")
+
+
+async def test_the_control_key_is_minted_once_and_kept():
+    ep = make_endpoint()
+    first = await ep.kernel_control_key()
+    assert first.startswith("vx-")
+    ep2 = KaggleDirectEndpoint(http=None, store=ep.store, url=ep.url, key="k", model=ep.model)
+    assert await ep2.kernel_control_key() == first
+
+
+class FakePush(httpx.AsyncClient):
+    """Kaggle's push API answers 200 with hasError when the weekly quota is spent."""
+
+    def __init__(self, reply, status=200):
+        super().__init__()
+        self.reply, self.status, self.calls = reply, status, []
+
+    async def post(self, url, **kwargs):
+        self.calls.append(url)
+        return httpx.Response(self.status, json=self.reply)
+
+
+async def test_a_quota_refusal_is_reported_and_not_retried_every_minute():
+    http = FakePush({"hasError": True, "error": "Maximum weekly GPU quota of 30.00 hours reached.",
+                     "versionNumber": 0})
+    ep = KaggleDirectEndpoint(http, store=FakeStore(), url="https://tunnel.example/v1", key="k",
+                              model="m", username="u", kaggle_key="k",
+                              public_url="https://app.example")
+    ep._source = _notebook(KERNEL_CELL)
+    ep._kernel_config = {}
+    first = await ep.restart(force=True)
+    assert first["ok"] is False and first["quota"] is True
+    assert "quota" in first["error"]
+    calls = len(http.calls)
+    second = await ep.restart(force=True)
+    assert second["quota"] is True and len(http.calls) == calls, "the week is spent; do not re-push"
+    panel = await ep.panel()
+    assert panel["power"]["quota_blocked"] is True
+    assert "quota" in panel["power"]["last_start_error"]
+
+
+async def test_a_refused_run_does_not_look_like_a_starting_gpu():
+    http = FakePush({"hasError": True, "error": "Maximum weekly GPU quota of 30.00 hours reached."})
+    ep = KaggleDirectEndpoint(http, store=FakeStore(), url="", key="k", model="m",
+                              username="u", kaggle_key="k", public_url="https://app.example")
+    ep._quota_blocked_until = time.time() + 600
+    ep._quota_message = "Maximum weekly GPU quota of 30.00 hours reached."
+    out = await ep.start()
+    assert out["ok"] is False and out["state"] == "BLOCKED"

@@ -1,138 +1,215 @@
-import { useEffect, useRef } from 'react'
-import type { GpuView } from '../gpu'
-import { clock } from '../gpu'
+import { useState } from 'react'
+import type { KaggleView } from '../kaggle'
+import { Popover } from './Menu'
+
+/** Header chip for the self-hosted model: green only when the endpoint actually answered. */
+export function KaggleButton({ kaggle, open, onToggle }: { kaggle: KaggleView; open: boolean; onToggle: () => void }) {
+  const health = kaggle.status?.health
+  const power = kaggle.status?.power
+  const starting = power?.starting || health?.status === 'STARTING' || health?.status === 'LOADING'
+  const off = power ? !power.on : false
+  const tone = health?.ok ? 'ok' : starting ? 'warn' : off ? 'idle' : health ? 'bad' : 'idle'
+  const label = health?.ok ? 'GPU on' : starting ? 'GPU booting' : off ? 'GPU off' : health ? 'GPU down' : 'GPU'
+  const hours = kaggle.status?.usage?.hours_remaining
+  return (
+    <button
+      type="button"
+      className={`cs-btn tone-${tone}${open ? ' open' : ''}`}
+      onClick={onToggle}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      data-popover-trigger
+      title={health?.error || power?.stop_reason || kaggle.status?.url || 'The Kaggle GPU that serves Qwen'}
+      data-testid="gpu-button"
+    >
+      <span className="cs-dot" aria-hidden />
+      <span className="cs-label">{label}</span>
+      {health?.ok && health.latency_ms ? <span className="cs-hours">{health.latency_ms} ms</span> : null}
+      {!health?.ok && hours != null ? <span className="cs-hours">{hours} h left</span> : null}
+    </button>
+  )
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="cs-kv">
+      <span>{label}</span>
+      <span>{value}</span>
+    </div>
+  )
+}
+
+function clock(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h > 0 ? `${h} h ${m} min` : `${m} min`
+}
 
 /**
- * The header's GPU control.
+ * The GPU controller: the one place the Kaggle GPU is switched on and off.
  *
- * Switching the GPU on starts a real Kaggle session that serves Qwen; switching it off releases the
- * quota. The trigger always shows the true server state, and the panel shows *measured* hours — the
- * allowance is displayed with the note that says where it came from, because Kaggle publishes no
- * usage API and a made-up number would be worse than no number.
+ * Everything it shows is measured by the server — the probe result, the session length, and the
+ * weekly hours spent, which are summed from this deployment's own observed sessions. Kaggle
+ * publishes no usage API, so the weekly allowance is a labelled setting the operator can correct
+ * to the figure in their account; the bar plots measured hours against it.
  */
-export function GpuPanel({ gpu, open, onToggle, onClose }: {
-  gpu: GpuView
+export function GpuPanel({ kaggle, open, onToggle, onClose }: {
+  kaggle: KaggleView
   open: boolean
   onToggle: () => void
   onClose: () => void
 }) {
-  const wrap = useRef<HTMLDivElement>(null)
-  const status = gpu.status
-
-  useEffect(() => {
-    if (!open) return
-    const onDoc = (e: MouseEvent) => {
-      if (wrap.current && !wrap.current.contains(e.target as Node)) onClose()
+  const [busy, setBusy] = useState<'recover' | 'test' | 'power' | null>(null)
+  const [idleDraft, setIdleDraft] = useState<number | null>(null)
+  const [quotaDraft, setQuotaDraft] = useState<string>('')
+  const health = kaggle.status?.health
+  const power = kaggle.status?.power
+  const usage = kaggle.status?.usage
+  const settings = kaggle.status?.settings
+  const running = power ? power.on : Boolean(health?.ok)
+  const run = async (kind: 'recover' | 'test' | 'power') => {
+    setBusy(kind)
+    try {
+      if (kind === 'recover') await kaggle.recover()
+      else if (kind === 'test') await kaggle.runTest()
+      else await kaggle.power(!running)
+    } finally {
+      setBusy(null)
     }
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    document.addEventListener('mousedown', onDoc)
-    document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey) }
-  }, [open, onClose])
-
-  const state = status?.state ?? 'OFF'
-  const on = state === 'READY' || state === 'STARTING' || state === 'LOADING'
-  const tone = state === 'READY' ? 'on' : state === 'ERROR' ? 'bad' : on ? 'wait' : ''
-  const label = state === 'READY' ? 'GPU on'
-    : state === 'STARTING' ? 'GPU starting'
-    : state === 'LOADING' ? 'GPU loading'
-    : state === 'STOPPING' ? 'GPU stopping'
-    : state === 'ERROR' ? 'GPU error'
-    : 'GPU off'
-
-  const usage = gpu.usage
-  const idle = status?.settings.idle_minutes ?? 15
-  const choices = status?.settings.idle_choices ?? [5, 10, 15, 30, 45, 60]
-
+  }
+  const percent = usage?.percent_used ?? 0
+  const quotaTone = percent >= 90 ? 'bad' : percent >= 70 ? 'warn' : 'ok'
+  const state = health?.ok ? (health.status || 'ONLINE') : power?.starting ? 'STARTING' : power && !power.on ? 'OFF' : health?.status || (kaggle.loading ? 'CHECKING' : 'UNKNOWN')
+  const powerNote = !power ? ''
+    : power.busy ? `Working: ${power.busy} — it will not stop now`
+    : !power.on ? (power.stop_reason || 'Switched off')
+    : power.last_activity ? `Stops after ${settings?.idle_minutes ?? 20} min idle · last used ${new Date(power.last_activity * 1000).toLocaleTimeString()}`
+    : `Stops after ${settings?.idle_minutes ?? 20} min idle`
   return (
-    <div className="rel gpu-picker" ref={wrap}>
-      <button
-        type="button"
-        className={`gpu-trigger ${tone}${open ? ' open' : ''}`}
-        onClick={onToggle}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        data-testid="gpu-button"
-        title={`${label}${status?.busy ? ` · ${status.busy}` : ''}`}
-      >
-        <span className={`gpu-dot ${tone}`} aria-hidden="true" />
-        <span className="gpu-name" data-testid="gpu-state">{label}</span>
-      </button>
-
+    <div className="rel">
+      <KaggleButton kaggle={kaggle} open={open} onToggle={onToggle} />
       {open && (
-        <div className="gpu-menu" role="dialog" aria-label="Kaggle GPU" data-testid="gpu-menu">
-          <div className="gpu-head">
-            <span>Kaggle GPU</span>
-            {status?.session_seconds ? <span className="mono" data-testid="gpu-session">{clock(status.session_seconds)}</span> : null}
+        <Popover className="cs-panel" onClose={onClose} testId="gpu-panel">
+          <div className="cs-panel-head">
+            <div>
+              <div className="cs-panel-title">{kaggle.status?.label || 'Kaggle GPU model'}</div>
+              <div className="muted small">{kaggle.status?.kernel || 'black797/vexa-direct-gpu-endpoint'}</div>
+            </div>
+            <span className={`cs-pill tone-${health?.ok ? 'ok' : power?.starting ? 'warn' : power && !power.on ? 'off' : health ? 'bad' : 'warn'}`} data-testid="gpu-state">
+              {state}
+            </span>
           </div>
 
-          <div className="gpu-row gpu-power">
+          <div className="cs-power">
+            <div>
+              <div className="cs-kv-label">GPU</div>
+              <div className="cs-power-state" data-testid="gpu-power-state">{running ? 'On' : 'Off'}</div>
+              {powerNote && <div className="muted small">{powerNote}</div>}
+            </div>
             <button
               type="button"
-              className={`gpu-btn on${on ? ' active' : ''}`}
-              onClick={() => void gpu.start()}
-              disabled={gpu.busy || state === 'STARTING' || state === 'LOADING' || state === 'READY'}
-              data-testid="gpu-on"
+              className={`btn ${running ? 'ghost' : ''}`}
+              onClick={() => void run('power')}
+              disabled={busy !== null || (!running && !kaggle.status?.restartable)}
+              data-testid="gpu-power"
             >
-              Turn on
-            </button>
-            <button
-              type="button"
-              className={`gpu-btn off${!on ? ' active' : ''}`}
-              onClick={() => void gpu.stop()}
-              // The server refuses this while work is running; the button says so before it is pressed.
-              disabled={gpu.busy || !on || Boolean(status?.busy)}
-              data-testid="gpu-off"
-            >
-              Turn off
+              {busy === 'power' ? 'Switching…' : running ? 'Turn GPU off' : 'Turn GPU on'}
             </button>
           </div>
 
-          {status?.phase && state !== 'OFF' && state !== 'READY' ? (
-            <div className="gpu-line" data-testid="gpu-phase">{status.phase}</div>
-          ) : null}
-          {status?.busy ? <div className="gpu-line warn" data-testid="gpu-busy">{status.busy} — the GPU will not be switched off mid-task.</div> : null}
-          {status?.state === 'READY' ? (
-            <div className="gpu-line ok" data-testid="gpu-serving">
-              Qwen is answering from {status.weights_source || 'the persistent cache'}
-              {status.loaded_seconds ? ` · ready in ${Math.round(status.loaded_seconds)}s` : ''}
+          <div className="cs-quota" data-testid="gpu-quota">
+            <div className="cs-bar-head">
+              <span>Weekly GPU hours</span>
+              <span data-testid="gpu-quota-numbers">{usage ? `${usage.hours_used} / ${usage.hours_total} h` : '—'}</span>
             </div>
-          ) : null}
-          {status?.error ? <div className="gpu-line error" data-testid="gpu-error">{status.error}</div> : null}
-          {gpu.error ? <div className="gpu-line error" data-testid="gpu-client-error">{gpu.error}</div> : null}
-          {status && !status.dataset && status.kernels?.install === 'error' ? (
-            <button type="button" className="gpu-install" onClick={() => void gpu.install()} data-testid="gpu-install">
-              Install the model on Kaggle (one download, no GPU quota)
-            </button>
-          ) : null}
-
-          <label className="gpu-timer">
-            <span>Switch off after</span>
-            <select
-              value={idle}
-              onChange={(e) => void gpu.setTimer(Number(e.target.value))}
-              data-testid="gpu-timer"
+            <div
+              className={`cs-bar tone-${quotaTone}`}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent}
+              aria-label="Weekly GPU hours used"
+              data-testid="gpu-quota-bar"
             >
-              {choices.map((m) => <option key={m} value={m}>{m} min idle</option>)}
-              {choices.includes(idle) ? null : <option value={idle}>{idle} min idle</option>}
-            </select>
-          </label>
-
-          <div className="gpu-usage" data-testid="gpu-usage">
-            <div className="gpu-usage-head">This week <span className="dim">since {usage?.week_label ?? '—'}</span></div>
-            <div className="gpu-bar" aria-hidden="true">
-              <span style={{ width: `${Math.min(100, usage?.percent_used ?? 0)}%` }} />
+              <i style={{ width: `${Math.min(100, percent)}%` }} />
             </div>
-            <dl>
-              <div><dt>Available</dt><dd data-testid="gpu-hours-total">{(usage?.hours_total ?? 0).toFixed(1)} h</dd></div>
-              <div><dt>Used</dt><dd data-testid="gpu-hours-used">{(usage?.hours_used ?? 0).toFixed(2)} h</dd></div>
-              <div><dt>Remaining</dt><dd data-testid="gpu-hours-left">{(usage?.hours_remaining ?? 0).toFixed(2)} h</dd></div>
-              <div><dt>Used</dt><dd data-testid="gpu-percent">{(usage?.percent_used ?? 0).toFixed(1)}%</dd></div>
-              <div><dt>Session</dt><dd data-testid="gpu-session-usage">{clock(usage?.current_session_seconds)}</dd></div>
-            </dl>
-            <p className="gpu-basis" data-testid="gpu-basis">{usage?.hours_basis}</p>
+            <div className="cs-bar-legend" data-testid="gpu-quota-legend">
+              <span>{usage ? `${usage.hours_remaining} h left` : '—'}</span>
+              <span>{usage ? `week of ${usage.week_label} · ${usage.sessions_this_week} session(s)` : ''}</span>
+            </div>
           </div>
-        </div>
+
+          <div className="cs-grid">
+            <div><div className="cs-kv-label">Latency</div><div className="cs-kv-value" data-testid="gpu-latency">{health?.latency_ms != null ? `${health.latency_ms} ms` : '—'}</div></div>
+            <div><div className="cs-kv-label">Model</div><div className="cs-kv-value">{kaggle.status?.model || '—'}</div></div>
+            <div><div className="cs-kv-label">Session</div><div className="cs-kv-value">{usage ? clock(usage.current_session_seconds) : '—'}</div></div>
+            <div><div className="cs-kv-label">Checked</div><div className="cs-kv-value">{health?.checked_at ? new Date(health.checked_at * 1000).toLocaleTimeString() : '—'}</div></div>
+          </div>
+          {kaggle.status?.url && <Row label="Endpoint" value={kaggle.status.url} />}
+          {health?.error && <p className="muted small" data-testid="gpu-error">{health.error}</p>}
+          {kaggle.error && <p className="muted small">{kaggle.error}</p>}
+
+          {kaggle.test && (
+            <div className="cs-grid" data-testid="gpu-test-result">
+              <div><div className="cs-kv-label">First token</div><div className="cs-kv-value">{kaggle.test.ttft_ms != null ? `${kaggle.test.ttft_ms} ms` : '—'}</div></div>
+              <div><div className="cs-kv-label">Full answer</div><div className="cs-kv-value">{kaggle.test.total_ms} ms</div></div>
+              <div><div className="cs-kv-label">Answer</div><div className="cs-kv-value">{kaggle.test.answer || '(tool call)'}</div></div>
+              <div><div className="cs-kv-label">Tool calls</div><div className="cs-kv-value">{kaggle.test.tool_calls}</div></div>
+            </div>
+          )}
+
+          <div className="cs-actions">
+            <button type="button" className="btn" onClick={() => void run('test')} disabled={busy !== null || !health?.ok} data-testid="gpu-test">
+              {busy === 'test' ? 'Asking the model…' : 'Send a test prompt'}
+            </button>
+            <button type="button" className="btn ghost" onClick={() => void run('recover')} disabled={busy !== null || !kaggle.status?.restartable} data-testid="gpu-recover">
+              {busy === 'recover' ? 'Re-running the kernel…' : 'Recover endpoint'}
+            </button>
+          </div>
+
+          <div className="cs-settings">
+            <label className="cs-field">
+              <span>Idle stop</span>
+              <select
+                value={idleDraft ?? settings?.idle_minutes ?? 20}
+                disabled={busy !== null || !settings}
+                onChange={(e) => { const v = Number(e.target.value); setIdleDraft(v); void kaggle.saveSettings({ idle_minutes: v }) }}
+                data-testid="gpu-idle-select"
+              >
+                {(settings?.idle_choices ?? [5, 10, 15, 20, 30, 45, 60]).map((m) => (
+                  <option key={m} value={m}>{m} min</option>
+                ))}
+              </select>
+            </label>
+            <label className="cs-field">
+              <span>Weekly allowance</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                step={0.5}
+                value={quotaDraft || (settings ? String(settings.weekly_hours) : '')}
+                placeholder={settings ? String(settings.weekly_hours) : '30'}
+                disabled={busy !== null || !settings}
+                onChange={(e) => setQuotaDraft(e.target.value)}
+                onBlur={() => {
+                  const v = Number(quotaDraft)
+                  if (quotaDraft && Number.isFinite(v) && v !== settings?.weekly_hours) void kaggle.saveSettings({ weekly_hours: v })
+                  setQuotaDraft('')
+                }}
+                data-testid="gpu-quota-input"
+              />
+            </label>
+          </div>
+          <p className="muted small">
+            {usage?.hours_basis || 'Hours used are measured from this server\'s own sessions; the allowance is a setting.'}
+          </p>
+          <p className="muted small">
+            Recovery re-runs the Kaggle kernel and waits for the endpoint to answer again; a working kernel is
+            never interrupted. The model is offered in the picker only while this probe succeeds.
+          </p>
+        </Popover>
       )}
     </div>
   )

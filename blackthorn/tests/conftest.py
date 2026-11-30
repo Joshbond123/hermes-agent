@@ -18,7 +18,7 @@ from blackthorn.app import build_services, create_app
 from blackthorn.config import Settings
 from blackthorn.sql import SqliteExecutor
 
-from .fake_codespaces import BackendBridge, FakeChannel, FakeCodespaceAPI
+from .fake_computer import attach_fake_computer
 from .fakes import FakeBackend, ServerThread
 
 pytest_plugins = ("pytest_asyncio",)
@@ -28,10 +28,10 @@ class Stack:
     """The real Blackthorn app + the fake model/computer backend, both on real sockets."""
 
     def __init__(self, backend: FakeBackend, backend_srv: ServerThread, app_srv: ServerThread, services, executor,
-                 codespaces=None):
+                 power=None):
         self.backend, self.backend_srv, self.app_srv = backend, backend_srv, app_srv
         self.services, self.executor = services, executor
-        self.codespaces = codespaces
+        self.power = power
         self.url = app_srv.url
 
     async def set_model(self, url: str | None = None, key: str = "test-key", model: str = "nvidia/nemotron-3-ultra-550b-a55b") -> None:
@@ -42,8 +42,8 @@ class Stack:
         self.services.resolver.invalidate()
 
     def computer(self):
-        """The fake codespace the app is wired to."""
-        return self.codespaces
+        """The fake sandbox the app is wired to."""
+        return self.power
 
     async def stream(self, payload: Dict, client: httpx.AsyncClient | None = None) -> "Streamed":
         """POST /api/chat/stream and collect every SSE event with its arrival time."""
@@ -108,10 +108,9 @@ class Streamed:
         return self.of("run.start")[0]["session_id"]
 
 
-def fake_codespace(services, *, backend_url: str = "", state: str = "ON", name: str = "blackthorn-test-abc123"):
-    """Attach a fake codespace computer to a Services instance (no network, real manager code)."""
-    from .fake_codespaces import attach_fake_codespace
-    return attach_fake_codespace(services, backend_url, name=name, state=state)
+def fake_computer(services, *, backend_url: str = "", state: str = "ON", name: str = "fakeSandbox0001"):
+    """Attach a fake OpenHands computer to a Services instance (no network, real route code)."""
+    return attach_fake_computer(services, backend_url, state=state)
 
 
 @pytest.fixture(autouse=True)
@@ -138,8 +137,8 @@ async def stack(tmp_path) -> AsyncIterator[Stack]:
     app = create_app(settings, services=services)
     app_srv = ServerThread(app).start()
     s = Stack(backend, backend_srv, app_srv, services, executor)
-    s.codespaces = fake_codespace(services, backend_url=backend_srv.url)
-    s.services.computer = s.codespaces            # the tools must talk to the codespace, not the network
+    s.power = fake_computer(services, backend_url=backend_srv.url)
+    s.services.computer = s.power            # the tools must talk to the sandbox, not the network
     await services.store.ensure_schema()
     await s.set_model()
     try:
@@ -155,7 +154,7 @@ async def stack(tmp_path) -> AsyncIterator[Stack]:
 
 
 # ======================================================================================================
-# Real-browser fixtures: the production UI build served by the real app and a fake codespace.
+# Real-browser fixtures: the production UI build served by the real app and a fake sandbox.
 # ======================================================================================================
 UI_DIR = Path(__file__).resolve().parents[1] / "static"
 
@@ -171,8 +170,8 @@ async def ui_stack() -> AsyncIterator[Stack]:
     app = create_app(settings, services=services)
     app_srv = ServerThread(app).start()
     s = Stack(backend, backend_srv, app_srv, services, executor)
-    s.codespaces = fake_codespace(services, backend_url=backend_srv.url)
-    s.services.computer = s.codespaces
+    s.power = fake_computer(services, backend_url=backend_srv.url)
+    s.services.computer = s.power
     await services.store.ensure_schema()
     await s.set_model()
     try:

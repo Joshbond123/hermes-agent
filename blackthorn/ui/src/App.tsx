@@ -7,9 +7,9 @@ import { Header } from './components/Header'
 import { Sidebar } from './components/Sidebar'
 import { SettingsDialog } from './components/Settings'
 import { Toasts, type Toast } from './components/Toasts'
-import { useCodespaces } from './codespaces'
+import { useComputer } from './computer'
 import { useModels } from './models'
-import { useGpu } from './gpu'
+import { useKaggle } from './kaggle'
 import { attachRun, startRun, type Outcome, type RunHandle } from './sse'
 import { initialState, reducer } from './state'
 import type { ServerEvent, Session, VersionInfo } from './types'
@@ -37,7 +37,7 @@ export default function App() {
   const [sidebarPref, setSidebarPref] = useState(() => localStorage.getItem('bt.sidebar') !== '0')
   const [drawer, setDrawer] = useState(false)
   const sidebarOpen = narrow ? drawer : sidebarPref
-  const [codespacesOpen, setCodespacesOpen] = useState(false)
+  const [computerOpen, setComputerOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [deleting, setDeleting] = useState<Session | null>(null)
   const [deleteBusy, setDeleteBusy] = useState(false)
@@ -63,10 +63,10 @@ export default function App() {
     setToasts((t) => [...t.slice(-3), { id, kind, text }])
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' ? 7000 : 3500)
   }, [])
-  const codespaces = useCodespaces(codespacesOpen, notify)
+  const computer = useComputer(computerOpen, notify)
   const models = useModels(state.chat.sessionId, state.chat.run !== null)
   const [modelOpen, setModelOpen] = useState(false)
-  const gpu = useGpu()
+  const kaggle = useKaggle()
   const [gpuOpen, setGpuOpen] = useState(false)
   // The model for the very next message: the conversation's own when it has one, else the last pick.
   const chosenModel = useRef<string>('')
@@ -212,9 +212,9 @@ export default function App() {
   // ---------------------------------------------------------------- sending
   const failedToStart = useCallback((err: unknown) => {
     const e = err instanceof ApiError ? err : new ApiError(0, 'network', 'Could not reach the server. Your message was not sent.')
-    if (e.code.startsWith('model_') || e.code.startsWith('codespace')) void codespaces.refresh()
+    if (e.code.startsWith('model_') || e.code.startsWith('computer')) void computer.refresh()
     notify('error', e.message)
-  }, [codespaces, notify])
+  }, [computer, notify])
 
   const send = useCallback(async (text: string, files: AttachedFile[]): Promise<boolean> => {
     if (stateRef.current.chat.run) return false
@@ -310,32 +310,33 @@ export default function App() {
   // The computer starts by itself when a task needs it, so there is nothing to "turn on" here.
   // The banner only speaks when the computer genuinely cannot work (a real error), not while it boots.
   const banner = useMemo(() => {
-    const state = codespaces.status?.state
-    if (state === 'ERROR') {
+    const st = computer.status?.state
+    if (st === 'ERROR') {
       return (
-        <div className="banner bad" data-testid="codespaces-banner" role="status">
-          <span>Computer problem: {codespaces.status?.error || 'the codespace reported an error'}.</span>
-          <button type="button" className="link" onClick={() => setCodespacesOpen(true)}>Details</button>
+        <div className="banner bad" data-testid="computer-banner" role="status">
+          <span>Computer problem: {computer.status?.error || 'the sandbox reported an error'}.</span>
+          <button type="button" className="link" onClick={() => setComputerOpen(true)}>Details</button>
         </div>
       )
     }
-    if (codespaces.error && !codespaces.status) {
+    if (computer.error && !computer.status) {
       return (
-        <div className="banner warn" data-testid="codespaces-banner" role="status">
-          <span>{codespaces.error} The assistant will start it when a task needs it.</span>
+        <div className="banner warn" data-testid="computer-banner" role="status">
+          <span>{computer.error} The assistant will start it when a task needs it.</span>
         </div>
       )
     }
-    if (codespaces.usage && codespaces.usage.hours_remaining <= 0.5) {
+    const privacy = computer.privacy
+    if (privacy?.configured && privacy.applied && privacy.kill_switch === false) {
       return (
-        <div className="banner warn" data-testid="codespaces-banner" role="status">
-          <span>Only {codespaces.usage.hours_remaining.toFixed(1)}h of Codespaces time left this month.</span>
-          <button type="button" className="link" onClick={() => setCodespacesOpen(true)}>Usage</button>
+        <div className="banner warn" data-testid="privacy-banner" role="status">
+          <span>The privacy kill switch is not active on the computer; traffic may leave directly.</span>
+          <button type="button" className="link" onClick={() => setComputerOpen(true)}>Privacy</button>
         </div>
       )
     }
     return null
-  }, [codespaces.status, codespaces.error, codespaces.usage])
+  }, [computer.status, computer.error, computer.privacy])
 
   return (
     <div className={`app${sidebarOpen && !narrow ? ' with-sidebar' : ''}`} data-testid="app">
@@ -346,11 +347,11 @@ export default function App() {
         onSettings={() => setSettingsOpen(true)} version={version} />
       <div className="main">
         <Header title={chat.title} sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar} onNew={() => goNew()}
-          codespaces={codespaces} csOpen={codespacesOpen} onToggleCodespaces={() => setCodespacesOpen((v) => !v)}
-          onCloseCodespaces={() => setCodespacesOpen(false)}
+          computer={computer} computerOpen={computerOpen} onToggleComputer={() => setComputerOpen((v) => !v)}
+          onCloseComputer={() => setComputerOpen(false)}
           models={models} modelOpen={modelOpen} onToggleModels={() => setModelOpen((v) => !v)}
           onChooseModel={onChooseModel} onCloseModels={() => setModelOpen(false)}
-          gpu={gpu} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
+          kaggle={kaggle} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
           onCloseGpu={() => setGpuOpen(false)} />
         <Chat chat={chat} onRegenerate={() => void regenerate()} onRetryLoad={() => chat.sessionId && void openSession(chat.sessionId, false)} />
         <Composer busy={chat.run !== null} stopping={chat.run?.stopping ?? false} onSend={send} onStop={() => void stop()}

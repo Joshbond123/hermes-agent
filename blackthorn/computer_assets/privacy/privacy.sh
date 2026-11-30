@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Blackthorn persistent privacy layer for an OpenHands sandbox.
+#
+# What it builds (userspace: no kernel WireGuard, no NET_ADMIN needed for the tunnel):
+#
+#   agent traffic -> Tor (9050 socks / 8118 http) -> wireproxy SOCKS (25344) -> Proton WireGuard -> internet
+#
+# wireproxy speaks WireGuard entirely in userspace, so the sandbox never needs a tun device; Tor's
+# only uplink is that SOCKS port, so "VPN + Tor" is a real chain and not two tools running side by
+# side.
+#
+# The kill switch is an nftables output policy of `drop` that allows only loopback, replies to
+# connections we did not open (so the OpenHands control plane keeps working), and UDP to the
+# WireGuard endpoint. DNS is redirected to Tor's DNSPort, so name lookups cannot leak either.
+#
+# Everything except the running processes lives under $STATE_DIR on the persistent workspace disk,
+# so pause/resume (or a replacement sandbox restored from checkpoint) keeps binaries, keys and
+# configs; `apply` re-creates processes and rules on every boot.
+#
+# Commands: apply | status | verify | mode <vpn|vpn+tor> | off | watch
+set -uo pipefail
+exec </dev/null          # the caller's stdin is a pipe that must never be inherited by a daemon
+
+STATE_DIR="${BT_PRIVACY_DIR:-/workspace/privacy}"
+MODE="${BT_MODE:-vpn+tor}"
+KILL="${BT_KILL_SWITCH:-1}"
+WP_VERSION="1.1.3"
+WP_SHA256="e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c"
+WP_SOCKS_PORT=25344
+WP_HTTP_PORT=25345
+TOR_SOCKS_PORT=9050
+TOR_DNS_PORT=5353
+PRIVOXY_PORT=8118
+BIN="$STATE_DIR/bin"
+WP_CONF="$STATE_DIR/proton.conf"
+TORRC="$STATE_DIR/torrc"
+STATUS="$STATE_DIR/status.json"
+SCRIPT="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
+
+mkdir -p "$STATE_DIR" "$BIN" "$STATE_DIR/tor-data"
+[ -f "$STATE_DIR/mode" ] && MODE="$(cat "$STATE_DIR/mode")"
+# The WireGuard profile and mode live in a 0600 file so no secret ever appears on a command line
+# (the agent server records the commands it runs).
+if [ -f "$STATE_DIR/profile.env" ]; then set -a; . "$STATE_DIR/profile.env"; set +a; fi
+log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "$STATE_DIR/privacy.log"; }
+
+need_root() {
+  if [ "$(id -u)" != "0" ]; then
+    echo "privacy.sh: needs root (run through sudo)" >&2
+    exit 3
+  fi
+}
+
+as_root() {
+  if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi
+}
+
+# ---------------------------------------------------------------------------- config files
+write_configs() {
+  local key="${BT_PROTON_PRIVATE_KEY:-}" addr="${BT_PROTON_ADDRESS:-10.2.0.2/32}"
+  local dns="${BT_PROTON_DNS:-10.2.0.1}" peer="${BT_PROTON_PEER_PUBLIC_KEY:-}"
+  local endpoint="${BT_PROTON_ENDPOINT:-}"
+  if [ -z "$key" ] || [ -z "$peer" ] || [ -z "$endpoint" ]; then
+    log "no Proton WireGuard profile configured (BT_PROTON_PRIVATE_KEY / BT_PROTON_PEER_PUBLIC_KEY / BT_PROTON_ENDPOINT)"
+    return 1
+  fi
+  umask 077
+  cat > "$WP_CONF" <<EOF
+[Interface]
+PrivateKey = $key
+Address = ${addr%%,*}
+DNS = ${dns%%,*}
+
+[Peer]
+PublicKey = $peer
+Endpoint = $endpoint
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = 127.0.0.1:$WP_SOCKS_PORT
+
+[http]
+BindAddress = 127.0.0.1:$WP_HTTP_PORT
+EOF
+  chmod 600 "$WP_CONF"
+  cat > "$TORRC" <<EOF
+SocksPort 127.0.0.1:$TOR_SOCKS_PORT
+HTTPTunnelPort 127.0.0.1:8119
+DNSPort 127.0.0.1:$TOR_DNS_PORT
+Socks5Proxy 127.0.0.1:$WP_SOCKS_PORT
+AutomapHostsOnResolve 1
+VirtualAddrNetworkIPv4 10.192.0.0/10
+ClientUseIPv6 0
+ExcludeNodes ${BT_EXCLUDE_NODES:-\{us\}}
+User openhands
+Log notice file $STATE_DIR/tor.log
+DataDirectory $STATE_DIR/tor-data
+EOF
+  chmod 600 "$TORRC"
+  return 0
+}
+
+# ---------------------------------------------------------------------------- binaries
+install_bins() {
+  if [ ! -x "$BIN/wireproxy" ]; then
+    local tmp="$STATE_DIR/wireproxy.tgz"
+    if ! curl -fsSL --max-time 120 -o "$tmp" \
+        "https://github.com/pufferffish/wireproxy/releases/download/v${WP_VERSION}/wireproxy_linux_amd64.tar.gz"; then
+      log "wireproxy download failed"
+      return 1
+    fi
+    if [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$WP_SHA256" ]; then
+      log "wireproxy checksum mismatch; refusing to install"
+      rm -f "$tmp"
+      return 1
+    fi
+    tar xzf "$tmp" -C "$BIN" wireproxy && chmod 755 "$BIN/wireproxy" && rm -f "$tmp"
+  fi
+  if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
+    log "installing tor/privoxy (first boot only)"
+    as_root apt-get update -qq >/dev/null 2>&1
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy >/dev/null 2>&1
+  fi
+  command -v tor >/dev/null 2>&1 && command -v privoxy >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------- processes
+start_wp() {
+  # Already tunnelling: leave it alone. Re-creating a healthy tunnel drops every open connection.
+  if pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 && grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null; then
+    return 0
+  fi
+  pkill -f "$BIN/wireproxy" >/dev/null 2>&1
+  sleep 0.5
+  : > "$STATE_DIR/wireproxy.log"
+  setsid "$BIN/wireproxy" -c "$WP_CONF" >> "$STATE_DIR/wireproxy.log" 2>&1 < /dev/null &
+  for _ in $(seq 1 30); do
+    grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null && return 0
+    sleep 1
+  done
+  log "wireproxy did not complete a WireGuard handshake"
+  return 1
+}
+
+start_tor() {
+  if pgrep -f "tor -f $TORRC" >/dev/null 2>&1 && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
+    return 0
+  fi
+  pkill -f "tor -f $TORRC" >/dev/null 2>&1
+  sleep 0.5
+  : > "$STATE_DIR/tor.log"; : > "$STATE_DIR/tor.out"
+  # tor drops to the sandbox user before opening its log, so root-owned files make it refuse to
+  # start ("Couldn't open file for 'Log notice file'", found live on 1.63.1).
+  chown openhands:openhands "$STATE_DIR/tor.log" "$STATE_DIR/tor.out" 2>/dev/null || true
+  setsid tor -f "$TORRC" >> "$STATE_DIR/tor.out" 2>&1 < /dev/null &
+  for _ in $(seq 1 90); do
+    grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null && return 0
+    sleep 1
+  done
+  log "tor did not finish bootstrapping"
+  return 1
+}
+
+start_privoxy() {
+  pgrep -x privoxy >/dev/null 2>&1 && return 0
+  as_root pkill -x privoxy >/dev/null 2>&1
+  sleep 0.3
+  as_root mkdir -p /etc/privoxy
+  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$TOR_SOCKS_PORT" \
+    | as_root tee /etc/privoxy/config >/dev/null
+  setsid privoxy --user privoxy /etc/privoxy/config >/dev/null 2>&1 < /dev/null &
+  sleep 1.5
+  pgrep -x privoxy >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------- kill switch
+endpoint_ip() { awk -F'Endpoint *= *' '/^Endpoint/{print $2}' "$WP_CONF" | sed 's/^\[//; s/\].*//' | cut -d: -f1 | tr -d ' '; }
+endpoint_port() { awk -F'Endpoint *= *' '/^Endpoint/{print $2}' "$WP_CONF" | awk -F: '{print $NF}' | tr -d ' '; }
+
+apply_kill() {
+  local ip port
+  ip="$(endpoint_ip)"
+  port="$(endpoint_port)"
+  [ -n "$ip" ] && [ -n "$port" ] || { log "cannot read the WireGuard endpoint; kill switch not applied"; return 1; }
+  as_root nft delete table inet blackthorn >/dev/null 2>&1
+  as_root nft -f - <<EOF
+table inet blackthorn {
+  chain dnsnat {
+    type nat hook output priority -100; policy accept;
+    udp dport 53 redirect to :$TOR_DNS_PORT
+    tcp dport 53 redirect to :$TOR_DNS_PORT
+  }
+  chain out {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    ct state established,related accept
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    ip daddr 169.254.169.254 drop
+    ip daddr $ip udp dport $port accept
+  }
+}
+EOF
+  as_root nft list table inet blackthorn >/dev/null 2>&1
+}
+
+drop_kill() { as_root nft delete table inet blackthorn >/dev/null 2>&1; return 0; }
+
+# ---------------------------------------------------------------------------- dns
+dns_on() {
+  [ -f "$STATE_DIR/resolv.conf.bak" ] || as_root cp /etc/resolv.conf "$STATE_DIR/resolv.conf.bak" 2>/dev/null
+  printf 'nameserver 127.0.0.1\noptions edns0 single-request-reopen\n' | as_root tee /etc/resolv.conf >/dev/null
+}
+
+dns_off() { [ -f "$STATE_DIR/resolv.conf.bak" ] && as_root cp "$STATE_DIR/resolv.conf.bak" /etc/resolv.conf; }
+
+# ---------------------------------------------------------------------------- proxy env
+write_proxy_env() {
+  local socks http
+  if [ "$MODE" = "vpn+tor" ]; then
+    socks="socks5h://127.0.0.1:$TOR_SOCKS_PORT"; http="http://127.0.0.1:$PRIVOXY_PORT"
+  else
+    socks="socks5h://127.0.0.1:$WP_SOCKS_PORT"; http="http://127.0.0.1:$WP_HTTP_PORT"
+  fi
+  cat > "$STATE_DIR/proxy.env" <<EOF
+# Generated by blackthorn privacy.sh — do not edit by hand.
+export ALL_PROXY=$socks
+export all_proxy=$socks
+export HTTP_PROXY=$http
+export HTTPS_PROXY=$http
+export http_proxy=$http
+export https_proxy=$http
+export NO_PROXY=localhost,127.0.0.1,::1
+export no_proxy=localhost,127.0.0.1,::1
+export BLACKTHORN_PRIVACY_MODE=$MODE
+EOF
+  chmod 644 "$STATE_DIR/proxy.env"
+}
+
+# ---------------------------------------------------------------------------- status
+kill_active() { as_root nft list table inet blackthorn >/dev/null 2>&1; }
+
+emit_status() {
+  local wp="down" torp="down" pv="down" ks="false" boot exit_ip tor_ip
+  pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 && wp="up"
+  pgrep -f "tor -f $TORRC" >/dev/null 2>&1 && torp="up"
+  pgrep -x privoxy >/dev/null 2>&1 && pv="up"
+  kill_active && ks="true"
+  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+  exit_ip="$(curl -s --connect-timeout 5 --max-time 12 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  tor_ip="$(curl -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  # Right after a boot the tunnel answers but has no circuit yet; measure again rather than report "".
+  for _ in 1 2 3; do
+    [ -n "$exit_ip" ] && [ -n "$tor_ip" ] && break
+    [ "$wp" = up ] && [ -z "$exit_ip" ] && exit_ip="$(curl -s --connect-timeout 5 --max-time 12 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+    [ "$torp" = up ] && [ -z "$tor_ip" ] && tor_ip="$(curl -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+    sleep 2
+  done
+  printf '{"ok":%s,"mode":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","applied_at":%s}\n' \
+    "$([ "$wp" = up ] && echo true || echo false)" "$MODE" "$ks" "$wp" "$torp" "$pv" \
+    "$exit_ip" "$tor_ip" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$(date +%s)" > "$STATUS.tmp"
+  chmod 644 "$STATUS.tmp"; chown openhands:openhands "$STATUS.tmp" 2>/dev/null || true
+  mv -f "$STATUS.tmp" "$STATUS"
+  cat "$STATUS"
+}
+
+# ---------------------------------------------------------------------------- leak tests
+verify() {
+  local direct vpn tor tor_check dns v6 failover_out failover="skipped"
+  direct="$(curl -s --connect-timeout 4 --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+  vpn="$(curl -s --max-time 25 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  tor_check="$(curl -s --max-time 40 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://check.torproject.org/api/ip 2>/dev/null || true)"
+  tor="$(printf '%s' "$tor_check" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
+  dns="$(curl -sL --max-time 40 -x "http://127.0.0.1:$PRIVOXY_PORT" https://edns.ip-api.com/json 2>/dev/null \
+        | sed -n 's/.*"ip": *"\([^"]*\)".*/\1/p' | tail -1)"
+  v6="$(curl -s -6 --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
+  if [ "$KILL" = "1" ] && kill_active; then
+    # Failover: with the tunnel process gone the kill switch must keep holding the door shut.
+    pkill -f "$BIN/wireproxy" >/dev/null 2>&1
+    sleep 2
+    failover_out="$(curl -s --max-time 6 https://api.ipify.org 2>/dev/null || true)"
+    failover="$([ -z "$failover_out" ] && echo held || echo LEAKED)"
+    start_wp >/dev/null 2>&1 && start_tor >/dev/null 2>&1
+  fi
+  cat > "$STATE_DIR/verify.json.tmp" <<EOF
+{"at":$(date +%s),"direct_egress":"$([ -z "$direct" ] && echo blocked || echo "$direct")",
+ "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$([ "$(printf '%s' "$tor_check" | grep -c '"IsTor":true')" -gt 0 ] && echo true || echo false),
+ "dns_resolver_ip":"$dns","ipv6_egress":"$([ -z "$v6" ] && echo blocked || echo "$v6")",
+ "kill_switch":$(kill_active && echo true || echo false),"kill_switch_failover":"$failover",
+ "webrtc":"not applicable: no browser runs on the computer; the chat UI runs in the user's own browser",
+ "note":"dns_resolver_ip equal to the VPN/Tor exit means queries are answered inside the tunnel"}
+EOF
+  chmod 644 "$STATE_DIR/verify.json.tmp"; chown openhands:openhands "$STATE_DIR/verify.json.tmp" 2>/dev/null || true
+  mv -f "$STATE_DIR/verify.json.tmp" "$STATE_DIR/verify.json"
+  cat "$STATE_DIR/verify.json"
+}
+
+# ---------------------------------------------------------------------------- lifecycle
+apply() {
+  need_root
+  # One apply at a time: a boot and a manual mode switch must not fight over the same ports.
+  exec 9>"$STATE_DIR/apply.lock"
+  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    log "another apply is already running; skipping"
+    emit_status
+    return 0
+  fi
+  write_configs || { emit_status; return 2; }
+  install_bins || log "tor/privoxy/wireproxy not all available"
+  # tor drops privileges to the sandbox user and refuses a data directory owned by anyone else.
+  chown -R openhands:openhands "$STATE_DIR" 2>/dev/null || true
+  chmod 600 "$STATE_DIR/profile.env" "$WP_CONF" "$TORRC" 2>/dev/null || true
+  start_wp || log "tunnel is down; kill switch will still fail closed"
+  if [ "$MODE" = "vpn+tor" ]; then
+    start_tor || log "tor did not bootstrap"
+    start_privoxy || log "privoxy did not start"
+  fi
+  write_proxy_env
+  if [ "$KILL" = "1" ]; then
+    apply_kill || log "kill switch could not be installed"
+    dns_on
+  fi
+  emit_status
+  start_watch
+  return 0
+}
+
+# The watchdog must not be a child of this script: bash waits for its children before exiting, and
+# the exec channel would then hang until its timeout (found live: apply blocked for 400s).
+start_watch() {
+  pgrep -f "privacy.sh watch" >/dev/null 2>&1 && return 0
+  ( setsid bash "$SCRIPT" watch </dev/null >/dev/null 2>&1 & ) &
+  sleep 0.3
+  return 0
+}
+
+watch() {
+  while true; do
+    pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 || start_wp || true
+    if [ "$MODE" = "vpn+tor" ]; then
+      pgrep -f "tor -f $TORRC" >/dev/null 2>&1 || start_tor || true
+      pgrep -x privoxy >/dev/null 2>&1 || start_privoxy || true
+    fi
+    if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
+    sleep 30
+  done
+}
+
+set_mode() {
+  local want="${1:-}"
+  case "$want" in vpn|vpn+tor) ;; *) echo "mode must be vpn or vpn+tor" >&2; return 2;; esac
+  echo "$want" > "$STATE_DIR/mode"
+  MODE="$want"
+  apply
+}
+
+off() {
+  drop_kill
+  dns_off
+  pkill -f "privacy.sh watch" >/dev/null 2>&1
+  pkill -f "$BIN/wireproxy" >/dev/null 2>&1
+  pkill -f "tor -f $TORRC" >/dev/null 2>&1
+  as_root pkill -x privoxy >/dev/null 2>&1
+  log "privacy layer stopped"
+}
+
+case "${1:-apply}" in
+  apply)  apply ;;
+  status) emit_status ;;
+  verify) verify ;;
+  mode)   set_mode "${2:-}" ;;
+  off)    off ;;
+  watch)  watch ;;
+  *) echo "usage: privacy.sh apply|status|verify|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
+esac
+
+
