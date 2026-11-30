@@ -168,3 +168,29 @@ async def test_a_slow_boot_starts_the_idle_clock_when_the_machine_is_ready(monke
     assert computer._state == "ON"
     assert computer.idle_seconds() < 1, "the window starts when the machine is ready, not when it is asked for"
     assert (await computer.maybe_stop())["reason"] == "recent_activity"
+
+
+async def test_the_privacy_layer_ships_its_check_script_too():
+    """A fresh sandbox must be able to prove its own state from a terminal: check.sh rides along."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Shell:
+        def __init__(self):
+            self.commands = []
+
+        async def exec(self, cmd, timeout=30):
+            self.commands.append(cmd)
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    layer = PrivacyManager(proton_private_key="k", proton_peer_public_key="p",
+                           proton_endpoint="1.2.3.4:51820", mode="vpn")
+    await layer._ship(shell)
+    written = " ".join(shell.commands)
+    assert "privacy.sh" in written and "check.sh" in written
+    assert "chmod 755" in written
+
+    shell.commands.clear()
+    await layer._ship(shell)
+    again = " ".join(shell.commands)
+    assert "privacy.sh" not in again and "check.sh" not in again, "an unchanged script is not uploaded twice"

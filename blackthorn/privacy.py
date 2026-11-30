@@ -60,7 +60,7 @@ class PrivacyManager:
             "BT_EXCLUDE_NODES": (exclude_nodes or "").strip() or "{us}",
         }
         self.remote_dir = remote_dir.rstrip("/")
-        self._script_sha = ""
+        self._script_sha: Dict[str, str] = {}
         self._applied: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ config
@@ -90,11 +90,17 @@ class PrivacyManager:
             raise PrivacyError("upload_failed", f"could not write {path}: {str(res.get('output'))[:160]}")
 
     async def _ship(self, shell: Any) -> None:
-        script = (ASSET_DIR / "privacy.sh").read_text()
-        digest = hashlib.sha256(script.encode()).hexdigest()
-        if self._script_sha != digest:
-            await self._put(shell, f"{self.remote_dir}/privacy.sh", script, mode=0o755)
-            self._script_sha = digest
+        """Copy the layer's scripts onto the machine, once per boot, verified by digest.
+
+        ``check.sh`` rides along so the machine can prove its own state from a terminal without
+        asking the control plane.
+        """
+        for name in ("privacy.sh", "check.sh"):
+            script = (ASSET_DIR / name).read_text()
+            digest = hashlib.sha256(script.encode()).hexdigest()
+            if self._script_sha.get(name) != digest:
+                await self._put(shell, f"{self.remote_dir}/{name}", script, mode=0o755)
+                self._script_sha[name] = digest
         profile = dict(self.profile)
         profile["BT_MODE"] = self.mode
         profile["BT_KILL_SWITCH"] = "1" if self.kill_switch else "0"
