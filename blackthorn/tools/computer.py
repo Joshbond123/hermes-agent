@@ -1,7 +1,7 @@
 """The agent's computer tools: shell, files, URL fetch, info — transport agnostic.
 
-The computer is a GitHub Codespace; ``ctx.computer`` is whatever client implements the
-``/computer/*`` surface (``blackthorn/codespace_computer.py`` in production).
+The computer is an OpenHands sandbox; ``ctx.computer`` is whatever client implements the
+``/computer/*`` surface (``blackthorn/openhands_computer.py`` in production).
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ def specs() -> list[ToolSpec]:
     return [
         ToolSpec("job_status", "Check a background job started by run_command: RUNNING, EXITED (with exit code) or LOST, plus the latest output.",
                  SCHEMAS["job_status"], job_status, timeout=90.0, describe=lambda a: str(a.get("job_id") or "")),
-        ToolSpec("run_command", "Run a bash command on the Linux computer (a GitHub Codespace: Python, git, package installs). Commands over 300s or background=true run as background jobs.",
+        ToolSpec("run_command", "Run a bash command on the Linux computer (an OpenHands sandbox: Python, git, package installs). Commands over 300s or background=true run as background jobs.",
                  SCHEMAS["run_command"], run_command, timeout=3660.0, kind="exec", describe=lambda a: f"$ {a.get('command', '')}"),
         ToolSpec("list_files", "List a remote workspace directory.", SCHEMAS["list_files"], list_files,
                  timeout=45.0, describe=lambda a: str(a.get("path") or ".")),
