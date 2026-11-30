@@ -41,15 +41,15 @@ kill_state() {
 # 2. public IP through the layer, and with the proxy variables removed (kill switch must stop it)
 ip_via_layer() {
   proxy_env
-  curl -fsS -m 20 https://api.ipify.org 2>/dev/null || curl -fsS -m 20 https://ifconfig.me/ip 2>/dev/null
+  curl -fsS --connect-timeout 6 -m 20 https://api.ipify.org 2>/dev/null || curl -fsS --connect-timeout 6 -m 20 https://ifconfig.me/ip 2>/dev/null
 }
 ip_direct() {
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    curl -fsS -m 12 https://api.ipify.org 2>/dev/null
+    curl -fsS --connect-timeout 5 -m 12 https://api.ipify.org 2>/dev/null
 }
 ip_v6() {
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    curl -6 -fsS -m 12 https://api64.ipify.org 2>/dev/null
+    curl -6 -fsS --connect-timeout 5 -m 12 https://api64.ipify.org 2>/dev/null
 }
 
 # 3. DNS: every :53 is dnat'ed to Tor's DNSPort, so a public resolver must still answer from inside
@@ -73,8 +73,8 @@ tor_state() {
 exit_owner() {
   proxy_env
   local body
-  body="$(curl -fsS -m 20 https://ifconfig.co/json 2>/dev/null)"
-  [ -n "$body" ] || body="$(curl -fsS -m 20 https://ipinfo.io/json 2>/dev/null)"
+  body="$(curl -fsS --connect-timeout 6 -m 20 https://ifconfig.co/json 2>/dev/null)"
+  [ -n "$body" ] || body="$(curl -fsS --connect-timeout 6 -m 20 https://ipinfo.io/json 2>/dev/null)"
   printf '%s' "$body" | tr -d '\n' | cut -c1-220
 }
 

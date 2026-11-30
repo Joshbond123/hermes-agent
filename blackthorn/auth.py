@@ -232,15 +232,12 @@ class AuthMiddleware:
             return
         request = Request(scope, receive=receive)
         path = scope.get("path", "")
-        # A registered codespace agent authenticates with its own session token, not the site
-        # cookie wall, so the channel endpoints are reachable from inside the container.
+        # The GPU kernel and the computer reach these from outside and cannot hold the owner's
+        # cookie; each one authenticates itself inside its handler.
         if (
             not path.startswith("/api/")
             # /api/lab is the same kind of signal as /api/health: wiring only, no secrets.
             or path in ("/api/health", "/api/lab", "/api/auth/status", "/api/auth/login", "/api/auth/logout")
-            or path.startswith("/api/codespaces/register")
-            or path.startswith("/api/codespaces/pull")
-            or path.startswith("/api/codespaces/result/")
             # The Kaggle GPU kernel reaches these two from outside, and cannot hold the owner's
             # cookie. They authenticate themselves with the GPU token instead; a caller without it is
             # refused inside the handler.

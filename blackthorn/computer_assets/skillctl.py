@@ -238,7 +238,7 @@ def _ensure_sources() -> dict:
     A brand-new computer has an empty catalog; asking the agent to run an installer before its
     first skill search is a step it cannot know about. Cloning here makes discovery work from the
     very first call, and the check is a cheap directory test afterwards (the clones live on the
-    codespace disk, so they survive stop/start).
+    sandbox disk, so they survive stop/start).
     """
     missing = [name for name in SOURCES if not os.path.isdir(path_of(name))]
     if not missing or os.environ.get("BLACKTHORN_SKILL_NO_CLONE"):
