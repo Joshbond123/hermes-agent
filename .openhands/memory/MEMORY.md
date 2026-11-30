@@ -17,3 +17,19 @@
 - Kaggle GPU: kernel `black797/vexa-direct-gpu-endpoint` still refuses with "Maximum weekly
   GPU quota of 30.00 hours reached" for that account; second account `happink` cannot see the
   kernel (403). Nothing to fix in code — it is the account's quota window.
+
+## Sandbox privacy layer (verified 2026-11-30)
+- `privacy.sh` = Tor → wireproxy → Proton WG + nftables kill switch; `identity.sh` scrubs hostname,
+  machine-id, clock; `browser.sh` proxies Chromium and kills WebRTC; `check.sh` is the 15-row
+  PASS/FAIL self-test; `katzenpost.sh` is messaging-only and opt-in.
+- **Never change the eth0 link address**: it stops egress permanently on this runtime (measured 60 s
+  of failures, no recovery; only a sandbox restart fixes it). `BT_MAC_RANDOMIZE` defaults to 0.
+- **boot_id is the host's**, shared across containers → identity keys on `boot_id + /proc/1 mtime`,
+  otherwise a replacement sandbox keeps the old hostname/machine-id.
+- **Every long-lived child needs `9>&-`** or it inherits the apply lock and blocks all later applies.
+- apt installs die with the container; `/workspace` survives. Unpack debs into
+  `/workspace/privacy/bin` instead of `apt install`.
+- Katzenpost is reachable *through Tor* via `kpclientd [UpstreamProxy] socks5 127.0.0.1:9050`
+  (gateway `haywood.`/`gnunet.`, ~5 s), no UDP exception needed — but it has no proxy interface, so
+  it is messaging only.
+- Chromium emits no ICE candidates in this runtime at all; the WebRTC flags are defence in depth.
