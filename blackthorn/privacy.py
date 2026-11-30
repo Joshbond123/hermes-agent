@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -95,7 +96,8 @@ class PrivacyManager:
         ``check.sh`` rides along so the machine can prove its own state from a terminal without
         asking the control plane.
         """
-        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "README.md"):
+        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh",
+                     "README.md"):
             script = (ASSET_DIR / name).read_text()
             digest = hashlib.sha256(script.encode()).hexdigest()
             if self._script_sha.get(name) != digest:
@@ -119,10 +121,17 @@ class PrivacyManager:
     # ---------------------------------------------------------------- commands
     async def ensure(self, shell: Any) -> Dict[str, Any]:
         """Make the privacy layer live on this boot. Idempotent; safe to call on every attach."""
-        if not self.configured:
-            self._applied = {"ok": False, "mode": "none", "error": "no Proton WireGuard profile configured"}
-            return self._applied
+        # The scripts are the policy, not the credentials: they ship even when this deployment has
+        # no Proton profile, because a missing key must never leave a machine unhardened.
         await self._ship(shell)
+        if not self.configured:
+            res = await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
+            state = await self.policy(shell)
+            state["mode"] = "none"
+            state["apply"] = {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code")}
+            state["error"] = "no Proton WireGuard profile configured; the network layer is not applied"
+            self._applied = state
+            return state
         res = await self._run(shell, "apply", timeout=420)
         state = await self.status(shell)
         state["apply"] = {"ok": res["ok"], "exit_code": res["exit_code"]}
@@ -157,6 +166,25 @@ class PrivacyManager:
         data["applied"] = True
         data["profile"] = self.summary()
         return data
+
+    async def policy(self, shell: Any, *, apply: bool = False) -> Dict[str, Any]:
+        """The sandbox security policy: applied on every attach, verified on demand.
+
+        ``apply`` is idempotent, so a drifted machine is repaired by asking for the same thing again.
+        """
+        if apply:
+            await self._ship(shell)
+            await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
+        res = await shell.exec(f"bash {self.remote_dir}/policy.sh verify", timeout=120)
+        out = str(res.get("stdout") or "").strip()
+        try:
+            state = json.loads(out.splitlines()[-1]) if out else {}
+        except ValueError:
+            state = {"raw": out[:400]}
+        state["ok"] = bool(state.get("compliant"))
+        state["exit_code"] = res.get("exit_code")
+        state["checked_at"] = int(time.time())
+        return state
 
     async def verify(self, shell: Any) -> Dict[str, Any]:
         """Run the leak probes inside the sandbox and return what they measured."""

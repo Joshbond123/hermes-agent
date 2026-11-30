@@ -205,7 +205,15 @@ table inet blackthorn {
     ct state established,related accept
     ip daddr 127.0.0.0/8 accept
     ip6 daddr ::1 accept
-    ip daddr 169.254.169.254 drop
+    # Host and cloud infrastructure: link-local (metadata), RFC1918, CGNAT, and IPv6 link-local.
+    # Nothing this machine legitimately talks to lives there — DNS is redirected to loopback and the
+    # tunnel is userspace — so a new connection to any of it is a leak or an escape attempt.
+    ip daddr 169.254.0.0/16 drop
+    ip daddr 10.0.0.0/8 drop
+    ip daddr 172.16.0.0/12 drop
+    ip daddr 192.168.0.0/16 drop
+    ip daddr 100.64.0.0/10 drop
+    ip6 daddr fe80::/10 drop
     ip daddr $ip udp dport $port accept
   }
 }
@@ -356,6 +364,10 @@ apply() {
   # generic for this boot. identity.sh puts the old MAC back if the tunnel stops answering.
   if [ -x "$(dirname "$SCRIPT")/identity.sh" ]; then
     bash "$(dirname "$SCRIPT")/identity.sh" apply >/dev/null 2>&1 || log "identity scrub incomplete"
+  fi
+  # The security policy is applied after the network rules exist, because it verifies them.
+  if [ -x "$(dirname "$SCRIPT")/policy.sh" ]; then
+    bash "$(dirname "$SCRIPT")/policy.sh" apply >/dev/null 2>&1 || log "policy apply incomplete"
   fi
   emit_status
   start_watch

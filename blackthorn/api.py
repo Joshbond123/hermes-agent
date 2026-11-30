@@ -573,6 +573,26 @@ async def computer_privacy_verify(request: Request):
         raise _err(502, "privacy_verify_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
+@router.get("/api/computer/policy")
+async def computer_policy(request: Request):
+    """The security policy this computer is running, and whether it still matches."""
+    power = _power(request)
+    try:
+        return await power.policy()
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "policy_check_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
+@router.post("/api/computer/policy/apply")
+async def computer_policy_apply(request: Request):
+    """Re-apply the policy. Idempotent: this is also how drift is repaired."""
+    power = _power(request)
+    try:
+        return await power.policy(apply=True)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "policy_apply_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
 class PrivacyModeBody(BaseModel):
     mode: Literal["vpn", "vpn+tor"]
 

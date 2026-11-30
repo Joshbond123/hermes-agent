@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# The sandbox security policy: one file, applied to every machine, checked on every boot.
+#
+#   policy.sh apply    make the machine match the policy, then record what it achieved
+#   policy.sh verify   compare the live machine to the recorded state, JSON out, exit 1 on drift
+#   policy.sh report   the same thing for a human
+#
+# The policy is shipped from the application on every attach, so a newly created, restarted,
+# resumed or replaced sandbox receives the same version. `apply` is idempotent and is called from
+# privacy.sh, which is what the application runs when a computer is attached.
+#
+# What it can actually do inside an OpenHands sandbox, measured rather than assumed:
+#   * bind mounts over /sys/class/dmi/id/* and over the procfs files work, so the motherboard UUID,
+#     board/chassis serials, the platform names ("Google Compute Engine"), /proc/version and the
+#     CPU model string stop being readable by any process in this sandbox;
+#   * the IPv4 sysctls that shape the stack fingerprint are writable;
+#   * /etc/ssl/openssl.cnf is writable, so OpenSSL clients get a TLS 1.2 floor;
+#   * there is no sshd and no host keys, so there is no SSH fingerprint to rotate;
+#   * uname(2) is a syscall, not a file: masking /proc/version changes what programs that read the
+#     file see, and cannot change what uname() returns. That gap is reported, never papered over.
+set -uo pipefail
+
+STATE_DIR="${BT_PRIVACY_DIR:-/workspace/privacy}"
+STATE="$STATE_DIR/policy-state.json"
+DMI=/sys/class/dmi/id
+DMI_LINK=/sys/devices/virtual/dmi/id
+# Identifiers and platform names. Names are not secrets in the abstract, but "Google Compute
+# Engine"/"Google" tells an application exactly whose infrastructure it is running on.
+DMI_FILES="product_serial board_serial chassis_serial product_uuid board_asset_tag chassis_asset_tag
+product_sku product_name product_family sys_vendor bios_vendor bios_version bios_date board_name
+board_vendor board_version chassis_vendor chassis_version chassis_type"
+OPENSSL_CONF=/etc/ssl/openssl.cnf
+MARKER="# blackthorn-policy"
+FAKE_VERSION="$STATE_DIR/.version-view"
+FAKE_CPUINFO="$STATE_DIR/.cpuinfo-view"
+
+as_root() { if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }
+json_escape() { printf '%s' "${1//\"/\\\"}"; }
+# One canonical digest: it is computed from the *observed* state, both when applying and when
+# verifying, so "compliant" and "same digest" mean the same thing.
+digest_of() { printf '%s|%s|%s|%s|%s|%s' "$1" "$2" "$3" "$4" "$5" "$6" | sha256sum | cut -c1-16; }
+
+# A bind mount is per mount namespace, so this hides the file from every process in this sandbox
+# and from nothing outside it. Stacking another mount over an already-masked file only grows the
+# mount table, so an empty read counts as done.
+mask_file() {
+  local path="$1" source="$2"
+  [ -e "$path" ] || return 1
+  [ -z "$(as_root cat "$path" 2>/dev/null | tr -d '[:space:]')" ] && return 0
+  as_root mount --bind "$source" "$path" 2>/dev/null
+}
+
+# --------------------------------------------------------------------------- individual items
+
+apply_dmi() {
+  local f masked=0
+  for f in $DMI_FILES; do
+    mask_file "$DMI/$f" /dev/null && masked=$((masked + 1))
+    # The same files are reachable through the device path; mask that too when it is a real dir.
+    if [ -d "$DMI_LINK" ] && [ "$DMI_LINK" != "$DMI" ]; then
+      mask_file "$DMI_LINK/$f" /dev/null
+    fi
+  done
+  echo "masked=$masked"
+}
+
+apply_os() {
+  mkdir -p "$STATE_DIR"
+  # A version string that belongs to no distribution and no kernel build host.
+  printf 'Linux version 6.8.0-generic (gcc) #1 SMP\n' > "$FAKE_VERSION"
+  # The CPU model names the cloud instance type; the flags stay, because software genuinely uses
+  # them (numpy, llama.cpp) and they describe the architecture, not the machine.
+  if [ -r /proc/cpuinfo ]; then
+    sed -e 's/^vendor_id.*/vendor_id\t: Generic/' \
+        -e 's/^model name.*/model name\t: Generic x86_64 CPU/' \
+        -e 's/^Hardware.*/Hardware\t: Generic/' \
+        -e 's/^Serial.*/Serial\t\t: 0000000000000000/' /proc/cpuinfo > "$FAKE_CPUINFO" 2>/dev/null
+  fi
+  local masked=0
+  for target in /proc/version /proc/sys/kernel/osrelease /proc/sys/kernel/version; do
+    [ -e "$target" ] || continue
+    if ! as_root cat "$target" 2>/dev/null | grep -q generic; then
+      as_root mount --bind "$FAKE_VERSION" "$target" 2>/dev/null && masked=$((masked + 1))
+    fi
+  done
+  if [ -s "$FAKE_CPUINFO" ] && ! grep -q "Generic x86_64 CPU" /proc/cpuinfo 2>/dev/null; then
+    as_root mount --bind "$FAKE_CPUINFO" /proc/cpuinfo 2>/dev/null && masked=$((masked + 1))
+  fi
+  echo "masked=$masked"
+}
+
+os_state() {
+  local file cpu
+  file="$(head -1 /proc/version 2>/dev/null)"
+  cpu="$(grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+  local f_state="host" c_state="host"
+  case "$file" in *generic*) f_state="generic";; esac
+  case "$cpu" in Generic*) c_state="generic";; esac
+  echo "proc_version=$f_state cpuinfo=$c_state uname=$(uname -r 2>/dev/null)"
+}
+
+dmi_state() {
+  local f val exposed=() hidden=0
+  for f in $DMI_FILES; do
+    [ -e "$DMI/$f" ] || continue
+    val="$(as_root cat "$DMI/$f" 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$val" ]; then exposed+=("$f=$val"); else hidden=$((hidden + 1)); fi
+  done
+  if [ ${#exposed[@]} -eq 0 ]; then echo "hidden($hidden files)"; else echo "exposed:${exposed[*]}"; fi
+}
+
+apply_stack() {
+  local ok=0 fail=0
+  for kv in net.ipv4.tcp_timestamps=0 net.ipv4.tcp_sack=1 net.ipv4.tcp_window_scaling=1 \
+            net.ipv4.icmp_echo_ignore_broadcasts=1 net.ipv4.conf.all.accept_redirects=0 \
+            net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.all.accept_source_route=0; do
+    if as_root sysctl -w "$kv" >/dev/null 2>&1; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
+  done
+  printf 'applied=%d refused=%d timestamps=%s' "$ok" "$fail" \
+    "$(cat /proc/sys/net/ipv4/tcp_timestamps 2>/dev/null || echo unknown)"
+}
+
+stack_state() {
+  printf 'timestamps=%s sack=%s redirects=%s' \
+    "$(cat /proc/sys/net/ipv4/tcp_timestamps 2>/dev/null || echo unknown)" \
+    "$(cat /proc/sys/net/ipv4/tcp_sack 2>/dev/null || echo unknown)" \
+    "$(cat /proc/sys/net/ipv4/conf/all/accept_redirects 2>/dev/null || echo unknown)"
+}
+
+apply_tls() {
+  [ -w "$OPENSSL_CONF" ] || { echo "openssl.cnf not writable"; return 0; }
+  grep -q "$MARKER" "$OPENSSL_CONF" && { echo "floor=TLSv1.2 (already)"; return 0; }
+  cp "$OPENSSL_CONF" "$OPENSSL_CONF.blackthorn.bak" 2>/dev/null
+  printf '\n%s\n[system_default_sect]\nMinProtocol = TLSv1.2\nCipherString = DEFAULT@SECLEVEL=2\n' \
+    "$MARKER" >> "$OPENSSL_CONF"
+  echo "floor=TLSv1.2"
+}
+
+tls_state() {
+  if grep -q "MinProtocol = TLSv1.2" "$OPENSSL_CONF" 2>/dev/null; then echo "floor=TLSv1.2"; else echo "floor=default"; fi
+}
+
+apply_ssh() {
+  if [ ! -d /etc/ssh ]; then echo "absent: no sshd on this machine"; return 0; fi
+  as_root rm -f /etc/ssh/ssh_host_* 2>/dev/null
+  if as_root ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key 2>/dev/null; then
+    echo "rotated: $(as_root ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}')"
+  else
+    echo "absent: no sshd on this machine"
+  fi
+}
+
+ssh_state() {
+  local pub=/etc/ssh/ssh_host_ed25519_key.pub
+  if [ -f "$pub" ]; then echo "present: $(as_root ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')"; else echo "absent"; fi
+}
+
+# The stack is only trustworthy if the rules that keep it away from the host are in place.
+net_state() {
+  local table
+  table="$(as_root nft list table inet blackthorn 2>/dev/null)"
+  [ -n "$table" ] || { echo "no kill switch"; return 0; }
+  local out="kill_switch=drop"
+  case "$table" in *"169.254.0.0/16 drop"*) out="$out metadata=drop";; *) out="$out metadata=OPEN";; esac
+  case "$table" in *"10.0.0.0/8 drop"*) out="$out private=drop";; *) out="$out private=OPEN";; esac
+  echo "$out"
+}
+
+# --------------------------------------------------------------------------- commands
+
+apply() {
+  local dmi os stack tls ssh net digest
+  apply_dmi >/dev/null
+  apply_os >/dev/null
+  apply_stack >/dev/null
+  apply_tls >/dev/null
+  apply_ssh >/dev/null
+  dmi="$(dmi_state)"; os="$(os_state)"; stack="$(stack_state)"; tls="$(tls_state)"
+  ssh="$(ssh_state)"; net="$(net_state)"
+  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net")"
+  mkdir -p "$STATE_DIR"
+  cat > "$STATE.tmp" <<EOF
+{
+  "policy": "blackthorn-sandbox-security",
+  "version": 2,
+  "applied_at": $(date +%s),
+  "boot_id": "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)",
+  "runtime_id": "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)-$(stat -c %Y /proc/1 2>/dev/null || echo 0)",
+  "digest": "$digest",
+  "items": {
+    "host_identifiers": "$(json_escape "$dmi")",
+    "os_fingerprint": "$(json_escape "$os")",
+    "tcp_stack": "$(json_escape "$stack")",
+    "tls_floor": "$(json_escape "$tls")",
+    "ssh_identity": "$(json_escape "$ssh")",
+    "network_isolation": "$(json_escape "$net")"
+  }
+}
+EOF
+  chmod 644 "$STATE.tmp"; chown openhands:openhands "$STATE.tmp" 2>/dev/null || true
+  mv -f "$STATE.tmp" "$STATE"
+  cat "$STATE"
+}
+
+verify() {
+  local dmi os stack tls ssh net digest recorded drift=()
+  dmi="$(dmi_state)"
+  os="$(os_state)"
+  stack="$(stack_state)"
+  tls="$(tls_state)"
+  ssh="$(ssh_state)"
+  net="$(net_state)"
+  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net")"
+  recorded="$(sed -n 's/.*"digest": *"\([^"]*\)".*/\1/p' "$STATE" 2>/dev/null)"
+  case "$dmi" in exposed:*) drift+=("host_identifiers");; esac
+  case "$os" in *proc_version=generic*) ;; *) drift+=("os_fingerprint");; esac
+  case "$stack" in *timestamps=0*) ;; *) drift+=("tcp_stack");; esac
+  case "$tls" in *TLSv1.2*) ;; *) drift+=("tls_floor");; esac
+  case "$net" in *metadata=drop*private=drop*) ;; *) drift+=("network_isolation");; esac
+  local drifted="false" drift_json=""
+  if [ ${#drift[@]} -gt 0 ]; then
+    drifted="true"
+    drift_json="$(printf '"%s",' "${drift[@]}")"
+    drift_json="${drift_json%,}"
+  fi
+  printf '{"compliant":%s,"recorded_digest":"%s","live_digest":"%s","drift":[%s],"items":{"host_identifiers":"%s","os_fingerprint":"%s","tcp_stack":"%s","tls_floor":"%s","ssh_identity":"%s","network_isolation":"%s"}}\n' \
+    "$([ "$drifted" = false ] && echo true || echo false)" "$recorded" "$digest" \
+    "$drift_json" \
+    "$(json_escape "$dmi")" "$(json_escape "$os")" "$(json_escape "$stack")" \
+    "$(json_escape "$tls")" "$(json_escape "$ssh")" "$(json_escape "$net")"
+  [ "$drifted" = false ]
+}
+
+report() {
+  echo "== Blackthorn sandbox security policy =="
+  echo "host identifiers : $(dmi_state)"
+  echo "os fingerprint   : $(os_state)"
+  echo "tcp stack        : $(stack_state)"
+  echo "tls floor        : $(tls_state)"
+  echo "ssh identity     : $(ssh_state)"
+  echo "network isolation: $(net_state)"
+  if verify >/dev/null 2>&1; then
+    echo "RESULT: compliant"
+  else
+    echo "RESULT: drift (run policy.sh apply)"
+    return 1
+  fi
+}
+
+case "${1:-apply}" in
+  apply) apply ;;
+  verify) verify ;;
+  report) report ;;
+  *) echo "usage: policy.sh [apply|verify|report]" >&2; exit 2 ;;
+esac

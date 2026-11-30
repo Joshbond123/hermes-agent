@@ -175,6 +175,38 @@ main() {
     row "browser leaks no WebRTC candidate" PASS "no browser installed on this computer"
   fi
 
+  # Host infrastructure: identifiers a process can read, and hosts it can reach. Both are policy,
+  # not luck, so both are measured on every run.
+  local dmi_left meta priv pol
+  dmi_left="$(sudo -n sh -c 'cat /sys/class/dmi/id/product_uuid /sys/class/dmi/id/product_serial /sys/class/dmi/id/board_serial 2>/dev/null' | tr -d '[:space:]')"
+  row "host hardware identifiers masked" "$([ -z "$dmi_left" ] && echo PASS || echo FAIL)" \
+    "$([ -z "$dmi_left" ] && echo 'uuid/serials unreadable' || echo "still readable: ${dmi_left:0:40}")"
+  local names
+  names="$(sudo -n sh -c 'cat /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/bios_vendor 2>/dev/null' | tr -d '[:space:]')"
+  row "host platform names masked" "$([ -z "$names" ] && echo PASS || echo FAIL)" \
+    "$([ -z "$names" ] && echo 'product/vendor/bios unreadable' || echo "still readable: $names")"
+  local osver
+  osver="$(head -1 /proc/version 2>/dev/null)"
+  row "kernel version string masked" "$(case "$osver" in *generic*) echo PASS;; *) echo FAIL;; esac)" \
+    "$(printf '%s' "$osver" | cut -c1-46)"
+  meta="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+    timeout 6 curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null)"
+  case "$meta" in 000|"") row "cloud metadata endpoint unreachable" PASS "no answer from 169.254.169.254" ;;
+    *) row "cloud metadata endpoint unreachable" FAIL "answered http $meta" ;; esac
+  priv=""
+  for target in 10.0.0.1:22 192.168.0.1:22 172.16.0.1:22; do
+    if timeout 3 bash -c "exec 3<>/dev/tcp/${target%:*}/${target#*:}" 2>/dev/null; then priv="$priv $target"; fi
+  done
+  row "private host ranges unreachable" "$([ -z "$priv" ] && echo PASS || echo FAIL)" \
+    "$([ -z "$priv" ] && echo 'RFC1918 refused' || echo "connected:$priv")"
+  if [ -x "$STATE_DIR/policy.sh" ]; then
+    pol="$(bash "$STATE_DIR/policy.sh" verify 2>/dev/null)"
+    case "$pol" in *'"compliant":true'*) row "sandbox security policy is applied" PASS "$(printf '%s' "$pol" | sed -n 's/.*"live_digest":"\([^"]*\)".*/digest=\1/p')" ;;
+      *) row "sandbox security policy is applied" FAIL "$(printf '%s' "$pol" | cut -c1-120)" ;; esac
+  else
+    row "sandbox security policy is applied" FAIL "policy.sh was not shipped"
+  fi
+
   # What a process *on* the sandbox can read. None of this is sent to a website; it is what the
   # machine would reveal to anyone who already had a shell on it.
   say ""

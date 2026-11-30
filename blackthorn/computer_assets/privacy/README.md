@@ -87,3 +87,25 @@ unaudited, and because nothing on this machine speaks its protocol yet.
 re-creates processes, rules and identity. If the tunnel is down, `privacy.sh apply` restarts it;
 if the interface change broke the tunnel, `identity.sh` restores the previous MAC by itself.
 Logs: `/workspace/privacy/privacy.log`, `/workspace/privacy/tor.log`.
+
+## The security policy (`policy.sh`)
+
+One file, applied to every machine, verified on every boot. `privacy.sh apply` calls it, and
+`/api/computer/policy` reads it back, so the state of a sandbox is never a guess.
+
+| item | what it does | measured limit |
+|---|---|---|
+| host identifiers | bind-mounts `/dev/null` over 19 DMI files: UUID, board/chassis serials, SKU, and the platform names (`Google Compute Engine`, `Google`) | `uname(2)` is a syscall; the kernel release it returns cannot be changed from inside |
+| OS fingerprint | `/proc/version`, `/proc/sys/kernel/osrelease`, `/proc/sys/kernel/version` show `6.8.0-generic`; `/proc/cpuinfo` shows `Generic x86_64 CPU` and keeps its feature flags | programs that call `uname()` still see the host release |
+| TCP stack | `tcp_timestamps=0`, ICMP redirects and source routing off | JA4/TLS fingerprints belong to the client library, not to this file |
+| TLS floor | `MinProtocol = TLSv1.2` in `/etc/ssl/openssl.cnf` | only applies to OpenSSL-based clients |
+| SSH identity | no sshd is installed, so there is no host key to fingerprint; one is generated per boot if sshd ever appears | — |
+| network isolation | nftables drops new egress to `169.254/16`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fe80::/10` | inbound connections from the control plane are untouched |
+
+`policy.sh verify` prints JSON: `compliant`, `recorded_digest`, `live_digest`, `drift[]` and the six
+items. `POST /api/computer/policy/apply` re-applies it, which is also how drift is repaired. Because
+the scripts are shipped on every attach, a new, restarted, resumed or replaced sandbox gets the same
+policy — including when the deployment has no Proton profile at all.
+
+Bind mounts live in the container's mount namespace, so masking disappears with the container and is
+re-applied on the next attach. Nothing is written to the host.

@@ -187,7 +187,8 @@ async def test_the_privacy_layer_ships_its_check_script_too():
                            proton_endpoint="1.2.3.4:51820", mode="vpn")
     await layer._ship(shell)
     written = " ".join(shell.commands)
-    for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "README.md"):
+    for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh",
+                 "README.md"):
         assert name in written, f"{name} must reach the machine"
     assert "chmod 755" in written and "chmod 644" in written
 
@@ -195,3 +196,59 @@ async def test_the_privacy_layer_ships_its_check_script_too():
     await layer._ship(shell)
     again = " ".join(shell.commands)
     assert "privacy.sh" not in again and "identity.sh" not in again, "an unchanged script is not uploaded twice"
+
+
+async def test_the_policy_is_verified_on_the_machine_and_reported_as_json():
+    """The policy is only worth anything if the machine can be asked whether it still matches."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Shell:
+        def __init__(self, payload):
+            self.payload = payload
+            self.commands = []
+
+        async def exec(self, cmd, timeout=30):
+            self.commands.append(cmd)
+            if "policy.sh verify" in cmd:
+                return {"exit_code": 0, "stdout": self.payload}
+            return {"exit_code": 0, "stdout": ""}
+
+    state = ('{"compliant":true,"recorded_digest":"abc","live_digest":"abc","drift":[],'
+             '"items":{"host_identifiers":"hidden"}}')
+    shell = Shell(state)
+    layer = PrivacyManager(proton_private_key="k", proton_peer_public_key="p",
+                           proton_endpoint="1.2.3.4:51820", mode="vpn")
+
+    report = await layer.policy(shell)
+    assert report["ok"] is True and report["live_digest"] == "abc"
+    assert report["items"]["host_identifiers"] == "hidden"
+
+    drifted = Shell(state.replace('"compliant":true', '"compliant":false').replace('"drift":[]', '"drift":["tcp_stack"]'))
+    report = await layer.policy(drifted, apply=True)
+    assert report["ok"] is False and report["drift"] == ["tcp_stack"]
+    assert any("policy.sh apply" in c for c in drifted.commands), "apply must re-run the policy, not just report it"
+
+
+async def test_the_policy_is_applied_even_when_no_vpn_profile_is_configured():
+    """A deployment with no Proton key must still harden its machines: policy is not a credential."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Shell:
+        def __init__(self):
+            self.commands = []
+
+        async def exec(self, cmd, timeout=30):
+            self.commands.append(cmd)
+            if "policy.sh verify" in cmd:
+                return {"exit_code": 0, "stdout": '{"compliant":true,"drift":[],"live_digest":"abc"}'}
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    layer = PrivacyManager(proton_private_key="", proton_peer_public_key="", proton_endpoint="", mode="vpn")
+    assert not layer.configured
+
+    state = await layer.ensure(shell)
+    written = " ".join(shell.commands)
+    assert "policy.sh apply" in written, "the policy must be applied without any credentials"
+    assert state["ok"] is True and state["mode"] == "none"
+    assert "network layer is not applied" in state["error"]

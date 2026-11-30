@@ -868,6 +868,15 @@ class OpenHandsComputer:
         self.note_activity("privacy_verify")
         return await self.privacy.verify(self._shell)
 
+    async def policy(self, *, apply: bool = False) -> Dict[str, Any]:
+        """The sandbox security policy for this computer (starts it if it is paused)."""
+        if self.privacy is None:
+            return {"ok": False, "error": "no privacy layer is configured"}
+        if self._state != "ON" or self._shell is None:
+            await self.ensure_running()
+        self.note_activity("policy_apply" if apply else "policy_check")
+        return await self.privacy.policy(self._shell, apply=apply)
+
     async def set_privacy_mode(self, mode: str) -> Dict[str, Any]:
         """Switch between ``vpn`` and ``vpn+tor`` and re-apply on the computer."""
         if self.privacy is None:
