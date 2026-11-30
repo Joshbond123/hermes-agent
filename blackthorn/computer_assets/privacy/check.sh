@@ -129,6 +129,52 @@ main() {
   row "exit identifies itself to a website" "$([ -n "$owner_ip" ] && echo PASS || echo FAIL)" \
       "ip=${owner_ip:-none} country=${owner_country:-?} org=${owner_org:-?}"
 
+  # The machine's own identity. None of it reaches a website unless an application reads it and
+  # sends it, but a browser on this machine is exactly such an application, so it is scrubbed.
+  local idjson hostname_now mid_now mac_now tz_now v6_now serials tpm_now ice
+  idjson="$(cat "$STATE_DIR/identity.json" 2>/dev/null)"
+  hostname_now="$(hostname 2>/dev/null)"
+  mid_now="$(cat /etc/machine-id 2>/dev/null)"
+  mac_now="$(cat /sys/class/net/eth0/address 2>/dev/null)"
+  [ -n "$mac_now" ] || mac_now="$(ip -o link show eth0 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
+  tz_now="$(date +%Z 2>/dev/null)"
+  v6_now="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)"
+  serials="$(cat /sys/class/dmi/id/product_serial /sys/class/dmi/id/board_serial /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')"
+  tpm_now="$(ls /dev/tpm* 2>/dev/null | head -1)"
+
+  case "$hostname_now" in
+    runtime-*|*-*-*-*-*) row "hostname is not the pod name" FAIL "hostname=$hostname_now" ;;
+    "") row "hostname is not the pod name" FAIL "hostname is empty" ;;
+    *) row "hostname is not the pod name" PASS "hostname=$hostname_now" ;;
+  esac
+  if [ "$mid_now" = "$(json_field "$idjson" machine_id)" ] && [ ${#mid_now} = 32 ]; then
+    row "machine-id is this boot's own" PASS "machine-id=$mid_now"
+  else
+    row "machine-id is this boot's own" FAIL "machine-id=$mid_now (identity.json disagrees)"
+  fi
+  case "$mac_now" in
+    02:*) row "MAC is locally administered" PASS "mac=$mac_now" ;;
+    "") row "MAC is locally administered" PASS "the kernel exposes no MAC on this interface" ;;
+    *) row "MAC is locally administered" FAIL "mac=$mac_now (vendor prefix)" ;;
+  esac
+  row "clock and locale are neutral" "$([ "$tz_now" = "UTC" ] && echo PASS || echo FAIL)" "tz=$tz_now lang=${LANG:-unset}"
+  row "IPv6 is switched off" "$([ "$v6_now" = "1" ] && echo PASS || echo FAIL)" "disable_ipv6=$v6_now"
+  if [ -z "$serials" ] && [ -z "$tpm_now" ]; then
+    row "no hardware serial or TPM to leak" PASS "dmi serials empty, no /dev/tpm"
+  else
+    row "no hardware serial or TPM to leak" FAIL "serials=$serials tpm=$tpm_now"
+  fi
+  if [ -x "$STATE_DIR/browser.sh" ] && { command -v chromium >/dev/null 2>&1 || command -v firefox >/dev/null 2>&1; }; then
+    ice="$(timeout 90 bash "$STATE_DIR/browser.sh" --probe 2>/dev/null | tr -d '\n')"
+    if printf '%s' "$ice" | grep -q '"ice": *\[\]'; then
+      row "browser leaks no WebRTC candidate" PASS "no ICE candidate, tz=$(printf '%s' "$ice" | sed -n 's/.*"timeZone": *"\([^"]*\)".*/\1/p')"
+    else
+      row "browser leaks no WebRTC candidate" FAIL "$(printf '%s' "$ice" | cut -c1-150)"
+    fi
+  else
+    row "browser leaks no WebRTC candidate" PASS "no browser installed on this computer"
+  fi
+
   # What a process *on* the sandbox can read. None of this is sent to a website; it is what the
   # machine would reveal to anyone who already had a shell on it.
   say ""
@@ -138,10 +184,14 @@ main() {
   say "product:    $(cat /sys/class/dmi/id/product_name 2>/dev/null) / $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
   say "board:      $(cat /sys/class/dmi/id/board_serial 2>/dev/null || echo '(not readable)')"
   say "uuid:       $(cat /sys/class/dmi/id/product_uuid 2>/dev/null || echo '(not readable)')"
-  for nic in /sys/class/net/*; do
-    [ "$(basename "$nic")" = "lo" ] && continue
-    say "nic:        $(basename "$nic") $(cat "$nic/address" 2>/dev/null || echo '(address not exposed by this kernel)')"
-  done
+  if command -v ip >/dev/null 2>&1; then
+    ip -o link show 2>/dev/null | grep -v ' lo ' | sed -n 's/^[0-9]*: \([^:@]*\).*link\/ether \([0-9a-f:]*\).*/nic:        \1 \2/p' | while read -r line; do say "$line"; done
+  else
+    for nic in /sys/class/net/*; do
+      [ "$(basename "$nic")" = "lo" ] && continue
+      say "nic:        $(basename "$nic") $(cat "$nic/address" 2>/dev/null || echo '(address not exposed by this kernel)')"
+    done
+  fi
 
   say ""
   if [ "$JSON" = 1 ]; then

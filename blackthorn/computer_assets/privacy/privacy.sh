@@ -17,7 +17,7 @@
 # so pause/resume (or a replacement sandbox restored from checkpoint) keeps binaries, keys and
 # configs; `apply` re-creates processes and rules on every boot.
 #
-# Commands: apply | status | verify | mode <vpn|vpn+tor> | off | watch
+# Commands: apply | status | verify | rotate | mode <vpn|vpn+tor> | off | watch
 set -uo pipefail
 exec </dev/null          # the caller's stdin is a pipe that must never be inherited by a daemon
 
@@ -30,6 +30,7 @@ WP_SOCKS_PORT=25344
 WP_HTTP_PORT=25345
 TOR_SOCKS_PORT=9050
 TOR_DNS_PORT=5353
+TOR_CONTROL_PORT=9051
 PRIVOXY_PORT=8118
 BIN="$STATE_DIR/bin"
 WP_CONF="$STATE_DIR/proton.conf"
@@ -89,6 +90,13 @@ SocksPort 127.0.0.1:$TOR_SOCKS_PORT
 HTTPTunnelPort 127.0.0.1:8119
 DNSPort 127.0.0.1:$TOR_DNS_PORT
 Socks5Proxy 127.0.0.1:$WP_SOCKS_PORT
+ControlPort 127.0.0.1:$TOR_CONTROL_PORT
+CookieAuthentication 1
+CookieAuthFile $STATE_DIR/tor-cookie
+CookieAuthFileGroupReadable 0
+# Fresh circuits every five minutes, so two visits an hour apart do not share an exit.
+MaxCircuitDirtiness 300
+NewCircuitPeriod 60
 AutomapHostsOnResolve 1
 VirtualAddrNetworkIPv4 10.192.0.0/10
 ClientUseIPv6 0
@@ -134,7 +142,7 @@ start_wp() {
   pkill -f "$BIN/wireproxy" >/dev/null 2>&1
   sleep 0.5
   : > "$STATE_DIR/wireproxy.log"
-  setsid "$BIN/wireproxy" -c "$WP_CONF" >> "$STATE_DIR/wireproxy.log" 2>&1 < /dev/null &
+  setsid "$BIN/wireproxy" -c "$WP_CONF" >> "$STATE_DIR/wireproxy.log" 2>&1 < /dev/null 9>&- &
   for _ in $(seq 1 30); do
     grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null && return 0
     sleep 1
@@ -153,7 +161,7 @@ start_tor() {
   # tor drops to the sandbox user before opening its log, so root-owned files make it refuse to
   # start ("Couldn't open file for 'Log notice file'", found live on 1.63.1).
   chown openhands:openhands "$STATE_DIR/tor.log" "$STATE_DIR/tor.out" 2>/dev/null || true
-  setsid tor -f "$TORRC" >> "$STATE_DIR/tor.out" 2>&1 < /dev/null &
+  setsid tor -f "$TORRC" >> "$STATE_DIR/tor.out" 2>&1 < /dev/null 9>&- &
   for _ in $(seq 1 90); do
     grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null && return 0
     sleep 1
@@ -169,7 +177,7 @@ start_privoxy() {
   as_root mkdir -p /etc/privoxy
   printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$TOR_SOCKS_PORT" \
     | as_root tee /etc/privoxy/config >/dev/null
-  setsid privoxy --user privoxy /etc/privoxy/config >/dev/null 2>&1 < /dev/null &
+  setsid privoxy --user privoxy /etc/privoxy/config >/dev/null 2>&1 < /dev/null 9>&- &
   sleep 1.5
   pgrep -x privoxy >/dev/null 2>&1
 }
@@ -231,6 +239,9 @@ export HTTP_PROXY=$http
 export HTTPS_PROXY=$http
 export http_proxy=$http
 export https_proxy=$http
+export TZ=UTC
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
 export NO_PROXY=localhost,127.0.0.1,::1
 export no_proxy=localhost,127.0.0.1,::1
 export BLACKTHORN_PRIVACY_MODE=$MODE
@@ -263,6 +274,26 @@ emit_status() {
   chmod 644 "$STATUS.tmp"; chown openhands:openhands "$STATUS.tmp" 2>/dev/null || true
   mv -f "$STATUS.tmp" "$STATUS"
   cat "$STATUS"
+}
+
+# Ask Tor for a new circuit (SIGNAL NEWNYM over the control port). Old circuits drain, new
+# connections pick a different exit, so two requests do not share an exit node by accident.
+rotate() {
+  local cookie="$STATE_DIR/tor-cookie"
+  [ -f "$cookie" ] || { echo '{"ok":false,"error":"tor control port is not configured"}'; return 1; }
+  python3 - "$cookie" "$TOR_CONTROL_PORT" <<'PYEOF'
+import binascii, socket, sys
+cookie_path, port = sys.argv[1], int(sys.argv[2])
+hexc = binascii.hexlify(open(cookie_path, "rb").read()).decode()
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+f = s.makefile("rw")
+f.write(f"AUTHENTICATE {hexc}\r\n"); f.flush()
+auth = f.readline().strip()
+if not auth.startswith("250"):
+    print('{"ok":false,"error":"control port refused the cookie"}'); sys.exit(1)
+f.write("SIGNAL NEWNYM\r\n"); f.flush()
+print('{"ok":true,"newnym":%s}' % ("true" if f.readline().startswith("250") else "false"))
+PYEOF
 }
 
 # ---------------------------------------------------------------------------- leak tests
@@ -321,6 +352,11 @@ apply() {
     apply_kill || log "kill switch could not be installed"
     dns_on
   fi
+  # Last, because the interface is touched: the hostname, machine-id, MAC and clock are made
+  # generic for this boot. identity.sh puts the old MAC back if the tunnel stops answering.
+  if [ -x "$(dirname "$SCRIPT")/identity.sh" ]; then
+    bash "$(dirname "$SCRIPT")/identity.sh" apply >/dev/null 2>&1 || log "identity scrub incomplete"
+  fi
   emit_status
   start_watch
   return 0
@@ -330,7 +366,9 @@ apply() {
 # the exec channel would then hang until its timeout (found live: apply blocked for 400s).
 start_watch() {
   pgrep -f "privacy.sh watch" >/dev/null 2>&1 && return 0
-  ( setsid bash "$SCRIPT" watch </dev/null >/dev/null 2>&1 & ) &
+  # 9>&- : the watcher must not inherit the apply lock, or every later apply is skipped as
+  # "another apply is already running" for as long as the watcher lives.
+  ( setsid bash "$SCRIPT" watch </dev/null >/dev/null 2>&1 9>&- & ) &
   sleep 0.3
   return 0
 }
@@ -369,10 +407,11 @@ case "${1:-apply}" in
   apply)  apply ;;
   status) emit_status ;;
   verify) verify ;;
+  rotate) rotate ;;
   mode)   set_mode "${2:-}" ;;
   off)    off ;;
   watch)  watch ;;
-  *) echo "usage: privacy.sh apply|status|verify|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
+  *) echo "usage: privacy.sh apply|status|verify|rotate|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
 esac
 
 

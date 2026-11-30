@@ -95,11 +95,12 @@ class PrivacyManager:
         ``check.sh`` rides along so the machine can prove its own state from a terminal without
         asking the control plane.
         """
-        for name in ("privacy.sh", "check.sh"):
+        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "README.md"):
             script = (ASSET_DIR / name).read_text()
             digest = hashlib.sha256(script.encode()).hexdigest()
             if self._script_sha.get(name) != digest:
-                await self._put(shell, f"{self.remote_dir}/{name}", script, mode=0o755)
+                mode = 0o644 if name.endswith(".md") else 0o755
+                await self._put(shell, f"{self.remote_dir}/{name}", script, mode=mode)
                 self._script_sha[name] = digest
         profile = dict(self.profile)
         profile["BT_MODE"] = self.mode

@@ -187,10 +187,11 @@ async def test_the_privacy_layer_ships_its_check_script_too():
                            proton_endpoint="1.2.3.4:51820", mode="vpn")
     await layer._ship(shell)
     written = " ".join(shell.commands)
-    assert "privacy.sh" in written and "check.sh" in written
-    assert "chmod 755" in written
+    for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "README.md"):
+        assert name in written, f"{name} must reach the machine"
+    assert "chmod 755" in written and "chmod 644" in written
 
     shell.commands.clear()
     await layer._ship(shell)
     again = " ".join(shell.commands)
-    assert "privacy.sh" not in again and "check.sh" not in again, "an unchanged script is not uploaded twice"
+    assert "privacy.sh" not in again and "identity.sh" not in again, "an unchanged script is not uploaded twice"

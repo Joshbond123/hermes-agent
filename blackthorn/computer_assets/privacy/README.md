@@ -1,0 +1,76 @@
+# Privacy layer — what it does, what it proves, what it cannot do
+
+This directory is copied into every sandbox at `/workspace/privacy` and re-applied on every boot.
+
+| file | role |
+| --- | --- |
+| `privacy.sh` | builds the network path: Tor → wireproxy → Proton WireGuard, the nftables kill switch, DNS redirection, `verify`, `rotate` |
+| `identity.sh` | makes the machine's own identifiers generic for the current boot |
+| `browser.sh` | launches the browser through the layer with WebRTC and persistence removed |
+| `check.sh` | runs every probe and prints PASS/FAIL, exit 0 only when all pass |
+| `katzenpost.sh` | evaluates the Katzenpost mixnet; never routes traffic |
+
+## Path
+
+```
+agent / curl / browser
+   └─ HTTP 127.0.0.1:8118 (privoxy) ──┐
+   └─ SOCKS 127.0.0.1:9050 (tor)  ────┤
+                                      └─ SOCKS 127.0.0.1:25344 (wireproxy, userspace WireGuard)
+                                            └─ Proton endpoint 149.22.82.55:51820 → internet
+DNS: every :53 query is dnat'ed to Tor's DNSPort 127.0.0.1:5353, so lookups ride the same path.
+```
+
+The kill switch is `nft` table `inet blackthorn`, output policy `drop`, allowing loopback, replies
+to connections the machine did not open (the OpenHands control plane), and UDP to the WireGuard
+endpoint only. If the tunnel dies, egress stops rather than falling back to the host network.
+
+## Identifiers: local versus remote
+
+Nothing below is sent to a website by the operating system. It becomes remote the moment an
+application reads it and transmits it, which is why the browser is treated as the risky one.
+
+| identifier | before | after | who can see it |
+| --- | --- | --- | --- |
+| hostname | `runtime-hspojcqzlyidpbhn-86b9df4c4f-r5c7k` (names cluster + deployment) | `sandbox-<8 hex>`, new each boot | local processes; leaks into some HTTP clients and logs |
+| `/etc/machine-id` | image-wide constant, identical on every sandbox built from that image | 32 random hex, new each boot | local processes; the classic cross-session correlator |
+| MAC | assigned by the runtime when the sandbox starts | left alone: changing it stopped egress for 60 s and did not recover (measured), so `BT_MAC_RANDOMIZE=1` is opt-in only | local processes and the local L2 segment; never sent to a website |
+| clock / locale | already UTC, `C.UTF-8` | enforced UTC, `C.UTF-8`, exported to children | JS in a browser, HTTP headers |
+| IPv6 | disabled at sysctl | enforced disabled, plus no route | nobody: no v6 egress exists |
+| DMI serial, board serial, product UUID | empty strings in this runtime | unchanged (nothing to mask) | local only |
+| TPM | absent (`/dev/tpm*` missing) | unchanged | nobody |
+| disk serial | `nvme_card-pd` placeholder, not a real serial | unchanged | local only |
+| public IP | datacentre address | Tor exit in a random country | every server you contact |
+| browser | Chromium 156 with default profile | fixed UA, UTC, en-US, ephemeral profile, proxy-only, WebRTC candidates suppressed | every site you visit |
+
+What cannot be changed from inside the sandbox: `/sys/class/dmi/id/product_name` reads
+`Google Compute Engine`, the kernel is `6.8.0-1055-gke`, and `/proc/version` names the build host.
+These are visible to local processes only. Any application that reads them and sends them defeats
+the layer, so the agent must not.
+
+## Katzenpost
+
+Katzenpost is a mix network, not a tunnel. From the project's README
+(<https://github.com/katzenpost/katzenpost>): `kpclientd` is the client daemon, applications
+(`katzenqt`, `hushphone`) speak its own protocol, the public network is `namenlos`, and the project
+describes itself as "pre-alpha and has not been audited". There is no SOCKS or HTTP proxy
+interface, so it cannot carry the agent's web traffic. Its client traffic is UDP to a gateway,
+which the kill switch drops; opening that path would expose the machine's address to the gateway —
+a downgrade from the Tor chain. It is therefore a candidate for metadata-protected messaging only,
+and `katzenpost.sh probe` reports the capability matrix instead of pretending otherwise.
+
+## Limits, stated plainly
+
+* The exit sees the destination and, for plain HTTP, the content. TLS still protects content.
+* Traffic correlation by a global observer (both ends) is not solved by Tor alone.
+* The sandbox is not "untraceable". It is not directly identifiable by address, hostname,
+  machine-id, MAC, WebRTC, DNS, or IPv6 from a website's point of view, and that claim is tested
+  by `check.sh`, not asserted.
+* Any process with root on the sandbox can read `identity.json` and undo the layer.
+
+## Recovery
+
+`apply` is idempotent and runs on every attach, so a paused, resumed, or replaced sandbox
+re-creates processes, rules and identity. If the tunnel is down, `privacy.sh apply` restarts it;
+if the interface change broke the tunnel, `identity.sh` restores the previous MAC by itself.
+Logs: `/workspace/privacy/privacy.log`, `/workspace/privacy/tor.log`.
