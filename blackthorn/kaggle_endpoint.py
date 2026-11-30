@@ -641,8 +641,26 @@ class KaggleDirectEndpoint:
                 "reason": state.get("stop_reason", "")}
 
     # ------------------------------------------------------------------ quota accounting
+    async def _quota_refusal(self) -> str:
+        """Kaggle's own refusal message when it has said the weekly quota is gone, else ``""``.
+
+        A refusal recorded by an earlier process still holds until the week resets, so the stored
+        ``last_start_error`` is checked too — otherwise a restart would silently turn "quota
+        exhausted" back into a comfortable "30 h left".
+        """
+        if time.time() < self._quota_blocked_until:
+            return self._quota_message or "weekly GPU quota reached"
+        power = await self._power()
+        last = str(power.get("last_start_error") or "")
+        return last if "quota" in last.lower() else ""
+
     async def usage(self) -> Dict[str, Any]:
-        """Weekly GPU hours measured from observed sessions, against a labelled allowance."""
+        """Weekly GPU hours measured from observed sessions, against a labelled allowance.
+
+        Kaggle exposes no usage API. When it *refuses* a run for quota, that refusal is the only
+        authoritative fact available, so the week is reported as fully consumed and the message is
+        passed through — a measured "0 h used" must never be shown as "30 h left" at the same time.
+        """
         from .kaggle_gpu import kaggle_week
 
         settings = await self.settings()
@@ -664,7 +682,8 @@ class KaggleDirectEndpoint:
         if sessions and sessions[-1].get("end") is None and self._health.get("ok"):
             current = max(0.0, time.time() - float(sessions[-1].get("start") or time.time()))
         allowance = settings["weekly_hours"]
-        total = used / 3600.0
+        refusal = await self._quota_refusal()
+        total = allowance if refusal else used / 3600.0
         return {"provider": "Kaggle GPU",
                 "week_start": int(start), "week_end": int(end),
                 "week_label": time.strftime("%Y-%m-%d", time.gmtime(start)),
@@ -672,13 +691,18 @@ class KaggleDirectEndpoint:
                 "hours_used": round(total, 2),
                 "hours_remaining": round(max(0.0, allowance - total), 2),
                 "percent_used": round(min(100.0, (total / allowance) * 100.0), 1) if allowance else 0.0,
+                "quota_exhausted": bool(refusal),
+                "quota_message": refusal[:200],
                 "current_session_seconds": round(current),
                 "sessions_this_week": counted,
                 "idle_minutes": settings["idle_minutes"],
-                "usage_source": "measured from observed GPU sessions",
+                "usage_source": ("Kaggle refused a run for the weekly GPU quota; Kaggle exposes no usage "
+                                 "API, so the week is reported as fully consumed"
+                                 if refusal else "measured from observed GPU sessions"),
                 "hours_basis": (f"Kaggle's published minimum is {KAGGLE_WEEKLY_MINIMUM:g} GPU hours per week "
                                 f"(resets Saturday 00:00 UTC). Kaggle exposes no usage API, so the allowance "
-                                f"is a labelled setting; hours used are measured here."),
+                                f"is a labelled setting; hours used are measured here unless Kaggle reports "
+                                f"the quota exhausted."),
                 "updated_at": int(time.time())}
 
     async def panel(self) -> Dict[str, Any]:

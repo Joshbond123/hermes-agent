@@ -233,5 +233,11 @@ class PrivacyManager:
 
         Every exec runs through this, so ``curl``/``pip``/``git``/``npm`` in the sandbox use the
         tunnel without the agent having to remember a flag.
+
+        ``.`` is a POSIX *special builtin*: sourcing a file that does not exist makes a
+        non-interactive shell exit immediately (status 2) before anything else runs, and the
+        ``2>/dev/null`` that hides the message made that look like a dead sandbox. The prefix is
+        therefore inert until ``apply`` has actually written ``proxy.env`` (no Proton profile, or
+        a boot that has not applied yet, must not break every command).
         """
-        return "set -a; . /workspace/privacy/proxy.env 2>/dev/null; set +a; "
+        return "[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "

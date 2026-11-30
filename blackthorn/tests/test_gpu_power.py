@@ -245,3 +245,24 @@ async def test_a_refused_run_does_not_look_like_a_starting_gpu():
     ep._quota_message = "Maximum weekly GPU quota of 30.00 hours reached."
     out = await ep.start()
     assert out["ok"] is False and out["state"] == "BLOCKED"
+
+
+async def test_a_quota_refusal_is_never_reported_as_thirty_hours_left():
+    """Kaggle's refusal is the only authoritative quota fact; a measured 0 h must not read as 30 h."""
+    ep = make_endpoint()
+    ep._quota_blocked_until = time.time() + 600
+    ep._quota_message = "Maximum weekly GPU quota of 30.00 hours reached."
+    usage = await ep.usage()
+    assert usage["quota_exhausted"] is True
+    assert usage["hours_remaining"] == 0.0
+    assert usage["percent_used"] == 100.0
+    assert "quota" in usage["quota_message"].lower()
+    assert "refused" in usage["usage_source"]
+
+
+async def test_a_quota_refusal_recorded_by_a_previous_process_still_counts():
+    """After a restart the in-memory block is gone, but Kaggle keeps refusing until the week resets."""
+    ep = make_endpoint()
+    await ep._save_power(last_start_error="Maximum weekly GPU quota of 30.00 hours reached.")
+    usage = await ep.usage()
+    assert usage["quota_exhausted"] is True and usage["hours_remaining"] == 0.0
