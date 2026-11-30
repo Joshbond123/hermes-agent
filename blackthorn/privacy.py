@@ -172,8 +172,10 @@ class PrivacyManager:
 
         ``apply`` is idempotent, so a drifted machine is repaired by asking for the same thing again.
         """
+        # Always ship: the machine must run the version the application knows about, which is also
+        # how an updated policy reaches a sandbox that was created before the update.
+        await self._ship(shell)
         if apply:
-            await self._ship(shell)
             await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
         res = await shell.exec(f"bash {self.remote_dir}/policy.sh verify", timeout=120)
         out = str(res.get("stdout") or "").strip()
@@ -181,6 +183,8 @@ class PrivacyManager:
             state = json.loads(out.splitlines()[-1]) if out else {}
         except ValueError:
             state = {"raw": out[:400]}
+        if not state:
+            state = {"raw": out[:400], "stderr": str(res.get("stderr") or "")[:400]}
         state["ok"] = bool(state.get("compliant"))
         state["exit_code"] = res.get("exit_code")
         state["checked_at"] = int(time.time())
