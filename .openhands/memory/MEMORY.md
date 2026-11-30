@@ -33,3 +33,22 @@
   (gateway `haywood.`/`gnunet.`, ~5 s), no UDP exception needed — but it has no proxy interface, so
   it is messaging only.
 - Chromium emits no ICE candidates in this runtime at all; the WebRTC flags are defence in depth.
+
+## Sandbox security policy (Blackthorn)
+`policy.sh` v2 = six items (host ids, os fingerprint, tcp stack, tls floor, ssh id, network
+isolation) with a digest over observed state; `apply` is idempotent and runs on every attach, so a
+new/restarted/replaced sandbox converges to the same digest. Bind mounts work over `/proc/version`,
+`/proc/sys/kernel/osrelease` and `/proc/cpuinfo`; `uname(2)` cannot be changed from inside and the
+report says so. Any endpoint that shells a shipped script must `_ship` first — verifying the copy
+already on the machine grades a stale version.
+
+## Kaggle GPU: quota is the gate
+Account `black797` is refused with "Maximum weekly GPU quota of 30.00 hours reached." (kernel
+`CANCELACKNOWLEDGED`); nothing in the app can bypass it — it starts again when the week resets.
+`kernels/pull` needs `Authorization: Bearer <KGAT>`, and `kernels/list` 401s with that same key.
+An OFFLINE model now fails in 0.3 s with 409 `model_offline` instead of retrying for 5 minutes.
+
+## Sandbox egress facts
+The nft table is `policy drop`, so a direct `curl` hangs (not refused). Working paths: privoxy
+`127.0.0.1:8118` (→Tor), wireproxy `1080`, tor `9050`, DNS `5353`. `/workspace` survives a restart
+but the container, hostname and machine-id are replaced.
