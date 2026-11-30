@@ -26,6 +26,30 @@ export type KaggleStatus = {
   power?: KagglePower
   usage?: KaggleUsage
   settings?: KaggleSettings
+  /** Rotation: which GPU is serving, and what the other one is doing. */
+  active?: 'primary' | 'backup'
+  primary?: GpuSide
+  backup?: GpuSide
+  rotation?: GpuRotation
+}
+
+export type GpuSide = {
+  name: string
+  configured: boolean
+  active: boolean
+  ok?: boolean
+  kernel?: string
+  url?: string
+  model?: string
+  hours_remaining?: number | null
+  quota_exhausted?: boolean
+}
+
+export type GpuRotation = {
+  active: string
+  backup_configured: boolean
+  last_switch: number
+  history: { at: number; to: string; reason: string }[]
 }
 
 export type KaggleUsage = {

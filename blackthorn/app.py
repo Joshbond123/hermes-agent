@@ -149,12 +149,31 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         kaggle_key=(os.environ.get("KAGGLE_KEY") or "").strip(),
         kernel=(os.environ.get("KAGGLE_KERNEL") or "black797/vexa-direct-gpu-endpoint").strip(),
         runs=runs)
+    # A spare Kaggle account: same model, separate quota. It is started only when the primary
+    # cannot serve, and stopped again once the primary answers.
+    backup_user = next((v.strip() for v in (os.environ.get("KAGGLE_USERNAME_BACKUP"),
+                                            os.environ.get("KAGGLE_USERNAME_2")) if (v or "").strip()), "")
+    backup_key = next((v.strip() for v in (os.environ.get("KAGGLE_KEY_BACKUP"),
+                                           os.environ.get("KAGGLE_KEY_2")) if (v or "").strip()), "")
+    backup = None
+    if backup_user and backup_key:
+        backup = KaggleDirectEndpoint(
+            http, store=store,
+            url=(os.environ.get("KAGGLE_MODEL_URL_BACKUP") or "").strip(),
+            key=(os.environ.get("KAGGLE_MODEL_KEY_BACKUP") or "").strip(),
+            model=(os.environ.get("KAGGLE_MODEL_ID") or "").strip(),
+            label="Qwen3.8 27B (Kaggle backup GPU)",
+            username=backup_user, kaggle_key=backup_key,
+            kernel=(os.environ.get("KAGGLE_KERNEL_BACKUP") or "youmu6/vexa-direct-gpu-endpoint").strip(),
+            runs=runs, slot="backup")
+    from .gpu_pool import GpuPool
+    pool = GpuPool(kaggle, backup)
     # The catalogue resolves the hosted model against the endpoint's live address and health.
-    resolver._live = kaggle
+    resolver._live = pool
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,
                     tavily=TavilyKeys(store), computer=computer, runs=runs,
                     power=power, static_dir=static_dir or STATIC_DIR,
-                    lab=lab, capabilities=capabilities, gpu=kaggle)
+                    lab=lab, capabilities=capabilities, gpu=pool)
 
 
 
