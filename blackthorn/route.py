@@ -195,7 +195,9 @@ class RouteResolver:
             if url is None and adopt and live_url:
                 url = live_url
             if url and (not option.base_url or url != option.base_url or (adopt and adopt != option.model)):
-                option = replace(option, base_url=url, api_key=option.api_key or live_key or "sk-local",
+                # The key that the kernel actually enforces wins over a configured one: a rotated
+                # key must not leave the catalogue advertising a credential the endpoint rejects.
+                option = replace(option, base_url=url, api_key=live_key or option.api_key or "sk-local",
                                  model=(adopt or option.model),
                                  detail=(option.detail + " · served by the Kaggle GPU").strip(" ·"))
             out.append(option)

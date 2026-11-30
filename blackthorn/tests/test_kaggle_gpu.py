@@ -498,3 +498,27 @@ async def test_a_gpu_that_stopped_heartbeating_while_loading_is_not_declared_dea
     state["phase"] = "loading the model onto the GPU"
     gpu.store.settings[gpumod.STATE_KEY] = json.dumps(state)
     assert (await gpu.status())["state"] == STARTING
+
+
+def test_the_live_kernels_key_wins_over_a_stale_configured_one():
+    """A rotated tunnel brings a rotated key: the catalogue must follow the kernel, not the env."""
+    from blackthorn.route import RouteResolver
+
+    class Live:
+        url = "https://new-tunnel.example/v1"
+        key = "vx-live"
+        model = "qwen3.8-27b-uncensored-q6_k"
+        live_endpoints = {"qwen3.8-27b-uncensored-q6_k": "https://new-tunnel.example/v1"}
+        health_snapshot = {}
+
+    import os
+    os.environ["QWEN_BASE_URL"] = "https://old-tunnel.example/v1"
+    os.environ["QWEN_API_KEY"] = "vx-stale"
+    os.environ["QWEN_MODEL"] = "qwen3.8-27b-uncensored-q6_k"
+    try:
+        hosted = [o for o in RouteResolver(live=Live()).options() if o.provider != "nvidia"]
+        assert hosted and hosted[0].base_url == "https://new-tunnel.example/v1"
+        assert hosted[0].api_key == "vx-live", "the old key would be rejected by the new endpoint"
+    finally:
+        for name in ("QWEN_BASE_URL", "QWEN_API_KEY", "QWEN_MODEL"):
+            os.environ.pop(name, None)
