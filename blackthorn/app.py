@@ -257,6 +257,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
 
             gpu_task = asyncio.create_task(_kaggle_health_loop())
         power_task = None
+        tools_task = None
         if bt.power is not None:
             import asyncio
 
@@ -289,11 +290,35 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                         log.error("computer power check failed: %s", type(exc).__name__)
                     await asyncio.sleep(interval)
 
+            async def _computer_tools_loop() -> None:
+                """Keep the security toolset present on a machine that is already running.
+
+                The installer is marker-gated, so a healthy computer costs one shell command per
+                interval. This is what makes the toolset permanent inside Blackthorn rather than a
+                one-off install: a wiped volume, a replaced sandbox or an upgraded installer is
+                repaired on the next pass, whatever model or API key is selected.
+                """
+                try:
+                    interval = float(os.environ.get("BLACKTHORN_TOOLS_INTERVAL_SECONDS") or 600)
+                except ValueError:
+                    interval = 600.0
+                while True:
+                    try:
+                        state = await bt.power.ensure_tools()
+                        if state.get("installed"):
+                            log.info("toolset repaired: %s skills", state.get("skills"))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the loop must outlive any single failure
+                        log.error("toolset check failed: %s", type(exc).__name__)
+                    await asyncio.sleep(interval)
+
+            tools_task = asyncio.create_task(_computer_tools_loop())
             power_task = asyncio.create_task(_computer_power_loop())
         try:
             yield
         finally:
-            for task in (power_task, gpu_task):
+            for task in (power_task, gpu_task, tools_task):
                 if task is None:
                     continue
                 task.cancel()

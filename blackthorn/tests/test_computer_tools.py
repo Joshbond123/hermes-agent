@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from blackthorn.computer_tools import ASSETS, ToolsProvisioner, assets_version  # noqa: E402
+from blackthorn.computer_tools import ASSETS, REQUIRED_BINARIES, ToolsProvisioner, assets_version  # noqa: E402
 
 
 def test_assets_ship_with_the_package():
@@ -124,3 +124,72 @@ async def test_find_gives_up_after_attempts():
     api._call = fake_call
     assert await api.find("abc") is None
     assert calls["n"] == 3
+
+
+def test_status_reports_whether_an_install_happened():
+    script = (ASSETS / "provision.sh").read_text()
+    assert '"installed":%s' in script
+    assert 'INSTALLED=true' in script and 'INSTALLED=false' in script
+
+
+@pytest.mark.asyncio
+async def test_ensure_tools_does_nothing_when_the_computer_is_off():
+    from blackthorn.openhands_computer import OpenHandsComputer
+
+    c = object.__new__(OpenHandsComputer)
+    c.tools, c._state, c._shell, c._boot = object(), "OFF", None, "b"
+    assert await c.ensure_tools() == {}
+
+
+@pytest.mark.asyncio
+async def test_ensure_tools_repairs_a_running_computer():
+    from blackthorn.openhands_computer import OpenHandsComputer
+
+    class Tools:
+        def __init__(self, check):
+            self.calls, self.forced, self._check = [], [], check
+
+        async def healthy(self, shell):
+            return self._check
+
+        async def ensure(self, shell, boot, force=False):
+            self.calls.append((shell, boot))
+            self.forced.append(force)
+            return {"ok": True, "installed": True, "skills": 898}
+
+    c = object.__new__(OpenHandsComputer)
+    c.tools = Tools({"ok": True, "skills": 898, "problems": []})
+    c._state, c._shell, c._boot = "ON", "shell-1", "boot-1"
+    out = await c.ensure_tools()
+    assert out["installed"] is False and out["checked"] is True
+    assert c.tools.calls == [], "a healthy computer must not re-run the installer"
+
+    c.tools = Tools({"ok": False, "skills": 819, "problems": ["missing repositories"]})
+    out = await c.ensure_tools()
+    assert out["installed"] is True
+    assert c.tools.forced == [True]
+
+
+@pytest.mark.asyncio
+async def test_healthy_flags_an_empty_library():
+    """Losing one library must not look healthy just because other skills remain."""
+
+    class Shell:
+        def __init__(self, state, marker=""):
+            self.state, self.marker = state, marker
+
+        async def exec(self, command, timeout=60):
+            if "provision.sh status" in command:
+                return {"exit_code": 0, "stdout": json.dumps(self.state)}
+            return {"exit_code": 0, "stdout": self.marker}
+
+    prov = ToolsProvisioner()
+    good = {"ok": True, "skills": 898, "binaries": " ".join(REQUIRED_BINARIES),
+            "counts": {"claude-red": 79, "hackingtool": 1, "anthropic-cyber": 818}}
+    assert (await prov.healthy(Shell(good)))["ok"] is True
+
+    broken = dict(good, skills=819,
+                  counts={"claude-red": 0, "hackingtool": 1, "anthropic-cyber": 818})
+    out = await prov.healthy(Shell(broken))
+    assert out["ok"] is False
+    assert "empty: claude-red" in out["problems"]

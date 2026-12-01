@@ -553,6 +553,18 @@ async def computer_tools(request: Request):
         raise _err(502, "computer_tools_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
+@router.post("/api/computer/tools/verify")
+async def computer_tools_verify(request: Request):
+    """Check the toolset now and repair it if anything is missing."""
+    power = _power(request)
+    if not hasattr(power, "ensure_tools"):
+        return {"ok": False, "error": "tool provisioning is not configured"}
+    try:
+        return await power.ensure_tools()
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "computer_tools_verify_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
 @router.post("/api/computer/tools/install")
 async def computer_tools_install(request: Request):
     """Re-run the installer. Idempotent: on a provisioned machine this is a marker check."""

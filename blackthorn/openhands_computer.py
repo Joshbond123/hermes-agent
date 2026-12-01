@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from .computer_tools import REQUIRED_REPOS
 from .privacy import PrivacyManager
 
 log = logging.getLogger("blackthorn.openhands")
@@ -318,6 +319,9 @@ class UnconfiguredComputer:
 
     async def keepalive(self) -> Dict[str, Any]:
         return {"ok": False, "reason": "unconfigured"}
+
+    async def ensure_tools(self) -> Dict[str, Any]:
+        return {}
 
 
 class CheckpointStore:
@@ -875,6 +879,25 @@ class OpenHandsComputer:
         snap["sandbox"] = {k: rec.get(k) for k in ("id", "status", "sandbox_spec_id", "created_at",
                                                    "started_by", "last_termination")}
         return snap
+
+    # ------------------------------------------------------------------ tools
+    async def ensure_tools(self) -> Dict[str, Any]:
+        """Re-check the toolset on a computer that is already running, and repair it if it is gone.
+
+        One cheap shell command answers the question; the installer only runs when the answer is
+        bad, so a wiped volume or a deleted skill tree heals on the next pass. It deliberately does
+        not touch the idle clock: checking tools is not the user working.
+        """
+        if self.tools is None or self._state != "ON" or self._shell is None:
+            return {}
+        try:
+            check = await self.tools.healthy(self._shell)
+        except Exception:  # noqa: BLE001 - an unreachable installer is a reason to install, not to stop
+            check = {"ok": False, "problems": ["check failed"]}
+        if check.get("ok"):
+            return {"ok": True, "skills": check.get("skills"), "installed": False, "checked": True}
+        log.warning("toolset incomplete (%s); repairing", ", ".join(check.get("problems") or []))
+        return await self.tools.ensure(self._shell, self._boot, force=True)
 
     # ------------------------------------------------------------------ privacy
     async def privacy_status(self) -> Dict[str, Any]:

@@ -22,6 +22,9 @@ ASSETS = Path(__file__).with_name("computer_assets") / "tools"
 STATE_DIR = ".blackthorn-tools"
 MARKER = "ready.json"
 CHUNK = 32_000
+REQUIRED_BINARIES = ("nmap", "sqlmap", "hydra", "gobuster", "ffuf", "john", "dirb", "tcpdump",
+                     "whois", "nc", "masscan", "dig", "rg", "jq")
+REQUIRED_REPOS = ("claude-red", "hackingtool", "anthropic-cyber")
 INSTALL_TIMEOUT_S = 1500.0
 
 
@@ -80,6 +83,32 @@ class ToolsProvisioner:
             except ValueError:
                 continue
         return {"ok": False, "error": "provisioner not present"}
+
+    async def healthy(self, shell: Any) -> Dict[str, Any]:
+        """Live truth about the toolset, in two cheap shell commands.
+
+        A count above zero is not enough: losing one library still leaves hundreds of skills behind,
+        so the marker's recorded total is compared with the real one and every expected repository
+        must be present.
+        """
+        state = await self.status(shell)
+        marker = await self._marker(shell)
+        skills = int(state.get("skills") or 0)
+        present = set(str(state.get("binaries") or "").split())
+        counts = state.get("counts") or {}
+        empty = [r for r in REQUIRED_REPOS if int(counts.get(r) or 0) <= 0]
+        problems = []
+        if not state.get("ok"):
+            problems.append("installer unreachable")
+        if skills <= 0:
+            problems.append("no skills")
+        if set(REQUIRED_BINARIES) - present:
+            problems.append("missing binaries")
+        if empty:
+            problems.append("empty: " + ",".join(empty))
+        if marker and int(marker.get("skills") or 0) != skills:
+            problems.append("skill count changed")
+        return {"ok": not problems, "problems": problems, "skills": skills}
 
     async def ensure(self, shell: Any, boot: str = "", force: bool = False) -> Dict[str, Any]:
         """Make the toolset present. Cheap on a machine that already has it."""

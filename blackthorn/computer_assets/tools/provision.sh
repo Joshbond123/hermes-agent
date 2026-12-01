@@ -26,6 +26,8 @@ anthropic-cyber|https://github.com/mukul975/Anthropic-Cybersecurity-Skills.git|s
 # bind9-dnsutils in bookworm, so the check is on the binary, not the package name.
 PACKAGES="nmap sqlmap hydra gobuster ffuf john dirb tcpdump whois netcat-openbsd masscan bind9-dnsutils ripgrep jq"
 
+DID_WORK=0
+
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >> "$LOG"; }
 as_root() { if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }
 
@@ -67,6 +69,7 @@ install_repos() {
     say "clone $name"
     rm -rf "$dir"
     if timeout 300 git clone -q --depth 1 "$url" "$dir" >>"$LOG" 2>&1; then
+      DID_WORK=1
       ( cd "$dir" && git rev-parse --short HEAD > "$STATE/$name.sha" 2>/dev/null )
     else
       say "clone failed: $name"
@@ -167,14 +170,17 @@ PY
 }
 
 status() {
-  local total repos="" n
+  local total repos="" counts="" n c
   total="$(count_skills)"
   for n in claude-red hackingtool anthropic-cyber; do
     [ -d "$TOOLS/$n" ] && repos="$repos\"$n\","
+    c=0
+    [ -d "$SKILLS/$n" ] && c="$(find -L "$SKILLS/$n" -name SKILL.md 2>/dev/null | wc -l)"
+    counts="$counts\"$n\":$c,"
   done
-  printf '{"ok":true,"skills":%s,"binaries":"%s","repos":[%s],"tools_root":"%s","skills_root":"%s","sudo":%s}\n' \
-    "$total" "$(binaries)" "${repos%,}" "$TOOLS" "$SKILLS" \
-    "$(sudo -n true 2>/dev/null && echo true || echo false)"
+  printf '{"ok":true,"skills":%s,"binaries":"%s","repos":[%s],"counts":{%s},"tools_root":"%s","skills_root":"%s","sudo":%s,"installed":%s}\n' \
+    "$total" "$(binaries)" "${repos%,}" "${counts%,}" "$TOOLS" "$SKILLS" \
+    "$(sudo -n true 2>/dev/null && echo true || echo false)" "${INSTALLED:-false}"
 }
 
 case "${1:-ensure}" in
@@ -182,10 +188,12 @@ case "${1:-ensure}" in
     mkdir -p "$STATE"
     say "ensure start"
     pk="$(install_packages)"
+    [ -n "$pk" ] && DID_WORK=1
     install_repos
     link_skills
     write_index
-    say "ensure done: $pk skills=$(count_skills)"
+    say "ensure done: $pk skills=$(count_skills) changed=$DID_WORK"
+    if [ "$DID_WORK" = "1" ]; then INSTALLED=true; else INSTALLED=false; fi
     status
     ;;
   status) status ;;
