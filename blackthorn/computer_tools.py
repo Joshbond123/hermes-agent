@@ -1,0 +1,124 @@
+"""Security toolset provisioning for the OpenHands computer.
+
+The tools and skills are not part of the agent's model configuration: they live on the sandbox disk
+under ``/workspace`` and are re-created by ``provision.sh`` on every fresh boot. That is what makes
+them survive a model swap, an API-key change and a replaced sandbox — the script, not the agent,
+owns the machine's toolset.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+log = logging.getLogger("blackthorn.tools")
+
+ASSETS = Path(__file__).with_name("computer_assets") / "tools"
+STATE_DIR = ".blackthorn-tools"
+MARKER = "ready.json"
+CHUNK = 32_000
+INSTALL_TIMEOUT_S = 1500.0
+
+
+def _asset(name: str) -> bytes:
+    return (ASSETS / name).read_bytes()
+
+
+def assets_version() -> str:
+    """Fingerprint of the two files we ship, so an upgraded installer re-runs on the next boot."""
+    h = hashlib.sha256()
+    for name in ("provision.sh", "bt-skills.py"):
+        h.update(_asset(name))
+    return h.hexdigest()[:16]
+
+
+class ToolsProvisioner:
+    """Installs and reports the cybersecurity toolset inside a sandbox."""
+
+    def __init__(self, workspace: str = "/workspace") -> None:
+        self.workspace = workspace.rstrip("/")
+        self.last: Dict[str, Any] = {}
+        self._done: str = ""          # boot id already provisioned by this process
+        self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ shell io
+    async def _put(self, shell: Any, path: str, data: bytes) -> None:
+        await shell.exec(f"mkdir -p $(dirname {path}) && : > {path}.b64", timeout=60)
+        text = base64.b64encode(data).decode()
+        for start in range(0, len(text), CHUNK):
+            res = await shell.exec(f"printf %s {text[start:start + CHUNK]} >> {path}.b64", timeout=60)
+            if res.get("exit_code") != 0:
+                raise RuntimeError(f"upload of {path} failed")
+        res = await shell.exec(f"base64 -d {path}.b64 > {path} && rm -f {path}.b64", timeout=120)
+        if res.get("exit_code") != 0:
+            raise RuntimeError(f"decode of {path} failed")
+
+    async def _marker(self, shell: Any) -> Dict[str, Any]:
+        res = await shell.exec(f"cat {self.workspace}/{STATE_DIR}/{MARKER} 2>/dev/null || true", timeout=30)
+        raw = str(res.get("stdout") or "").strip()
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {}
+
+    # ------------------------------------------------------------------ public
+    async def status(self, shell: Any) -> Dict[str, Any]:
+        res = await shell.exec(
+            f"bash {self.workspace}/{STATE_DIR}/provision.sh status 2>/dev/null || echo '{{\"ok\":false}}'",
+            timeout=120)
+        raw = str(res.get("stdout") or "").strip().splitlines()
+        for line in reversed(raw):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+        return {"ok": False, "error": "provisioner not present"}
+
+    async def ensure(self, shell: Any, boot: str = "", force: bool = False) -> Dict[str, Any]:
+        """Make the toolset present. Cheap on a machine that already has it."""
+        async with self._lock:
+            if not force and boot and boot == self._done:
+                return {"ok": True, "cached": True, **self.last}
+            version = assets_version()
+            marker = await self._marker(shell)
+            if not force and marker.get("version") == version and int(marker.get("skills") or 0) > 0:
+                self._done = boot
+                self.last = {k: marker.get(k) for k in ("skills", "binaries", "repos")}
+                self.last["cached"] = True
+                return {"ok": True, **self.last}
+            try:
+                await self._put(shell, f"{self.workspace}/{STATE_DIR}/provision.sh", _asset("provision.sh"))
+                await self._put(shell, f"{self.workspace}/.local/bin/bt-skills", _asset("bt-skills.py"))
+                res = await shell.exec(
+                    f"chmod +x {self.workspace}/{STATE_DIR}/provision.sh {self.workspace}/.local/bin/bt-skills && "
+                    f"bash {self.workspace}/{STATE_DIR}/provision.sh ensure",
+                    timeout=INSTALL_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
+                log.error("tool provisioning failed: %s: %s", type(exc).__name__, str(exc)[:200])
+                return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            info = {"ok": False}
+            for line in reversed(str(res.get("stdout") or "").strip().splitlines()):
+                try:
+                    info = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+            if info.get("ok"):
+                record = {"version": version, "skills": info.get("skills"),
+                          "binaries": info.get("binaries"), "repos": info.get("repos")}
+                await self._put(shell, f"{self.workspace}/{STATE_DIR}/{MARKER}",
+                                json.dumps(record).encode())
+                self._done = boot
+                self.last = {k: record[k] for k in ("skills", "binaries", "repos")}
+            else:
+                info.setdefault("error", str(res.get("output") or "")[:300])
+            log.info("tools on %s: %s skills, binaries=%s", (boot or "?")[:8],
+                     info.get("skills"), info.get("binaries"))
+            return info

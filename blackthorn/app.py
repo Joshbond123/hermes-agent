@@ -62,6 +62,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     # filesystem, Python and a browser tool, reached through its own agent server. It is paused
     # after three hours of genuine inactivity and resumed on the next task; its disk keeps the
     # workspace, the installed software and the privacy layer's keys and binaries.
+    from .computer_tools import ToolsProvisioner
     from .openhands_computer import CheckpointStore, OpenHandsComputer, SandboxAPI, UnconfiguredComputer
     from .privacy import PrivacyManager
 
@@ -94,6 +95,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         except Exception as exc:  # noqa: BLE001 - checkpoints are durability, not a startup requirement
             log.warning("checkpoint drive unavailable: %s", type(exc).__name__)
     if oh_key:
+        tools = ToolsProvisioner((os.environ.get("BLACKTHORN_WORKSPACE") or "/workspace").strip())
         computer = OpenHandsComputer(
             http, SandboxAPI(http, oh_key, (os.environ.get("OPENHANDS_BASE_URL") or "https://app.all-hands.dev").strip()),
             store=store,
@@ -101,7 +103,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             idle_stop_s=int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60 * 60)),
             busy=lambda: bool(runs.active_count() if hasattr(runs, "active_count") else False),
             sandbox_id=(os.environ.get("OPENHANDS_SANDBOX_ID") or "").strip(),
-            checkpoint=checkpoint, privacy=privacy)
+            checkpoint=checkpoint, privacy=privacy, tools=tools)
         power = computer
         log.info("computer: OpenHands sandbox (idle stop %ss)", computer.idle_stop_s)
     else:
