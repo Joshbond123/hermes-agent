@@ -97,11 +97,11 @@ class PrivacyManager:
         asking the control plane.
         """
         for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh",
-                     "README.md"):
+                     "identity_mask.c", "README.md"):
             script = (ASSET_DIR / name).read_text()
             digest = hashlib.sha256(script.encode()).hexdigest()
             if self._script_sha.get(name) != digest:
-                mode = 0o644 if name.endswith(".md") else 0o755
+                mode = 0o644 if name.endswith((".md", ".c")) else 0o755
                 await self._put(shell, f"{self.remote_dir}/{name}", script, mode=mode)
                 self._script_sha[name] = digest
         profile = dict(self.profile)
@@ -240,4 +240,7 @@ class PrivacyManager:
         therefore inert until ``apply`` has actually written ``proxy.env`` (no Proton profile, or
         a boot that has not applied yet, must not break every command).
         """
-        return "[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
+        return ("[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
+                # The uname shim is exported here rather than in proxy.env: it belongs to the identity
+                # policy, not the network path, and a machine without a compiler simply has no file.
+                "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; ")
