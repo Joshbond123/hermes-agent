@@ -206,6 +206,21 @@ apply_ssh() {
   fi
 }
 
+# The NIC address is the one hardware identifier a website can read without a browser. The kernel
+# picks it from the pod, so it names the cloud vendor; a locally administered address names nothing.
+apply_mac() {
+  local ifc mac
+  ifc="$(ip -o link show 2>/dev/null | awk -F': ' '$2 !~ /^lo/ {print $2; exit}' | cut -d@ -f1)"
+  [ -n "$ifc" ] || { echo "absent: no interface"; return 0; }
+  mac="$(cat "/sys/class/net/$ifc/address" 2>/dev/null)"
+  case "$mac" in 02:*) echo "neutral: $mac"; return 0;; esac
+  if as_root ip link set dev "$ifc" address 02:00:00:00:00:01 2>/dev/null; then
+    echo "set: 02:00:00:00:00:01 on $ifc"
+  else
+    echo "refused: no NET_ADMIN on $ifc"
+  fi
+}
+
 ssh_state() {
   local pub=/etc/ssh/ssh_host_ed25519_key.pub
   if [ -f "$pub" ]; then echo "present: $(as_root ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')"; else echo "absent"; fi
@@ -233,6 +248,7 @@ apply() {
   apply_stack >/dev/null
   apply_tls >/dev/null
   apply_ssh >/dev/null
+  apply_mac >/dev/null
   dmi="$(dmi_state)"; os="$(os_state)"; stack="$(stack_state)"; tls="$(tls_state)"
   ssh="$(ssh_state)"; net="$(net_state)"
   uname="$(shim_state)"; disk="$(disk_state)"
