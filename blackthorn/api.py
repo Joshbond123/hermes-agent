@@ -91,15 +91,24 @@ def _err(status: int, code: str, message: str, **extra: Any) -> HTTPException:
 
 # --------------------------------------------------------------------------- health / version
 @router.api_route("/api/health", methods=["GET", "HEAD"])
-async def health() -> Dict[str, Any]:
+async def health(request: Request) -> Dict[str, Any]:
     """Liveness plus the deployed build identity, so a deploy can be verified externally.
 
-    Only non-secret identifiers are exposed: version, commit, start time and uptime.
+    Only non-secret identifiers are exposed: version, commit, start time, uptime, and whether the
+    keep-alive loop is currently holding the host awake. That last part is the one signal an
+    operator needs to see why a free instance is or is not spinning down.
     """
     from . import __version__
     from .version import STARTED_AT, _git_commit
-    return {"ok": True, "app": "blackthorn", "version": __version__, "commit": _git_commit(),
+    body = {"ok": True, "app": "blackthorn", "version": __version__, "commit": _git_commit(),
             "started_at": STARTED_AT, "uptime_seconds": int(time.time() - STARTED_AT)}
+    ka = getattr(getattr(request.app.state, "bt", None), "keepalive", None)
+    if ka is not None:
+        st = ka.state()
+        body["keepalive"] = {k: st[k] for k in
+                             ("awake", "active_runs", "pings", "failures", "interval_s", "grace_s",
+                              "published_until", "public_url")}
+    return body
 
 
 @router.get("/api/keepalive")
