@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from .computer_tools import REQUIRED_REPOS
 from .privacy import PrivacyManager
 
 log = logging.getLogger("blackthorn.openhands")
@@ -199,12 +200,23 @@ class SandboxAPI:
         except ValueError:
             return {}
 
-    async def find(self, sandbox_id: str) -> Optional[Dict[str, Any]]:
-        """Our sandbox's record, or ``None`` when it no longer exists."""
-        data = await self._call("GET", "/sandboxes/search", params={"limit": 100})
-        for item in (data.get("items") or data.get("sandboxes") or []):
-            if str(item.get("id")) == sandbox_id:
-                return item
+    async def find(self, sandbox_id: str, *, attempts: int = 3) -> Optional[Dict[str, Any]]:
+        """Our sandbox's record, or ``None`` when it no longer exists.
+
+        The search endpoint drops items under load, and a single missed lookup used to be read as
+        "the sandbox is gone" — which created a new, empty machine and left the agent without its
+        tools. Retry before believing it.
+        """
+        for attempt in range(max(1, attempts)):
+            try:
+                data = await self._call("GET", "/sandboxes/search", params={"limit": 100})
+            except OpenHandsError:
+                data = {}
+            for item in (data.get("items") or data.get("sandboxes") or []):
+                if str(item.get("id")) == sandbox_id:
+                    return item
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.5 * (attempt + 1))
         return None
 
     async def list(self) -> List[Dict[str, Any]]:
@@ -308,6 +320,9 @@ class UnconfiguredComputer:
     async def keepalive(self) -> Dict[str, Any]:
         return {"ok": False, "reason": "unconfigured"}
 
+    async def ensure_tools(self) -> Dict[str, Any]:
+        return {}
+
 
 class CheckpointStore:
     """Workspace snapshots in the private GitHub drive, so a replaced sandbox is not a lost task.
@@ -392,7 +407,7 @@ class OpenHandsComputer:
     def __init__(self, http: httpx.AsyncClient, api: SandboxAPI, *, store: Any = None,
                  workspace: str = LOGICAL_ROOT, idle_stop_s: int = IDLE_STOP_S, busy: Any = None,
                  sandbox_id: str = "", checkpoint: Optional[CheckpointStore] = None, privacy: Any = None,
-                 sandbox_spec: str = ""):
+                 sandbox_spec: str = "", tools: Any = None):
         self.http = http
         self.api = api
         self.store = store
@@ -401,6 +416,7 @@ class OpenHandsComputer:
         self.busy = busy
         self.checkpoint = checkpoint
         self.privacy = privacy
+        self.tools = tools
         self.sandbox_spec = sandbox_spec
         self.capabilities = None
         self.key_pool = None
@@ -517,6 +533,7 @@ class OpenHandsComputer:
         while time.time() < deadline:
             rec = await self.api.find(sid)
             if rec is None:
+                # find() already retried; a None here is a real disappearance, not a blip.
                 raise OpenHandsError("sandbox_missing", f"Sandbox {sid} disappeared while starting")
             status = str(rec.get("status") or "")
             last = status or last
@@ -593,6 +610,14 @@ class OpenHandsComputer:
                 log.info("privacy on %s: %s", self._boot[:8], state.get("mode") or state.get("error"))
             except Exception as exc:  # noqa: BLE001 - privacy must never make the computer unusable
                 log.error("privacy apply failed: %s", type(exc).__name__)
+        if self.tools is not None:
+            try:
+                # The toolset belongs to the machine, not to the model: re-created here on every
+                # fresh boot so a replaced sandbox is never an empty machine.
+                state = await self.tools.ensure(self._shell, self._boot)
+                log.info("tools on %s: %s skills", self._boot[:8], state.get("skills"))
+            except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
+                log.error("tool provisioning failed: %s", type(exc).__name__)
 
     async def ensure_running(self, *, timeout: float = START_TIMEOUT_S) -> Dict[str, Any]:
         """Attach to the sandbox, resuming or creating it, and wait until its agent answers."""
@@ -635,6 +660,11 @@ class OpenHandsComputer:
             return {"ok": False, "adopted": False, "reason": "attach_failed", "detail": exc.message}
         # A redeploy cannot know when the previous process last saw work; start the idle clock now so
         # an abandoned machine is still stopped after the full window instead of never.
+        if self.tools is not None and self._shell is not None:
+            try:
+                await self.tools.ensure(self._shell, await self._boot_id())
+            except Exception as exc:  # noqa: BLE001
+                log.error("tool provisioning on adopt failed: %s", type(exc).__name__)
         self.note_activity("adopt")
         await self.ledger.open_interval(sid)
         await self._save_state()
@@ -849,6 +879,25 @@ class OpenHandsComputer:
         snap["sandbox"] = {k: rec.get(k) for k in ("id", "status", "sandbox_spec_id", "created_at",
                                                    "started_by", "last_termination")}
         return snap
+
+    # ------------------------------------------------------------------ tools
+    async def ensure_tools(self) -> Dict[str, Any]:
+        """Re-check the toolset on a computer that is already running, and repair it if it is gone.
+
+        One cheap shell command answers the question; the installer only runs when the answer is
+        bad, so a wiped volume or a deleted skill tree heals on the next pass. It deliberately does
+        not touch the idle clock: checking tools is not the user working.
+        """
+        if self.tools is None or self._state != "ON" or self._shell is None:
+            return {}
+        try:
+            check = await self.tools.healthy(self._shell)
+        except Exception:  # noqa: BLE001 - an unreachable installer is a reason to install, not to stop
+            check = {"ok": False, "problems": ["check failed"]}
+        if check.get("ok"):
+            return {"ok": True, "skills": check.get("skills"), "installed": False, "checked": True}
+        log.warning("toolset incomplete (%s); repairing", ", ".join(check.get("problems") or []))
+        return await self.tools.ensure(self._shell, self._boot, force=True)
 
     # ------------------------------------------------------------------ privacy
     async def privacy_status(self) -> Dict[str, Any]:

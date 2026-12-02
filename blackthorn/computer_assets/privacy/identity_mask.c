@@ -1,0 +1,136 @@
+/* Generic answers for the two identifiers an application can still read from the kernel.
+ *
+ * policy.sh masks /proc/version and the DMI files with bind mounts, but two things escape
+ * that: uname(2) is a syscall that never reads those files, and /proc/self/cgroup is generated per
+ * process, so it cannot be bind-mounted away. Both name the host:
+ *
+ *   uname -r          -> 6.8.0-1055-gke        (the kernel build, shared by every sandbox on it)
+ *   /proc/self/cgroup -> 0::/runtime-hspoj...  (the cluster and deployment, the worst correlator)
+ *
+ * Preloading this object rewrites the utsname fields in libc and redirects reads of a cgroup file to
+ * a generic one. It cannot reach statically linked binaries or a program that issues the syscall
+ * directly (Go does), which is why check.sh measures the result instead of assuming it.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+static void put(char *dst, size_t size, const char *src) {
+    size_t n = strlen(src);
+    if (n >= size) n = size - 1;
+    memcpy(dst, src, n);
+    memset(dst + n, 0, size - n);
+}
+
+int uname(struct utsname *buf) {
+    static int (*real)(struct utsname *) = NULL;
+    if (real == NULL) {
+        real = (int (*)(struct utsname *))dlsym(RTLD_NEXT, "uname");
+        if (real == NULL) return -1;
+    }
+    int rc = real(buf);
+    if (rc != 0 || buf == NULL) return rc;
+
+    const char *node = getenv("BT_UNAME_NODENAME");
+    put(buf->sysname, sizeof(buf->sysname), "Linux");
+    put(buf->release, sizeof(buf->release), "6.8.0-generic");
+    put(buf->version, sizeof(buf->version), "#1 SMP");
+    put(buf->machine, sizeof(buf->machine), "x86_64");
+    if (node != NULL && node[0] != '\0') put(buf->nodename, sizeof(buf->nodename), node);
+    return rc;
+}
+
+/* A cgroup file names the container. Anything under /proc/ that ends in /cgroup is redirected. */
+static int is_cgroup(const char *path) {
+    size_t n;
+    if (path == NULL) return 0;
+    n = strlen(path);
+    if (n < 13) return 0;
+    if (strcmp(path + n - 7, "/cgroup") != 0) return 0;
+    return strncmp(path, "/proc/", 6) == 0;
+}
+
+static const char *generic_cgroup(void) {
+    static char path[64];
+    static int ready = 0;
+    if (ready) return path;
+    snprintf(path, sizeof(path), "/tmp/.bt-cgroup-%ld", (long)getpid());
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, "0::/\n", 5);
+        (void)ignored;
+        close(fd);
+        ready = 1;
+        return path;
+    }
+    ready = 0;
+    return NULL;
+}
+
+static const char *redirect(const char *path) {
+    if (!is_cgroup(path)) return path;
+    const char *fake = generic_cgroup();
+    return fake != NULL ? fake : path;
+}
+
+int open(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...) = NULL;
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (real == NULL) real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+    if (real == NULL) return -1;
+    return real(redirect(path), flags, mode);
+}
+
+int open64(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...) = NULL;
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (real == NULL) real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
+    if (real == NULL) return -1;
+    return real(redirect(path), flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    static int (*real)(int, const char *, int, ...) = NULL;
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (real == NULL) real = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+    if (real == NULL) return -1;
+    return real(dirfd, redirect(path), flags, mode);
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    static FILE *(*real)(const char *, const char *) = NULL;
+    if (real == NULL) real = (FILE * (*)(const char *, const char *)) dlsym(RTLD_NEXT, "fopen");
+    if (real == NULL) return NULL;
+    return real(redirect(path), mode);
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+    static FILE *(*real)(const char *, const char *) = NULL;
+    if (real == NULL) real = (FILE * (*)(const char *, const char *)) dlsym(RTLD_NEXT, "fopen64");
+    if (real == NULL) return fopen(path, mode);
+    return real(redirect(path), mode);
+}

@@ -245,3 +245,104 @@ async def test_a_refused_run_does_not_look_like_a_starting_gpu():
     ep._quota_message = "Maximum weekly GPU quota of 30.00 hours reached."
     out = await ep.start()
     assert out["ok"] is False and out["state"] == "BLOCKED"
+
+
+async def test_a_quota_refusal_is_never_reported_as_thirty_hours_left():
+    """Kaggle's refusal is the only authoritative quota fact; a measured 0 h must not read as 30 h."""
+    ep = make_endpoint()
+    ep._quota_blocked_until = time.time() + 600
+    ep._quota_message = "Maximum weekly GPU quota of 30.00 hours reached."
+    usage = await ep.usage()
+    assert usage["quota_exhausted"] is True
+    assert usage["hours_remaining"] == 0.0
+    assert usage["percent_used"] == 100.0
+    assert "quota" in usage["quota_message"].lower()
+    assert "refused" in usage["usage_source"]
+
+
+async def test_a_quota_refusal_recorded_by_a_previous_process_still_counts():
+    """After a restart the in-memory block is gone, but Kaggle keeps refusing until the week resets."""
+    ep = make_endpoint()
+    await ep._save_power(last_start_error="Maximum weekly GPU quota of 30.00 hours reached.")
+    usage = await ep.usage()
+    assert usage["quota_exhausted"] is True and usage["hours_remaining"] == 0.0
+
+
+# ---------------------------------------------------------------- Kaggle's own quota RPC
+REAL_QUOTA = {"quotaRefreshTime": "2026-12-05T00:00:00Z",
+              "gpuQuota": {"timeUsed": "129600s", "timeReserved": "0s",
+                           "totalTimeAllowed": "108000s", "minimumTimeAllowed": "108000s"},
+              "tpuQuota": {"timeUsed": "0s", "timeReserved": "0s",
+                           "totalTimeAllowed": "72000s", "minimumTimeAllowed": "72000s"}}
+
+
+class _Resp:
+    def __init__(self, payload, status=200):
+        self.status_code = status
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class FakeQuota:
+    def __init__(self, payload=REAL_QUOTA, status=200):
+        self.payload, self.status, self.calls, self.last = payload, status, 0, None
+
+    async def post(self, url, **kw):
+        self.calls += 1
+        self.last = (url, kw)
+        return _Resp(self.payload, self.status)
+
+
+def quota_endpoint(fake):
+    return KaggleDirectEndpoint(http=fake, store=FakeStore(), url="https://tunnel.example/v1",
+                                key="sk-local", model="qwen3.8-27b-uncensored-q6_k",
+                                runs=FakeRuns(0), username="black797", kaggle_key="KGAT_x")
+
+
+async def test_kaggle_reported_quota_beats_local_measurement():
+    """Kaggle's RPC is authoritative: 36 h used of a 30 h allowance must read as exhausted."""
+    ep = quota_endpoint(FakeQuota())
+    usage = await ep.usage()
+    assert usage["hours_total"] == 30.0
+    assert usage["hours_used"] == 36.0
+    assert usage["hours_remaining"] == 0.0
+    assert usage["percent_used"] == 100.0
+    assert usage["quota_exhausted"] is True
+    assert "Kaggle" in usage["quota_source"]
+    assert usage["quota_refresh_at"] == "2026-12-05T00:00:00Z"
+
+
+async def test_tpu_hours_are_reported_separately_from_gpu():
+    """The whole point of TPU-first: GPU can be spent while TPU is untouched."""
+    ep = quota_endpoint(FakeQuota())
+    usage = await ep.usage()
+    assert usage["quota_exhausted"] is True, "GPU is spent"
+    assert usage["tpu"]["exhausted"] is False, "TPU is not"
+    assert usage["tpu"]["remaining_hours"] == 20.0
+    assert usage["tpu"]["total_hours"] == 20.0
+
+
+async def test_quota_calls_the_documented_rpc_with_a_bearer_token():
+    fake = FakeQuota()
+    ep = quota_endpoint(fake)
+    await ep.quota_official()
+    url, kw = fake.last
+    assert url == mod.KAGGLE_QUOTA_URL
+    assert kw["headers"]["Authorization"] == "Bearer KGAT_x"
+
+
+async def test_quota_is_cached_so_the_api_is_not_hammered():
+    fake = FakeQuota()
+    ep = quota_endpoint(fake)
+    await ep.usage()
+    await ep.usage()
+    assert fake.calls == 1
+
+
+async def test_an_unreadable_quota_is_reported_as_unavailable_not_invented():
+    ep = quota_endpoint(FakeQuota(status=401))
+    usage = await ep.usage()
+    assert usage["tpu"] is None
+    assert "unreadable" in usage["usage_source"] or "measured" in usage["usage_source"]

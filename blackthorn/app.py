@@ -62,6 +62,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     # filesystem, Python and a browser tool, reached through its own agent server. It is paused
     # after three hours of genuine inactivity and resumed on the next task; its disk keeps the
     # workspace, the installed software and the privacy layer's keys and binaries.
+    from .computer_tools import ToolsProvisioner
     from .openhands_computer import CheckpointStore, OpenHandsComputer, SandboxAPI, UnconfiguredComputer
     from .privacy import PrivacyManager
 
@@ -94,6 +95,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         except Exception as exc:  # noqa: BLE001 - checkpoints are durability, not a startup requirement
             log.warning("checkpoint drive unavailable: %s", type(exc).__name__)
     if oh_key:
+        tools = ToolsProvisioner((os.environ.get("BLACKTHORN_WORKSPACE") or "/workspace").strip())
         computer = OpenHandsComputer(
             http, SandboxAPI(http, oh_key, (os.environ.get("OPENHANDS_BASE_URL") or "https://app.all-hands.dev").strip()),
             store=store,
@@ -101,7 +103,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             idle_stop_s=int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60 * 60)),
             busy=lambda: bool(runs.active_count() if hasattr(runs, "active_count") else False),
             sandbox_id=(os.environ.get("OPENHANDS_SANDBOX_ID") or "").strip(),
-            checkpoint=checkpoint, privacy=privacy)
+            checkpoint=checkpoint, privacy=privacy, tools=tools)
         power = computer
         log.info("computer: OpenHands sandbox (idle stop %ss)", computer.idle_stop_s)
     else:
@@ -149,12 +151,31 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         kaggle_key=(os.environ.get("KAGGLE_KEY") or "").strip(),
         kernel=(os.environ.get("KAGGLE_KERNEL") or "black797/vexa-direct-gpu-endpoint").strip(),
         runs=runs)
+    # A spare Kaggle account: same model, separate quota. It is started only when the primary
+    # cannot serve, and stopped again once the primary answers.
+    backup_user = next((v.strip() for v in (os.environ.get("KAGGLE_USERNAME_BACKUP"),
+                                            os.environ.get("KAGGLE_USERNAME_2")) if (v or "").strip()), "")
+    backup_key = next((v.strip() for v in (os.environ.get("KAGGLE_KEY_BACKUP"),
+                                           os.environ.get("KAGGLE_KEY_2")) if (v or "").strip()), "")
+    backup = None
+    if backup_user and backup_key:
+        backup = KaggleDirectEndpoint(
+            http, store=store,
+            url=(os.environ.get("KAGGLE_MODEL_URL_BACKUP") or "").strip(),
+            key=(os.environ.get("KAGGLE_MODEL_KEY_BACKUP") or "").strip(),
+            model=(os.environ.get("KAGGLE_MODEL_ID") or "").strip(),
+            label="Qwen3.8 27B (Kaggle backup GPU)",
+            username=backup_user, kaggle_key=backup_key,
+            kernel=(os.environ.get("KAGGLE_KERNEL_BACKUP") or "youmu6/vexa-direct-gpu-endpoint").strip(),
+            runs=runs, slot="backup")
+    from .gpu_pool import GpuPool
+    pool = GpuPool(kaggle, backup)
     # The catalogue resolves the hosted model against the endpoint's live address and health.
-    resolver._live = kaggle
+    resolver._live = pool
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,
                     tavily=TavilyKeys(store), computer=computer, runs=runs,
                     power=power, static_dir=static_dir or STATIC_DIR,
-                    lab=lab, capabilities=capabilities, gpu=kaggle)
+                    lab=lab, capabilities=capabilities, gpu=pool)
 
 
 
@@ -236,6 +257,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
 
             gpu_task = asyncio.create_task(_kaggle_health_loop())
         power_task = None
+        tools_task = None
         if bt.power is not None:
             import asyncio
 
@@ -268,11 +290,35 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                         log.error("computer power check failed: %s", type(exc).__name__)
                     await asyncio.sleep(interval)
 
+            async def _computer_tools_loop() -> None:
+                """Keep the security toolset present on a machine that is already running.
+
+                The installer is marker-gated, so a healthy computer costs one shell command per
+                interval. This is what makes the toolset permanent inside Blackthorn rather than a
+                one-off install: a wiped volume, a replaced sandbox or an upgraded installer is
+                repaired on the next pass, whatever model or API key is selected.
+                """
+                try:
+                    interval = float(os.environ.get("BLACKTHORN_TOOLS_INTERVAL_SECONDS") or 600)
+                except ValueError:
+                    interval = 600.0
+                while True:
+                    try:
+                        state = await bt.power.ensure_tools()
+                        if state.get("installed"):
+                            log.info("toolset repaired: %s skills", state.get("skills"))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the loop must outlive any single failure
+                        log.error("toolset check failed: %s", type(exc).__name__)
+                    await asyncio.sleep(interval)
+
+            tools_task = asyncio.create_task(_computer_tools_loop())
             power_task = asyncio.create_task(_computer_power_loop())
         try:
             yield
         finally:
-            for task in (power_task, gpu_task):
+            for task in (power_task, gpu_task, tools_task):
                 if task is None:
                     continue
                 task.cancel()

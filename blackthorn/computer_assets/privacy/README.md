@@ -9,6 +9,7 @@ This directory is copied into every sandbox at `/workspace/privacy` and re-appli
 | `browser.sh` | launches the browser through the layer with WebRTC and persistence removed |
 | `check.sh` | runs every probe and prints PASS/FAIL, exit 0 only when all pass |
 | `katzenpost.sh` | installs and runs the Katzenpost client through Tor (messaging only), and reports what it cannot do |
+| `identity_mask.c` | preloaded object: rewrites `uname(2)` and redirects reads of `/proc/*/cgroup` |
 
 ## Path
 
@@ -43,10 +44,19 @@ application reads it and transmits it, which is why the browser is treated as th
 | public IP | datacentre address | Tor exit in a random country | every server you contact |
 | browser | Chromium 156 with default profile | fixed UA, UTC, en-US, ephemeral profile, proxy-only, WebRTC candidates suppressed | every site you visit |
 
-What cannot be changed from inside the sandbox: `/sys/class/dmi/id/product_name` reads
-`Google Compute Engine`, the kernel is `6.8.0-1055-gke`, and `/proc/version` names the build host.
-These are visible to local processes only. Any application that reads them and sends them defeats
-the layer, so the agent must not.
+The two identifiers that a bind mount cannot reach are handled by `identity_mask.c`, which
+`policy.sh` compiles and every agent command preloads through `identity.env`:
+
+| identifier | how it is read | what the shim does |
+| --- | --- | --- |
+| kernel release | `uname(2)` syscall, never a file | returns `6.8.0-generic` / `#1 SMP` |
+| hostname in `utsname` | `uname(2)` | returns `sandbox-<8 hex>` |
+| container path | `/proc/self/cgroup` (generated per process, cannot be bind-mounted) | reads redirect to a generic `0::/` |
+
+Measured, not assumed: `check.sh` runs the same reads through the shim and reports PASS/FAIL for
+each. The shim cannot reach statically linked binaries or a program that issues the syscall itself
+(Go does); those still see the real kernel release, which is why the check is a measurement rather
+than a guarantee.
 
 ## Katzenpost
 

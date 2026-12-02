@@ -45,6 +45,29 @@ SESSIONS_KEY = "kaggle_gpu_sessions"
 KERNEL_KEY = "kaggle_gpu_control_key"
 # A refused run is refused for the whole week, not for a minute: do not retry every loop.
 QUOTA_BACKOFF_S = 3600.0
+# Kaggle's own accelerator quota RPC (the official client's ``kernels quota_view``). It is the only
+# authoritative source for GPU/TPU hours; nothing here may guess a number when it is unreachable.
+KAGGLE_QUOTA_URL = "https://api.kaggle.com/v1/kernels.KernelsApiService/GetAcceleratorQuotaStatistics"
+QUOTA_TTL_S = float(os.environ.get("KAGGLE_QUOTA_TTL_SECONDS") or 120)
+
+
+def _hours(value: Any) -> float:
+    """Kaggle sends protobuf durations as strings like ``"129600s"``."""
+    text = str(value or "0s").strip()
+    try:
+        return float(text[:-1] if text.endswith("s") else text) / 3600.0
+    except ValueError:
+        return 0.0
+
+
+def _quota_block(raw: Any) -> Dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    used = _hours(raw.get("timeUsed"))
+    total = _hours(raw.get("totalTimeAllowed"))
+    return {"used_hours": round(used, 2), "total_hours": round(total, 2),
+            "remaining_hours": round(max(0.0, total - used), 2),
+            "reserved_hours": round(_hours(raw.get("timeReserved")), 2),
+            "exhausted": total > 0 and used >= total}
 
 
 class KaggleEndpointError(RuntimeError):
@@ -166,8 +189,11 @@ class KaggleDirectEndpoint:
                  model: str = "", label: str = "Qwen3.8 27B (Kaggle GPU)", username: str = "",
                  kaggle_key: str = "", kernel: str = DEFAULT_KERNEL, ttl: float = HEALTH_TTL_S,
                  restarts: Any = None, runs: Any = None, kernel_token: str = "",
-                 public_url: str = ""):
+                 public_url: str = "", slot: str = ""):
         self.http = http
+        # Two endpoints (primary and spare) share one store, so each keeps its own power state,
+        # session ledger and control token. The primary keeps the bare keys for backwards compatibility.
+        self.slot = (slot or "").strip()
         self.store = store
         self.runs = runs
         self.kernel_token = (kernel_token or "").strip()
@@ -192,6 +218,11 @@ class KaggleDirectEndpoint:
         self._start_task: Optional[asyncio.Task] = None
         self._quota_blocked_until = 0.0
         self._quota_message = ""
+        self._quota_cache: Dict[str, Any] = {}
+        self._quota_checked = 0.0
+
+    def _k(self, base: str) -> str:
+        return f"{base}:{self.slot}" if self.slot else base
 
     @property
     def health_snapshot(self) -> Dict[str, Any]:
@@ -298,12 +329,12 @@ class KaggleDirectEndpoint:
         """The shared secret the kernel uses to ask us for orders; minted once and kept."""
         if self.kernel_token:
             return self.kernel_token
-        existing = await self._read(KERNEL_KEY, "")
+        existing = await self._read(self._k(KERNEL_KEY), "")
         if isinstance(existing, str) and existing:
             self.kernel_token = existing
             return existing
         minted = "vx-" + secrets.token_urlsafe(24)
-        await self._write(KERNEL_KEY, minted)
+        await self._write(self._k(KERNEL_KEY), minted)
         self.kernel_token = minted
         return minted
 
@@ -413,6 +444,7 @@ class KaggleDirectEndpoint:
                 "model": self.model, "url": self.url, "configured": self.configured,
                 "health": state, "restartable": bool(self.username and self.kaggle_key),
                 "kernel_state": await self.kernel_state(),
+                "quota": await self.quota_official(),
                 "last_restart": int(self._last_restart or 0)}
 
     async def kernel_state(self) -> Dict[str, Any]:
@@ -461,7 +493,7 @@ class KaggleDirectEndpoint:
             log.warning("could not persist %s: %s", key, type(exc).__name__)
 
     async def _power(self) -> Dict[str, Any]:
-        state = await self._read(POWER_KEY, {})
+        state = await self._read(self._k(POWER_KEY), {})
         if not isinstance(state, dict):
             state = {}
         self._stop_flag = bool(state.get("stop_requested"))
@@ -472,14 +504,14 @@ class KaggleDirectEndpoint:
         state.update(patch)
         state["updated_at"] = time.time()
         self._stop_flag = bool(state.get("stop_requested"))
-        await self._write(POWER_KEY, state)
+        await self._write(self._k(POWER_KEY), state)
         return state
 
     async def _switched_off(self) -> bool:
         return bool((await self._power()).get("stop_requested"))
 
     async def settings(self) -> Dict[str, Any]:
-        data = await self._read(SETTINGS_KEY, {})
+        data = await self._read(self._k(SETTINGS_KEY), {})
         if not isinstance(data, dict):
             data = {}
         try:
@@ -508,7 +540,7 @@ class KaggleDirectEndpoint:
             if not (1.0 <= hours <= 200.0):
                 raise KaggleEndpointError("bad_quota", "The weekly allowance must be between 1 and 200 GPU hours.")
             data["weekly_hours"] = round(hours, 2)
-        await self._write(SETTINGS_KEY, {"idle_minutes": data["idle_minutes"],
+        await self._write(self._k(SETTINGS_KEY), {"idle_minutes": data["idle_minutes"],
                                          "weekly_hours": data["weekly_hours"]})
         return data
 
@@ -526,7 +558,7 @@ class KaggleDirectEndpoint:
         await self._open_session()
 
     async def _sessions(self) -> List[Dict[str, Any]]:
-        data = await self._read(SESSIONS_KEY, [])
+        data = await self._read(self._k(SESSIONS_KEY), [])
         return data if isinstance(data, list) else []
 
     async def _open_session(self) -> None:
@@ -535,13 +567,13 @@ class KaggleDirectEndpoint:
         if sessions and sessions[-1].get("end") is None:
             return
         sessions.append({"start": time.time(), "end": None})
-        await self._write(SESSIONS_KEY, sessions[-400:])
+        await self._write(self._k(SESSIONS_KEY), sessions[-400:])
 
     async def _close_session(self) -> None:
         sessions = await self._sessions()
         if sessions and sessions[-1].get("end") is None:
             sessions[-1]["end"] = time.time()
-            await self._write(SESSIONS_KEY, sessions)
+            await self._write(self._k(SESSIONS_KEY), sessions)
 
     async def start(self, *, wait: bool = False) -> Dict[str, Any]:
         """Turn the GPU on: clear any stop order and run the kernel again if it is not serving."""
@@ -641,8 +673,57 @@ class KaggleDirectEndpoint:
                 "reason": state.get("stop_reason", "")}
 
     # ------------------------------------------------------------------ quota accounting
+    async def quota_official(self, *, force: bool = False) -> Dict[str, Any]:
+        """Kaggle's own GPU and TPU quota, or ``{"ok": False, ...}`` when it cannot be read.
+
+        This is ``kernels.KernelsApiService/GetAcceleratorQuotaStatistics`` — the RPC behind the
+        official client's ``kaggle kernels quota``. Kaggle is the only authority for hours, so a
+        failure is reported as unavailable; it never degrades into a guessed number.
+        """
+        if not self.kaggle_key:
+            return {"ok": False, "error": "no Kaggle credentials configured"}
+        if self.http is None:
+            return {"ok": False, "error": "no HTTP client"}
+        if not force and self._quota_cache and time.time() - self._quota_checked < QUOTA_TTL_S:
+            return self._quota_cache
+        try:
+            resp = await self.http.post(KAGGLE_QUOTA_URL, json={}, timeout=30.0,
+                                        headers={"Authorization": f"Bearer {self.kaggle_key}",
+                                                 "Content-Type": "application/json",
+                                                 "Accept": "application/json"})
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"quota HTTP {resp.status_code}"}
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        out = {"ok": True, "checked_at": int(time.time()),
+               "refresh_at": str(payload.get("quotaRefreshTime") or ""),
+               "source": "Kaggle GetAcceleratorQuotaStatistics",
+               "gpu": _quota_block(payload.get("gpuQuota")),
+               "tpu": _quota_block(payload.get("tpuQuota"))}
+        self._quota_cache, self._quota_checked = out, time.time()
+        return out
+
+    async def _quota_refusal(self) -> str:
+        """Kaggle's own refusal message when it has said the weekly quota is gone, else ``""``.
+
+        A refusal recorded by an earlier process still holds until the week resets, so the stored
+        ``last_start_error`` is checked too — otherwise a restart would silently turn "quota
+        exhausted" back into a comfortable "30 h left".
+        """
+        if time.time() < self._quota_blocked_until:
+            return self._quota_message or "weekly GPU quota reached"
+        power = await self._power()
+        last = str(power.get("last_start_error") or "")
+        return last if "quota" in last.lower() else ""
+
     async def usage(self) -> Dict[str, Any]:
-        """Weekly GPU hours measured from observed sessions, against a labelled allowance."""
+        """Weekly accelerator hours, preferring Kaggle's reported figures over local measurement.
+
+        Kaggle's quota RPC answers for GPU and TPU alike. When it is reachable its numbers are used
+        verbatim; when it is not, the hours are the ones measured here and the response says so.
+        A measured "0 h used" is never shown as "30 h left" while Kaggle is refusing a run.
+        """
         from .kaggle_gpu import kaggle_week
 
         settings = await self.settings()
@@ -663,22 +744,46 @@ class KaggleDirectEndpoint:
         current = 0.0
         if sessions and sessions[-1].get("end") is None and self._health.get("ok"):
             current = max(0.0, time.time() - float(sessions[-1].get("start") or time.time()))
-        allowance = settings["weekly_hours"]
-        total = used / 3600.0
+
+        official = await self.quota_official()
+        refusal = await self._quota_refusal()
+        measured = used / 3600.0
+        if official.get("ok"):
+            gpu = official["gpu"]
+            allowance = gpu["total_hours"] or settings["weekly_hours"]
+            total = gpu["used_hours"]
+            remaining = gpu["remaining_hours"]
+            exhausted = bool(gpu["exhausted"])
+            source = "reported by Kaggle (GetAcceleratorQuotaStatistics)"
+            basis = ("Kaggle reports GPU and TPU hours directly; the reset time is Kaggle's own "
+                     "quotaRefreshTime.")
+        else:
+            allowance = settings["weekly_hours"]
+            total = allowance if refusal else measured
+            remaining = max(0.0, allowance - total)
+            exhausted = bool(refusal)
+            source = ("Kaggle refused a run for the weekly GPU quota; Kaggle exposes no usage "
+                      "API, so the week is reported as fully consumed"
+                      if refusal else "measured from observed GPU sessions (Kaggle quota unreadable)")
+            basis = (f"Kaggle's published minimum is {KAGGLE_WEEKLY_MINIMUM:g} GPU hours per week. "
+                     f"The quota RPC could not be read, so the allowance is a labelled setting.")
         return {"provider": "Kaggle GPU",
                 "week_start": int(start), "week_end": int(end),
                 "week_label": time.strftime("%Y-%m-%d", time.gmtime(start)),
                 "hours_total": round(allowance, 2),
                 "hours_used": round(total, 2),
-                "hours_remaining": round(max(0.0, allowance - total), 2),
+                "hours_remaining": round(remaining, 2),
                 "percent_used": round(min(100.0, (total / allowance) * 100.0), 1) if allowance else 0.0,
+                "quota_exhausted": exhausted,
+                "quota_message": refusal[:200],
+                "quota_source": source,
+                "quota_refresh_at": official.get("refresh_at", "") if official.get("ok") else "",
+                "tpu": official.get("tpu") if official.get("ok") else None,
                 "current_session_seconds": round(current),
                 "sessions_this_week": counted,
                 "idle_minutes": settings["idle_minutes"],
-                "usage_source": "measured from observed GPU sessions",
-                "hours_basis": (f"Kaggle's published minimum is {KAGGLE_WEEKLY_MINIMUM:g} GPU hours per week "
-                                f"(resets Saturday 00:00 UTC). Kaggle exposes no usage API, so the allowance "
-                                f"is a labelled setting; hours used are measured here."),
+                "usage_source": source,
+                "hours_basis": basis,
                 "updated_at": int(time.time())}
 
     async def panel(self) -> Dict[str, Any]:

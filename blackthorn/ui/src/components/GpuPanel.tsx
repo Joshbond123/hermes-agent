@@ -46,6 +46,48 @@ function clock(seconds: number): string {
   return h > 0 ? `${h} h ${m} min` : `${m} min`
 }
 
+/** Primary and spare side by side: which one is serving, and whether the spare is even configured. */
+function Rotation({ kaggle }: { kaggle: KaggleView }) {
+  const status = kaggle.status
+  const rotation = status?.rotation
+  const sides = [
+    { key: 'primary', label: 'Primary GPU', side: status?.primary },
+    { key: 'backup', label: 'Backup GPU', side: status?.backup },
+  ]
+  if (!rotation?.backup_configured) {
+    return (
+      <div className="cs-grid" data-testid="gpu-rotation">
+        <div><div className="cs-kv-label">Primary</div><div className="cs-kv-value">{status?.primary?.ok ? 'Serving' : 'Down'}</div></div>
+        <div><div className="cs-kv-label">Backup</div><div className="cs-kv-value">Not configured</div></div>
+      </div>
+    )
+  }
+  const last = rotation.history?.[rotation.history.length - 1]
+  return (
+    <div data-testid="gpu-rotation">
+      <div className="cs-grid">
+        {sides.map(({ key, label, side }) => (
+          <div key={key}>
+            <div className="cs-kv-label">{label}{side?.active ? ' · active' : ''}</div>
+            <div className="cs-kv-value">
+              {side?.configured === false ? 'not configured'
+                : side?.ok ? 'Serving'
+                : side?.quota_exhausted ? 'Quota spent'
+                : 'Standby'}
+              {side?.hours_remaining != null ? ` · ${side.hours_remaining} h left` : ''}
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="muted small" data-testid="gpu-rotation-note">
+        {last
+          ? `Switched to ${last.to} at ${new Date(last.at * 1000).toLocaleTimeString()} — ${last.reason}`
+          : 'Primary is preferred; the backup starts only when the primary cannot serve.'}
+      </p>
+    </div>
+  )
+}
+
 /**
  * The GPU controller: the one place the Kaggle GPU is switched on and off.
  *
@@ -139,6 +181,8 @@ export function GpuPanel({ kaggle, open, onToggle, onClose }: {
               <span>{usage ? `week of ${usage.week_label} · ${usage.sessions_this_week} session(s)` : ''}</span>
             </div>
           </div>
+
+          <Rotation kaggle={kaggle} />
 
           <div className="cs-grid">
             <div><div className="cs-kv-label">Latency</div><div className="cs-kv-value" data-testid="gpu-latency">{health?.latency_ms != null ? `${health.latency_ms} ms` : '—'}</div></div>

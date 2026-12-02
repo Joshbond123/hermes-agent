@@ -189,6 +189,32 @@ main() {
   osver="$(head -1 /proc/version 2>/dev/null)"
   row "kernel version string masked" "$(case "$osver" in *generic*) echo PASS;; *) echo FAIL;; esac)" \
     "$(printf '%s' "$osver" | cut -c1-46)"
+  # /proc/version is a file; uname(2) is a syscall and needs the preloaded shim. Report the two
+  # separately, because a machine can pass one and fail the other.
+  local urel ushim
+  urel="$(uname -r 2>/dev/null)"
+  if [ -r /workspace/privacy/identity_mask.so ]; then
+    ushim="$(LD_PRELOAD=/workspace/privacy/identity_mask.so uname -r 2>/dev/null)"
+    row "kernel release hidden from uname(2)" "$(case "$ushim" in *generic*) echo PASS;; *) echo FAIL;; esac)" \
+      "shimmed=$ushim real=$urel"
+    local pyrel
+    pyrel="$(LD_PRELOAD=/workspace/privacy/identity_mask.so python3 -c 'import platform;print(platform.uname().release)' 2>/dev/null)"
+    row "python sees the masked kernel" "$(case "$pyrel" in *generic*) echo PASS;; *) echo FAIL;; esac)" \
+      "platform.uname().release=$pyrel"
+  else
+    row "kernel release hidden from uname(2)" SKIP "no shim on this machine (compiler absent); real=$urel"
+  fi
+  local cg
+  cg="$(LD_PRELOAD=/workspace/privacy/identity_mask.so cat /proc/self/cgroup 2>/dev/null | tr -d '[:space:]')"
+  case "$cg" in
+    *runtime-*|*kube*|*pod*) row "cgroup path names no deployment" FAIL "cgroup=$cg" ;;
+    "") row "cgroup path names no deployment" SKIP "no shim on this machine" ;;
+    *) row "cgroup path names no deployment" PASS "cgroup=$cg" ;;
+  esac
+  local dsk
+  dsk="$(sudo -n sh -c 'cat /sys/block/*/device/serial /sys/class/nvme/*/serial /sys/class/nvme/*/model 2>/dev/null' | tr -d '[:space:]')"
+  row "disk model and serial masked" "$([ -z "$dsk" ] && echo PASS || echo FAIL)" \
+    "$([ -z "$dsk" ] && echo 'volume identifiers unreadable' || echo "still readable: ${dsk:0:40}")"
   meta="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
     timeout 6 curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null)"
   case "$meta" in 000|"") row "cloud metadata endpoint unreachable" PASS "no answer from 169.254.169.254" ;;

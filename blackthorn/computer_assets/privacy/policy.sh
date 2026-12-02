@@ -33,12 +33,17 @@ OPENSSL_CONF=/etc/ssl/openssl.cnf
 MARKER="# blackthorn-policy"
 FAKE_VERSION="$STATE_DIR/.version-view"
 FAKE_CPUINFO="$STATE_DIR/.cpuinfo-view"
+SHIM_SRC="$STATE_DIR/identity_mask.c"
+SHIM_SO="$STATE_DIR/identity_mask.so"
+SHIM_ENV="$STATE_DIR/identity.env"
+# Disk model/serial strings name the cloud volume type; they correlate every sandbox on a host.
+DISK_GLOBS="/sys/block/*/device/serial /sys/block/*/device/model /sys/class/nvme/*/serial /sys/class/nvme/*/model"
 
 as_root() { if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }
 json_escape() { printf '%s' "${1//\"/\\\"}"; }
 # One canonical digest: it is computed from the *observed* state, both when applying and when
 # verifying, so "compliant" and "same digest" mean the same thing.
-digest_of() { printf '%s|%s|%s|%s|%s|%s' "$1" "$2" "$3" "$4" "$5" "$6" | sha256sum | cut -c1-16; }
+digest_of() { printf '%s|%s|%s|%s|%s|%s|%s|%s' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" | sha256sum | cut -c1-16; }
 
 # A bind mount is per mount namespace, so this hides the file from every process in this sandbox
 # and from nothing outside it. Stacking another mount over an already-masked file only grows the
@@ -109,6 +114,57 @@ dmi_state() {
   if [ ${#exposed[@]} -eq 0 ]; then echo "hidden($hidden files)"; else echo "exposed:${exposed[*]}"; fi
 }
 
+# uname(2) is a syscall, so the /proc/version bind mount does not reach it. A preloaded object
+# rewrites the utsname fields for every dynamically linked program; static binaries and programs that
+# issue the syscall themselves (Go) keep the real string, which is why this is measured, not assumed.
+apply_shim() {
+  if [ ! -s "$SHIM_SRC" ]; then echo "shim=missing-source"; return 0; fi
+  if [ ! -s "$SHIM_SO" ] || [ "$SHIM_SRC" -nt "$SHIM_SO" ]; then
+    if ! command -v gcc >/dev/null 2>&1; then echo "shim=no-compiler"; return 0; fi
+    gcc -shared -fPIC -O2 -o "$SHIM_SO" "$SHIM_SRC" -ldl 2>/dev/null || { echo "shim=compile-failed"; return 0; }
+  fi
+  chmod 644 "$SHIM_SO" 2>/dev/null || true
+  # Never export the pod name: identity.sh rotates the hostname, but this may run before it, and a
+  # stale "runtime-<cluster>-<deployment>" in every program's environment would be the worst leak yet.
+  local node
+  node="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  case "$node" in
+    ""|runtime-*|*-*-*-*-*) node="sandbox-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')" ;;
+  esac
+  {
+    printf 'export LD_PRELOAD=%s\n' "$SHIM_SO"
+    printf 'export BT_UNAME_NODENAME=%s\n' "$node"
+  } > "$SHIM_ENV" 2>/dev/null
+  chmod 644 "$SHIM_ENV" 2>/dev/null || true
+  echo "shim=ready"
+}
+
+shim_state() {
+  local r
+  if [ ! -s "$SHIM_SO" ]; then echo "shim=absent uname=$(uname -r 2>/dev/null)"; return 0; fi
+  r="$(LD_PRELOAD="$SHIM_SO" uname -r 2>/dev/null)"
+  case "$r" in *generic*) echo "shim=masked uname=$r";; *) echo "shim=ineffective uname=$r";; esac
+}
+
+apply_disk() {
+  local f masked=0
+  for f in $DISK_GLOBS; do
+    [ -e "$f" ] || continue
+    mask_file "$f" /dev/null && masked=$((masked + 1))
+  done
+  echo "masked=$masked"
+}
+
+disk_state() {
+  local f val exposed=() hidden=0
+  for f in $DISK_GLOBS; do
+    [ -e "$f" ] || continue
+    val="$(as_root cat "$f" 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$val" ]; then exposed+=("$f=$val"); else hidden=$((hidden + 1)); fi
+  done
+  if [ ${#exposed[@]} -eq 0 ]; then echo "hidden($hidden)"; else echo "exposed:${exposed[*]}"; fi
+}
+
 apply_stack() {
   local ok=0 fail=0
   for kv in net.ipv4.tcp_timestamps=0 net.ipv4.tcp_sack=1 net.ipv4.tcp_window_scaling=1 \
@@ -169,20 +225,23 @@ net_state() {
 # --------------------------------------------------------------------------- commands
 
 apply() {
-  local dmi os stack tls ssh net digest
+  local dmi os stack tls ssh net uname disk digest
   apply_dmi >/dev/null
   apply_os >/dev/null
+  apply_shim >/dev/null
+  apply_disk >/dev/null
   apply_stack >/dev/null
   apply_tls >/dev/null
   apply_ssh >/dev/null
   dmi="$(dmi_state)"; os="$(os_state)"; stack="$(stack_state)"; tls="$(tls_state)"
   ssh="$(ssh_state)"; net="$(net_state)"
-  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net")"
+  uname="$(shim_state)"; disk="$(disk_state)"
+  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net" "$uname" "$disk")"
   mkdir -p "$STATE_DIR"
   cat > "$STATE.tmp" <<EOF
 {
   "policy": "blackthorn-sandbox-security",
-  "version": 2,
+  "version": 3,
   "applied_at": $(date +%s),
   "boot_id": "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)",
   "runtime_id": "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)-$(stat -c %Y /proc/1 2>/dev/null || echo 0)",
@@ -193,7 +252,9 @@ apply() {
     "tcp_stack": "$(json_escape "$stack")",
     "tls_floor": "$(json_escape "$tls")",
     "ssh_identity": "$(json_escape "$ssh")",
-    "network_isolation": "$(json_escape "$net")"
+    "network_isolation": "$(json_escape "$net")",
+    "uname_shim": "$(json_escape "$uname")",
+    "disk_serial": "$(json_escape "$disk")"
   }
 }
 EOF
@@ -203,31 +264,36 @@ EOF
 }
 
 verify() {
-  local dmi os stack tls ssh net digest recorded drift=()
+  local dmi os stack tls ssh net uname disk digest recorded drift=()
   dmi="$(dmi_state)"
   os="$(os_state)"
   stack="$(stack_state)"
   tls="$(tls_state)"
   ssh="$(ssh_state)"
   net="$(net_state)"
-  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net")"
+  uname="$(shim_state)"; disk="$(disk_state)"
+  digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net" "$uname" "$disk")"
   recorded="$(sed -n 's/.*"digest": *"\([^"]*\)".*/\1/p' "$STATE" 2>/dev/null)"
   case "$dmi" in exposed:*) drift+=("host_identifiers");; esac
   case "$os" in *proc_version=generic*) ;; *) drift+=("os_fingerprint");; esac
   case "$stack" in *timestamps=0*) ;; *) drift+=("tcp_stack");; esac
   case "$tls" in *TLSv1.2*) ;; *) drift+=("tls_floor");; esac
   case "$net" in *metadata=drop*private=drop*) ;; *) drift+=("network_isolation");; esac
+  # Only a shim that exists but fails to mask is drift. A machine with no compiler reports the gap.
+  case "$uname" in *shim=ineffective*) drift+=("uname_shim");; esac
+  case "$disk" in exposed:*) drift+=("disk_serial");; esac
   local drifted="false" drift_json=""
   if [ ${#drift[@]} -gt 0 ]; then
     drifted="true"
     drift_json="$(printf '"%s",' "${drift[@]}")"
     drift_json="${drift_json%,}"
   fi
-  printf '{"compliant":%s,"recorded_digest":"%s","live_digest":"%s","drift":[%s],"items":{"host_identifiers":"%s","os_fingerprint":"%s","tcp_stack":"%s","tls_floor":"%s","ssh_identity":"%s","network_isolation":"%s"}}\n' \
+  printf '{"compliant":%s,"recorded_digest":"%s","live_digest":"%s","drift":[%s],"items":{"host_identifiers":"%s","os_fingerprint":"%s","tcp_stack":"%s","tls_floor":"%s","ssh_identity":"%s","network_isolation":"%s","uname_shim":"%s","disk_serial":"%s"}}\n' \
     "$([ "$drifted" = false ] && echo true || echo false)" "$recorded" "$digest" \
     "$drift_json" \
     "$(json_escape "$dmi")" "$(json_escape "$os")" "$(json_escape "$stack")" \
-    "$(json_escape "$tls")" "$(json_escape "$ssh")" "$(json_escape "$net")"
+    "$(json_escape "$tls")" "$(json_escape "$ssh")" "$(json_escape "$net")" \
+    "$(json_escape "$uname")" "$(json_escape "$disk")"
   [ "$drifted" = false ]
 }
 
@@ -239,6 +305,8 @@ report() {
   echo "tls floor        : $(tls_state)"
   echo "ssh identity     : $(ssh_state)"
   echo "network isolation: $(net_state)"
+  echo "uname shim       : $(shim_state)"
+  echo "disk serials     : $(disk_state)"
   if verify >/dev/null 2>&1; then
     echo "RESULT: compliant"
   else

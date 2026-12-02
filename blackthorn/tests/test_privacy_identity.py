@@ -1,0 +1,76 @@
+"""The identity shim: uname(2) and the cgroup path must stop naming the host.
+
+policy.sh masks files with bind mounts, which cannot reach a syscall (uname) or a per-process file
+(/proc/self/cgroup). identity_mask.c is preloaded instead. These tests compile it and measure the
+result, so a change that quietly stops working fails here rather than in a sandbox.
+"""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from blackthorn.privacy import ASSET_DIR, PrivacyManager
+
+SHIM = ASSET_DIR / "identity_mask.c"
+gcc = shutil.which("gcc")
+
+
+def test_the_shim_ships_with_the_layer():
+    assert SHIM.exists(), "policy.sh compiles this file, so it must travel with the scripts"
+    source = SHIM.read_text()
+    for symbol in ("int uname(", "int open(", "int openat(", "FILE *fopen("):
+        assert symbol in source, f"the shim no longer intercepts {symbol}"
+
+
+def test_the_layer_ships_the_shim_to_the_machine():
+    from blackthorn import privacy
+
+    source = Path(privacy.__file__).read_text()
+    assert '"identity_mask.c"' in source, "privacy._ship must copy the shim onto the sandbox"
+
+
+def test_agent_commands_load_the_identity_env():
+    prefix = PrivacyManager.env_prefix()
+    assert "identity.env" in prefix
+    # Both files are optional: a machine without a compiler or without a Proton profile must not
+    # have every command fail because a file is missing.
+    assert prefix.startswith("[ -r /workspace/privacy/proxy.env ]")
+
+
+def test_policy_applies_and_measures_the_shim():
+    source = (ASSET_DIR / "policy.sh").read_text()
+    assert "apply_shim()" in source
+    assert "shim_state()" in source
+    assert "apply_shim >/dev/null" in source, "apply must actually run it"
+    assert '"uname_shim"' in source, "the state file must report it"
+
+
+@pytest.mark.skipif(gcc is None, reason="no compiler on this machine")
+def test_uname_and_cgroup_are_masked_for_real(tmp_path):
+    so = tmp_path / "identity_mask.so"
+    build = subprocess.run([gcc, "-shared", "-fPIC", "-O2", "-o", str(so), str(SHIM), "-ldl"],
+                           capture_output=True, text=True)
+    assert build.returncode == 0, build.stderr
+    env = dict(os.environ, LD_PRELOAD=str(so), BT_UNAME_NODENAME="sandbox-test1234")
+
+    real = subprocess.run(["uname", "-r"], capture_output=True, text=True).stdout.strip()
+    masked = subprocess.run(["uname", "-r"], capture_output=True, text=True, env=env).stdout.strip()
+    assert masked == "6.8.0-generic"
+    assert masked != real
+
+    node = subprocess.run(["uname", "-n"], capture_output=True, text=True, env=env).stdout.strip()
+    assert node == "sandbox-test1234", "the shim must not report the machine's own name"
+
+    cgroup = subprocess.run(["cat", "/proc/self/cgroup"], capture_output=True, text=True, env=env).stdout.strip()
+    assert cgroup == "0::/", f"the cgroup path still names the container: {cgroup}"
+
+    # Python goes through libc's uname too, and its open() must be redirected as well.
+    probe = subprocess.run(
+        ["python3", "-c", "import platform;print(platform.uname().release);"
+                          "print(open('/proc/self/cgroup').read().strip())"],
+        capture_output=True, text=True, env=env)
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.splitlines() == ["6.8.0-generic", "0::/"]
