@@ -93,6 +93,12 @@ main() {
   row "kill switch in kernel" "$([ "$ks" = "drop" ] && echo PASS || echo FAIL)" "filter chain policy: $ks"
 
   layer="$(ip_via_layer)"
+  # A dpkg -i without dependencies leaves a tor that cannot load libevent; `command -v` still
+  # finds it, so the layer looked installed while Tor never started. Run the binaries instead.
+  row "tor binary loads" "$(tor --version >/dev/null 2>&1 && echo PASS || echo FAIL)" \
+    "$(tor --version 2>&1 | head -1 | cut -c1-70)"
+  row "privoxy has its own user" "$(id privoxy >/dev/null 2>&1 && echo PASS || echo FAIL)" \
+    "$(id -un privoxy 2>&1 | head -1)"
   row "public IP through the layer" "$([ -n "$layer" ] && echo PASS || echo FAIL)" "ip=${layer:-none}"
 
   direct="$(ip_direct)"
