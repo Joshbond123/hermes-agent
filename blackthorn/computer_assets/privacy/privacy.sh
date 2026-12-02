@@ -179,28 +179,44 @@ install_bins() {
 }
 
 # ---------------------------------------------------------------------------- processes
+# pgrep counts unreaped zombies, which stay visible after a killed tunnel. Treat only a live
+# (non-Z) process as running, or a watcher can decide the tunnel exists when it does not.
+wp_running() { ps -C wireproxy -o stat= 2>/dev/null | grep -qv '^Z'; }
+
 start_wp() {
   # Already tunnelling: leave it alone. Re-creating a healthy tunnel drops every open connection.
-  if pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 && grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null; then
+  # The log keeps every line it ever wrote, so one old "Received handshake response" made this
+  # check pass forever while the handshake had stopped completing - the tunnel stayed dead across
+  # every apply. Ask the tunnel to carry a request instead.
+  if wp_running && port_up "$WP_SOCKS_PORT" && tunnel_ok; then
     return 0
   fi
-  pkill -f "$BIN/wireproxy" >/dev/null 2>&1
-  sleep 0.5
+  # A stopped or hung process ignores SIGTERM and keeps the SOCKS port, so the replacement cannot
+  # bind: continue it, give it a second to act on SIGTERM, then escalate.
+  # Match the process name, never the command line: `pkill -f` also matches any shell or editor
+  # whose arguments merely mention the path, and killed a live session that way.
+  pkill -CONT -x wireproxy >/dev/null 2>&1
+  pkill -x wireproxy >/dev/null 2>&1
+  sleep 1
+  pkill -9 -x wireproxy >/dev/null 2>&1
+  sleep 0.3
   : > "$STATE_DIR/wireproxy.log"
   setsid "$BIN/wireproxy" -c "$WP_CONF" >> "$STATE_DIR/wireproxy.log" 2>&1 < /dev/null 9>&- &
+  # Ready means it carries a request, not that it logged a handshake line.
   for _ in $(seq 1 30); do
-    grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null && return 0
+    tunnel_ok && return 0
     sleep 1
   done
+  grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null && return 0
   log "wireproxy did not complete a WireGuard handshake"
   return 1
 }
 
 start_tor() {
-  if pgrep -f "tor -f $TORRC" >/dev/null 2>&1 && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
+  if pgrep -x tor >/dev/null 2>&1 && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
     return 0
   fi
-  pkill -f "tor -f $TORRC" >/dev/null 2>&1
+  pkill -x tor >/dev/null 2>&1
   sleep 0.5
   : > "$STATE_DIR/tor.log"; : > "$STATE_DIR/tor.out"
   # tor drops to the sandbox user before opening its log, so root-owned files make it refuse to
@@ -389,7 +405,7 @@ verify() {
   v6="$(curl -s -6 --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
   if [ "$KILL" = "1" ] && kill_active; then
     # Failover: with the tunnel process gone the kill switch must keep holding the door shut.
-    pkill -f "$BIN/wireproxy" >/dev/null 2>&1
+    pkill -x wireproxy >/dev/null 2>&1
     sleep 2
     failover_out="$(curl -s --max-time 6 https://api.ipify.org 2>/dev/null || true)"
     failover="$([ -z "$failover_out" ] && echo held || echo LEAKED)"
@@ -460,9 +476,9 @@ start_watch() {
 
 watch() {
   while true; do
-    pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 || start_wp || true
+    wp_running || start_wp || true
     if [ "$MODE" = "vpn+tor" ]; then
-      pgrep -f "tor -f $TORRC" >/dev/null 2>&1 || start_tor || true
+      pgrep -x tor >/dev/null 2>&1 || start_tor || true
       port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
     if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
@@ -482,8 +498,8 @@ off() {
   drop_kill
   dns_off
   pkill -f "privacy.sh watch" >/dev/null 2>&1
-  pkill -f "$BIN/wireproxy" >/dev/null 2>&1
-  pkill -f "tor -f $TORRC" >/dev/null 2>&1
+  pkill -x wireproxy >/dev/null 2>&1
+  pkill -x tor >/dev/null 2>&1
   as_root pkill -x privoxy >/dev/null 2>&1
   log "privacy layer stopped"
 }
@@ -491,10 +507,27 @@ off() {
 # Cheap liveness for an external watchdog: listening sockets and the kernel rule, no network calls.
 # A full status run costs a curl through the layer; this costs three local checks, so the app can
 # poll it often without waking Tor.
+# Liveness of the tunnel, not of its socket: WireGuard can stop completing handshakes while the
+# process keeps listening, and only a restart brings it back.
+tunnel_ok() {
+  curl -s -m 8 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org >/dev/null 2>&1
+}
+
 probe() {
   local ok=0
   port_up "$TOR_SOCKS_PORT" || { echo "tor socket closed"; ok=1; }
   port_up "$WP_SOCKS_PORT" || { echo "wireproxy socket closed"; ok=1; }
+  if [ "$ok" = 0 ] && ! tunnel_ok; then
+    # One restart per five minutes: a real Proton outage must not turn into a restart loop.
+    local stamp="$STATE_DIR/.tunnel-restart"
+    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(stat -c %Y "$stamp" 2>/dev/null || echo 0) )) -gt 300 ]; then
+      : > "$stamp"
+      log "restarting the tunnel: the handshake has stopped completing"
+      start_wp >/dev/null 2>&1 || true
+      sleep 5
+    fi
+    if tunnel_ok; then echo "tunnel restarted"; else echo "tunnel does not pass traffic"; ok=1; fi
+  fi
   kill_active || { echo "kill switch absent"; ok=1; }
   [ "$ok" = 0 ] && echo "healthy"
   return "$ok"
