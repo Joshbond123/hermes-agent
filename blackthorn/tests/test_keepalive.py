@@ -179,3 +179,26 @@ async def test_cloudflare_publisher_writes_the_deadline():
     assert url.endswith("/accounts/acct/storage/kv/namespaces/ns/values/keepalive")
     assert b"12345.0" in content
     assert headers["Authorization"] == "Bearer tok"
+
+
+def test_from_env_uses_the_public_url_and_wires_the_publisher(monkeypatch):
+    from blackthorn.keepalive import from_env
+
+    monkeypatch.setenv("BLACKTHORN_PUBLIC_URL", "https://example.test/")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("CF_KEEPALIVE_KV_NAMESPACE", "ns")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok")
+    ka = from_env(FakeRuns())
+    assert ka.public_url == "https://example.test"
+    assert ka.publisher is not None
+    assert ka.interval == 240.0 and ka.grace == 900.0
+
+
+def test_from_env_without_kv_parts_has_no_publisher(monkeypatch):
+    from blackthorn.keepalive import from_env
+
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://example.test")
+    monkeypatch.delenv("CF_KEEPALIVE_KV_NAMESPACE", raising=False)
+    ka = from_env(FakeRuns())
+    assert ka.public_url == "https://example.test"
+    assert ka.publisher is None
