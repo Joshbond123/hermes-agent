@@ -638,11 +638,42 @@ class OpenHandsComputer:
             return {"ok": True, "sandbox": self._sandbox_id, "state": "ON",
                     "url": self._agent_url(rec), "created": bool(self._created_at)}
 
+    @property
+    def attached(self) -> bool:
+        return self._state == "ON" and self._shell is not None
+
+    async def reapply_privacy(self) -> Dict[str, Any]:
+        if self.privacy is None or self._shell is None:
+            return {"ok": False, "error": "not attached"}
+        return await self.privacy.ensure(self._shell)
+
+    async def privacy_probe(self) -> Dict[str, Any]:
+        """Is the privacy layer still up on an attached machine? Cheap enough to poll often."""
+        if self.privacy is None or self._shell is None:
+            return {"ok": False, "detail": "not attached"}
+        return await self.privacy.probe(self._shell)
+
     async def adopt(self, *, throttle_s: float = 60.0) -> Dict[str, Any]:
         """Take responsibility for a sandbox a previous process started (a redeploy forgets it)."""
         if self._state == "ON" and self._shell is not None:
             return {"ok": True, "adopted": False, "reason": "already_on", "sandbox": self._sandbox_id}
         sid = self._sandbox_id or await self._stored_id()
+        if not sid:
+            # A deploy on an ephemeral disk loses the stored id while OpenHands keeps the machine
+            # running. Discover it instead of leaving the computer unhardened until someone logs in:
+            # the privacy layer must not depend on a record this process happened to keep.
+            try:
+                running = [x for x in await self.api.list()
+                           if str(x.get("status") or "") == "RUNNING"]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("sandbox discovery failed: %s", type(exc).__name__)
+                running = []
+            if running:
+                running.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+                sid = str(running[0].get("id") or "")
+                if sid:
+                    self._sandbox_id = sid
+                    log.info("discovered running sandbox %s (no stored id)", sid)
         if not sid:
             return {"ok": True, "adopted": False, "reason": "unknown"}
         rec = await self.api.find(sid)

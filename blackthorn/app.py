@@ -258,6 +258,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
             gpu_task = asyncio.create_task(_kaggle_health_loop())
         power_task = None
         tools_task = None
+        privacy_task = None
         if bt.power is not None:
             import asyncio
 
@@ -313,12 +314,38 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                         log.error("toolset check failed: %s", type(exc).__name__)
                     await asyncio.sleep(interval)
 
+            async def _computer_privacy_loop() -> None:
+                """Keep the privacy layer up for the life of the process, whatever the API key.
+
+                The layer runs inside the sandbox, so it dies with a resumed or replaced container
+                and with any process that is killed. The in-sandbox watchdog covers a live session;
+                this covers what it cannot: a resume, a redeploy, a new key, a crashed daemon.
+                """
+                try:
+                    interval = float(os.environ.get("BLACKTHORN_PRIVACY_INTERVAL_SECONDS") or 120)
+                except ValueError:
+                    interval = 120.0
+                while True:
+                    try:
+                        if bt.power.attached:
+                            probe = await bt.power.privacy_probe()
+                            if not probe.get("ok"):
+                                log.warning("privacy layer down (%s); re-applying", probe.get("detail"))
+                                state = await bt.power.reapply_privacy()
+                                log.info("privacy re-applied: %s", state.get("mode") or state.get("error"))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the loop must outlive any failure
+                        log.error("privacy watchdog failed: %s", type(exc).__name__)
+                    await asyncio.sleep(interval)
+
             tools_task = asyncio.create_task(_computer_tools_loop())
             power_task = asyncio.create_task(_computer_power_loop())
+            privacy_task = asyncio.create_task(_computer_privacy_loop())
         try:
             yield
         finally:
-            for task in (power_task, gpu_task, tools_task):
+            for task in (power_task, gpu_task, tools_task, privacy_task):
                 if task is None:
                     continue
                 task.cancel()

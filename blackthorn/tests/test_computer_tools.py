@@ -275,3 +275,74 @@ async def test_adopt_reapplies_privacy_for_an_already_running_sandbox():
     out = await OpenHandsComputer.adopt(c)
     assert out.get("adopted") is True
     assert c.privacy.calls == 1, "privacy must be re-applied when a running sandbox is adopted"
+
+
+async def test_adopt_discovers_a_running_sandbox_when_no_id_is_stored():
+    """A deploy on an ephemeral disk forgets the id; the running machine must still be found.
+
+    Otherwise the privacy layer stays down until a human logs in and starts the computer, which
+    is exactly the window the layer exists to close.
+    """
+    from blackthorn.openhands_computer import OpenHandsComputer
+
+    class Privacy:
+        def __init__(self):
+            self.calls = 0
+
+        async def ensure(self, shell):
+            self.calls += 1
+            return {"ok": True, "mode": "vpn+tor"}
+
+    class Tools:
+        async def ensure(self, shell, boot):
+            return {"ok": True}
+
+    class Ledger:
+        async def open_interval(self, sid):
+            return None
+
+    class Api:
+        def __init__(self):
+            self.asked = []
+
+        async def find(self, sid):
+            self.asked.append(sid)
+            return {"id": sid, "status": "RUNNING"}
+
+        async def list(self):
+            return [
+                {"id": "sb-paused", "status": "PAUSED", "created_at": "2026-01-01T00:00:00Z"},
+                {"id": "sb-live", "status": "RUNNING", "created_at": "2026-02-01T00:00:00Z"},
+            ]
+
+    class Store:
+        async def get_setting(self, key):
+            return None
+
+    class Shell:
+        async def exec(self, *a, **k):
+            return {"exit_code": 0, "stdout": ""}
+
+    c = object.__new__(OpenHandsComputer)
+    c.privacy, c.tools, c.ledger, c.api, c.store = Privacy(), Tools(), Ledger(), Api(), Store()
+    c._state, c._error, c._sandbox_id, c._created_at = "OFF", "", "", None
+    c._restored, c.checkpoint, c._boot = False, None, "boot-1"
+
+    async def _attach(rec, timeout):
+        c._shell = Shell()
+
+    async def _done():
+        return None
+
+    async def _value(v):
+        return v
+
+    c._attach = _attach
+    c._save_state = _done
+    c.note_activity = lambda why: None
+    c._boot_id = _value
+
+    out = await OpenHandsComputer.adopt(c)
+    assert out.get("adopted") is True
+    assert c._sandbox_id == "sb-live", "must pick the running sandbox, not the paused one"
+    assert c.privacy.calls == 1
