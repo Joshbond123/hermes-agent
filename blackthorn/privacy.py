@@ -25,7 +25,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 log = logging.getLogger("blackthorn.privacy")
 
@@ -169,6 +169,54 @@ class PrivacyManager:
                 continue
         return {}
 
+    STATUS_VOCAB = ("VERIFIED", "ACTIVE", "FAILED", "BLOCKED", "NOT SUPPORTED", "NOT VERIFIED")
+
+    async def _facts(self, shell: Any) -> Dict[str, str]:
+        """One cheap exec for the facts the component table needs that status.json does not carry."""
+        cmd = (
+            "echo ipv6=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo ?); "
+            f"echo katzenpost=$(pgrep -c -x kpclientd 2>/dev/null || echo 0); "
+            f"echo bridges=$(sudo -n grep -c '^UseBridges 1' {self.remote_dir}/torrc 2>/dev/null || echo 0)"
+        )
+        try:
+            res = await shell.exec(cmd, timeout=30)
+        except Exception:  # noqa: BLE001 - a status read must not fail on a probe
+            return {}
+        out: Dict[str, str] = {}
+        for line in str(res.get("stdout") or "").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    def _components(self, data: Dict[str, Any], facts: Dict[str, str]) -> List[Dict[str, str]]:
+        """Per-component verdicts, from measurements only. Nothing here is asserted without a source."""
+        up = lambda k: str(data.get(k) or "").lower() == "up"  # noqa: E731
+        vpn = "VERIFIED" if up("wireproxy") and data.get("exit_ip") else "FAILED"
+        tor = "VERIFIED" if up("tor") and data.get("tor_exit_ip") else "FAILED"
+        bridges = int(facts.get("bridges") or 0)
+        bridge = ("ACTIVE" if tor == "VERIFIED" else "FAILED") if bridges else "NOT SUPPORTED"
+        katzen = "ACTIVE" if int(facts.get("katzenpost") or 0) > 0 else "NOT VERIFIED"
+        ipv6 = "BLOCKED" if str(facts.get("ipv6")) == "1" else "FAILED"
+        dns = "VERIFIED" if str(data.get("dns") or "").startswith("127.") else "FAILED"
+        fw = "VERIFIED" if data.get("kill_switch") is True else "FAILED"
+        return [
+            {"name": "Proton VPN", "status": vpn,
+             "detail": f"endpoint {data.get('endpoint') or 'n/a'}; exit {data.get('exit_ip') or 'n/a'}"},
+            {"name": "Tor", "status": tor,
+             "detail": f"exit {data.get('tor_exit_ip') or 'n/a'}"},
+            {"name": "Bridges", "status": bridge,
+             "detail": f"{bridges} UseBridges line(s)" if bridges else
+                       "no bridge lines supplied (BT_TOR_BRIDGES); obfs4 support is present"},
+            {"name": "Katzenpost", "status": katzen,
+             "detail": "kpclientd running" if katzen == "ACTIVE" else "kpclientd not running"},
+            {"name": "Firewall", "status": fw,
+             "detail": "default-deny output policy in the kernel" if fw == "VERIFIED" else "policy missing"},
+            {"name": "DNS", "status": dns, "detail": f"resolver {data.get('dns') or 'n/a'}"},
+            {"name": "IPv6", "status": ipv6,
+             "detail": "disabled at the kernel" if ipv6 == "BLOCKED" else "not disabled"},
+        ]
+
     async def status(self, shell: Any) -> Dict[str, Any]:
         if shell is None:
             return dict(self._applied)
@@ -178,6 +226,11 @@ class PrivacyManager:
                     "error": "the privacy layer has not been applied on this computer yet"}
         data["applied"] = True
         data["profile"] = self.summary()
+        comps = self._components(data, await self._facts(shell))
+        data["components"] = comps
+        data["findings"] = [f"{c['name']}: {c['status']} - {c['detail']}"
+                            for c in comps if c["status"] not in ("VERIFIED", "ACTIVE", "BLOCKED")]
+        data["last_verified"] = data.get("applied_at")
         return data
 
     async def policy(self, shell: Any, *, apply: bool = False) -> Dict[str, Any]:

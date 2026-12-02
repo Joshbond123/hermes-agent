@@ -346,3 +346,42 @@ async def test_adopt_discovers_a_running_sandbox_when_no_id_is_stored():
     assert out.get("adopted") is True
     assert c._sandbox_id == "sb-live", "must pick the running sandbox, not the paused one"
     assert c.privacy.calls == 1
+
+
+async def test_privacy_status_reports_each_component_from_measurements():
+    """The monitoring section must state what was measured, and admit what was not."""
+    from blackthorn.privacy import PrivacyManager as Privacy
+
+    class Shell:
+        async def exec(self, cmd, timeout=30):
+            return {"exit_code": 0, "stdout": "ipv6=1\nkatzenpost=0\nbridges=0\n"}
+
+    p = object.__new__(Privacy)
+    p.remote_dir = "/workspace/privacy"
+    data = {"ok": True, "mode": "vpn+tor", "kill_switch": True, "wireproxy": "up", "tor": "up",
+            "privoxy": "up", "exit_ip": "149.22.82.57", "tor_exit_ip": "45.66.35.43",
+            "dns": "127.0.0.1:5353", "endpoint": "149.22.82.55:51820", "applied_at": 1}
+    comps = {c["name"]: c["status"] for c in p._components(data, await p._facts(Shell()))}
+    assert comps["Proton VPN"] == "VERIFIED"
+    assert comps["Tor"] == "VERIFIED"
+    assert comps["Firewall"] == "VERIFIED"
+    assert comps["IPv6"] == "BLOCKED"
+    assert comps["Bridges"] == "NOT SUPPORTED", "no bridge lines means not supported, not verified"
+    assert comps["Katzenpost"] == "NOT VERIFIED", "a stopped daemon must not read as active"
+    assert all(v in Privacy.STATUS_VOCAB for v in comps.values())
+
+
+async def test_privacy_status_flags_a_down_vpn_as_failed():
+    from blackthorn.privacy import PrivacyManager as Privacy
+
+    class Shell:
+        async def exec(self, cmd, timeout=30):
+            return {"exit_code": 0, "stdout": "ipv6=1\nkatzenpost=0\nbridges=0\n"}
+
+    p = object.__new__(Privacy)
+    p.remote_dir = "/workspace/privacy"
+    data = {"ok": True, "mode": "vpn+tor", "kill_switch": True, "wireproxy": "down", "tor": "up",
+            "dns": "127.0.0.1:5353", "exit_ip": "", "tor_exit_ip": "45.66.35.43"}
+    comps = {c["name"]: c["status"] for c in p._components(data, await p._facts(Shell()))}
+    assert comps["Proton VPN"] == "FAILED"
+    assert comps["Tor"] == "VERIFIED"

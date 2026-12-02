@@ -152,7 +152,7 @@ install_bins() {
     if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
       log "installing tor/privoxy from the archive"
       as_root apt-get update -qq >/dev/null 2>&1
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy >/dev/null 2>&1
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy iproute2 >/dev/null 2>&1
       # Best effort and separate: a missing bridge transport must never stop the plain chain installing.
       as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq obfs4proxy >/dev/null 2>&1 || true
     fi
