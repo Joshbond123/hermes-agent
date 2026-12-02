@@ -45,6 +45,7 @@ class Services:
     lab: Any = None             # dedicated malware/ransomware execution lab (own provider account)
     capabilities: Any = None    # drive-hosted skills/tools restored onto every machine
     gpu: Any = None             # the Kaggle GPU that serves the local Qwen model
+    keepalive: Any = None       # the loop that keeps the free-tier host awake while runs work
     _prompt_cache: tuple = field(default=(0.0, ""))
     _memory_cache: tuple = field(default=(0.0, ()))
 
@@ -99,6 +100,15 @@ async def health() -> Dict[str, Any]:
     from .version import STARTED_AT, _git_commit
     return {"ok": True, "app": "blackthorn", "version": __version__, "commit": _git_commit(),
             "started_at": STARTED_AT, "uptime_seconds": int(time.time() - STARTED_AT)}
+
+
+@router.get("/api/keepalive")
+async def keepalive_state(request: Request) -> Dict[str, Any]:
+    """Whether this deployment is holding itself awake, and why. No secrets."""
+    ka = getattr(svc(request), "keepalive", None)
+    if ka is None:
+        return {"enabled": False, "detail": "keep-alive loop not started"}
+    return {"enabled": True, **ka.state()}
 
 
 @router.get("/api/lab")

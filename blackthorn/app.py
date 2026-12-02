@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -342,10 +343,22 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
             tools_task = asyncio.create_task(_computer_tools_loop())
             power_task = asyncio.create_task(_computer_power_loop())
             privacy_task = asyncio.create_task(_computer_privacy_loop())
+        # Keep the free-tier host awake while a run is working. The run outlives the request that
+        # started it, so without this the host spins down 15 minutes into a task nobody is watching.
+        from .keepalive import from_env as _keepalive_from_env
+
+        keepalive = _keepalive_from_env(bt.runs)
+        bt.keepalive = keepalive
+        keepalive_task = None
+        if keepalive.public_url:
+            keepalive_task = asyncio.create_task(keepalive.run())
+            log.info("keep-alive: pinging %s every %ss while runs are active", keepalive.public_url, int(keepalive.interval))
+        else:
+            log.warning("keep-alive: no BLACKTHORN_PUBLIC_URL/RENDER_EXTERNAL_URL; a long run can be stopped by the host")
         try:
             yield
         finally:
-            for task in (power_task, gpu_task, tools_task, privacy_task):
+            for task in (power_task, gpu_task, tools_task, privacy_task, keepalive_task):
                 if task is None:
                     continue
                 task.cancel()
@@ -353,6 +366,10 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                     await task
                 except __import__("asyncio").CancelledError:
                     pass
+        try:
+            await bt.keepalive.aclose()
+        except Exception:  # noqa: BLE001 - shutdown must not fail on the keep-alive client
+            pass
         await bt.runs.shutdown()
         await bt.http.aclose()
         await bt.store.db.aclose()

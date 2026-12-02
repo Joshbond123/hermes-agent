@@ -19,6 +19,7 @@ class Run:
         self.session_id = session_id
         self.assistant_uid = assistant_uid
         self.created = time.time()
+        self.last_emit = self.created
         self.events: List[Dict[str, Any]] = []
         self.cancel_event = asyncio.Event()
         self.task: Optional[asyncio.Task] = None
@@ -29,6 +30,9 @@ class Run:
 
     # ---- producer side ----------------------------------------------------------------
     def emit(self, type_: str, **data: Any) -> Dict[str, Any]:
+        # The keep-alive loop reads this: a run that is still emitting is still working, even
+        # when the browser that started it is long gone.
+        self.last_emit = time.time()
         event = {"seq": len(self.events) + 1, "type": type_, **data}
         self.events.append(event)
         self._wake()
@@ -94,6 +98,13 @@ class RunManager:
 
     def active_count(self) -> int:
         return sum(1 for r in self._runs.values() if not r.done)
+
+    def last_activity(self) -> float:
+        """The newest moment any run was created, emitted or finished."""
+        last = 0.0
+        for run in self._runs.values():
+            last = max(last, run.created, run.last_emit, run.finished_at or 0.0)
+        return last
 
     def at_capacity(self) -> bool:
         return self.active_count() >= self._max_active
