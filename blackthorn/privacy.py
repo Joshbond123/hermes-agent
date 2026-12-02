@@ -140,6 +140,19 @@ class PrivacyManager:
         self._applied = state
         return state
 
+    async def probe(self, shell: Any) -> Dict[str, Any]:
+        """Cheap liveness: the two sockets and the kernel rule, with no network round trip.
+
+        ``ensure`` re-applies (seconds of work); a watchdog needs to ask "is it still up?" every
+        couple of minutes and only pay that cost when the answer is no.
+        """
+        try:
+            res = await shell.exec(f"sudo -n bash {self.remote_dir}/privacy.sh probe", timeout=90)
+        except Exception as exc:  # noqa: BLE001 - a watchdog must not die on one failed exec
+            return {"ok": False, "detail": type(exc).__name__}
+        return {"ok": res.get("exit_code") == 0,
+                "detail": str(res.get("stdout") or "").strip()[:200]}
+
     async def _read_json(self, shell: Any, name: str) -> Dict[str, Any]:
         """Read one report file, as the agent user and then as root.
 

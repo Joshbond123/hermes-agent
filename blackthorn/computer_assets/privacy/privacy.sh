@@ -109,6 +109,17 @@ User openhands
 Log notice file $STATE_DIR/tor.log
 DataDirectory $STATE_DIR/tor-data
 EOF
+  # Bridges hide the fact that this machine uses Tor from the network it sits on. They cannot be
+  # fetched anonymously (rdsys hands them out per requester), so they are opt-in: supply the lines
+  # the Tor Project gave you in BT_TOR_BRIDGES and they are written into the config verbatim.
+  if [ -n "${BT_TOR_BRIDGES:-}" ]; then
+    {
+      echo "UseBridges 1"
+      echo "ClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy"
+      printf '%s' "$BT_TOR_BRIDGES" | tr ',;' '\n\n' | sed '/^[[:space:]]*$/d; s/^/Bridge /'
+    } >> "$TORRC"
+    log "bridges: $(printf '%s' "$BT_TOR_BRIDGES" | tr ',;' '\n\n' | sed '/^[[:space:]]*$/d' | grep -c .) line(s) configured"
+  fi
   chmod 600 "$TORRC"
   return 0
 }
@@ -129,10 +140,25 @@ install_bins() {
     fi
     tar xzf "$tmp" -C "$BIN" wireproxy && chmod 755 "$BIN/wireproxy" && rm -f "$tmp"
   fi
+  local debdir="$STATE_DIR/debs"
   if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
-    log "installing tor/privoxy (first boot only)"
-    as_root apt-get update -qq >/dev/null 2>&1
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy >/dev/null 2>&1
+    # A rebooted container has no tor or privoxy, and apt needs the network to fetch them. The
+    # packages are cached on the volume so the window between boot and a live layer is a dpkg
+    # run, not an apt-get run that depends on the network being reachable at all.
+    if ls "$debdir"/tor_*.deb >/dev/null 2>&1 && ls "$debdir"/privoxy_*.deb >/dev/null 2>&1; then
+      log "installing tor/privoxy from the cached packages"
+      as_root dpkg -i "$debdir"/tor_*.deb "$debdir"/privoxy_*.deb >/dev/null 2>&1 || true
+    fi
+    if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
+      log "installing tor/privoxy from the archive"
+      as_root apt-get update -qq >/dev/null 2>&1
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy >/dev/null 2>&1
+      # Best effort and separate: a missing bridge transport must never stop the plain chain installing.
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq obfs4proxy >/dev/null 2>&1 || true
+    fi
+    mkdir -p "$debdir"
+    as_root sh -c "cp -n /var/cache/apt/archives/tor_*.deb /var/cache/apt/archives/privoxy_*.deb '$debdir'/ 2>/dev/null" || true
+    as_root chown openhands:openhands "$debdir" 2>/dev/null || true
   fi
   command -v tor >/dev/null 2>&1 && command -v privoxy >/dev/null 2>&1
 }
@@ -423,15 +449,28 @@ off() {
   log "privacy layer stopped"
 }
 
+# Cheap liveness for an external watchdog: listening sockets and the kernel rule, no network calls.
+# A full status run costs a curl through the layer; this costs three local checks, so the app can
+# poll it often without waking Tor.
+probe() {
+  local ok=0
+  port_up "$TOR_SOCKS_PORT" || { echo "tor socket closed"; ok=1; }
+  port_up "$WP_SOCKS_PORT" || { echo "wireproxy socket closed"; ok=1; }
+  kill_active || { echo "kill switch absent"; ok=1; }
+  [ "$ok" = 0 ] && echo "healthy"
+  return "$ok"
+}
+
 case "${1:-apply}" in
   apply)  apply ;;
   status) emit_status ;;
+  probe)  probe ;;
   verify) verify ;;
   rotate) rotate ;;
   mode)   set_mode "${2:-}" ;;
   off)    off ;;
   watch)  watch ;;
-  *) echo "usage: privacy.sh apply|status|verify|rotate|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
+  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
 esac
 
 
