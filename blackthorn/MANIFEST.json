@@ -25,7 +25,7 @@
   "blackthorn/computer_assets/tools/bt-skills.py": "279034c53a7bb940a022ea408e0553b04d030cf58cc667dc0bc145ba38d75427",
   "blackthorn/computer_assets/tools/provision.sh": "2dd79ccc9064558d26db54069e5596190c88ad7fefd1ebd9d24dc8f348c5040b",
   "blackthorn/computer_drive.py": "c320b488954076948df9fcf8a69f9cc6817a1b67a7b0843d218babb6436aaa2e",
-  "blackthorn/computer_tools.py": "a056c778cb36664608f4b7a61c836468cd040c80df43816c530402103f42b76a",
+  "blackthorn/computer_tools.py": "ac8cd957f461260de599e61aba83b26e6281f5671f5ccf59dd9e300116d7e91e",
   "blackthorn/config.py": "a3aac58b7c8ed4bbf66674417cd0a7c4079d6505d225c9e2fb77834c4f605276",
   "blackthorn/gpu_pool.py": "d7ee0de5ba53c1a676a5f899323e0423820ed3c8e913e887980e9ec1d4da3c2a",
   "blackthorn/kaggle_endpoint.py": "81fa5c506afc6c0035171d4dbd61e9e33411decac70573ecebe3b4174124bbc4",

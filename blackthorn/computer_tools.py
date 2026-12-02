@@ -116,12 +116,18 @@ class ToolsProvisioner:
             if not force and boot and boot == self._done:
                 return {"ok": True, "cached": True, **self.last}
             version = assets_version()
-            marker = await self._marker(shell)
-            if not force and marker.get("version") == version and int(marker.get("skills") or 0) > 0:
-                self._done = boot
-                self.last = {k: marker.get(k) for k in ("skills", "binaries", "repos")}
-                self.last["cached"] = True
-                return {"ok": True, **self.last}
+            if not force:
+                # A marker alone cannot vouch for the machine: the skills live on the persistent
+                # volume but the packages live in the container image, so resuming a sandbox keeps
+                # the skills and loses the binaries. Ask the machine, not the record.
+                try:
+                    check = await self.healthy(shell)
+                except Exception:  # noqa: BLE001 - an unreadable state is a reason to install
+                    check = {"ok": False}
+                if check.get("ok"):
+                    self._done = boot
+                    self.last = {"skills": check.get("skills"), "cached": True}
+                    return {"ok": True, **self.last}
             try:
                 await self._put(shell, f"{self.workspace}/{STATE_DIR}/provision.sh", _asset("provision.sh"))
                 await self._put(shell, f"{self.workspace}/.local/bin/bt-skills", _asset("bt-skills.py"))
