@@ -86,8 +86,12 @@ BindAddress = 127.0.0.1:$WP_HTTP_PORT
 EOF
   chmod 600 "$WP_CONF"
   cat > "$TORRC" <<EOF
-SocksPort 127.0.0.1:$TOR_SOCKS_PORT
-HTTPTunnelPort 127.0.0.1:8119
+# IsolateSOCKSAuth gives every SOCKS username its own circuit, so the browser, the agent's
+# fetches and a one-off request cannot be tied together by sharing an exit. IsolateDestAddr
+# keeps different destinations off the same circuit for the same reason.
+SocksPort 127.0.0.1:$TOR_SOCKS_PORT IsolateSOCKSAuth IsolateDestAddr
+HTTPTunnelPort 127.0.0.1:8119 IsolateSOCKSAuth
+SafeLogging 1
 DNSPort 127.0.0.1:$TOR_DNS_PORT
 Socks5Proxy 127.0.0.1:$WP_SOCKS_PORT
 ControlPort 127.0.0.1:$TOR_CONTROL_PORT
