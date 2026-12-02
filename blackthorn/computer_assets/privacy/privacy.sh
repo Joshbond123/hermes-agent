@@ -171,7 +171,7 @@ start_tor() {
 }
 
 start_privoxy() {
-  pgrep -x privoxy >/dev/null 2>&1 && return 0
+  port_up "$PRIVOXY_PORT" && return 0
   as_root pkill -x privoxy >/dev/null 2>&1
   sleep 0.3
   as_root mkdir -p /etc/privoxy
@@ -179,7 +179,7 @@ start_privoxy() {
     | as_root tee /etc/privoxy/config >/dev/null
   setsid privoxy --user privoxy /etc/privoxy/config >/dev/null 2>&1 < /dev/null 9>&- &
   sleep 1.5
-  pgrep -x privoxy >/dev/null 2>&1
+  port_up "$PRIVOXY_PORT"
 }
 
 # ---------------------------------------------------------------------------- kill switch
@@ -258,13 +258,17 @@ EOF
 }
 
 # ---------------------------------------------------------------------------- status
+# A process name is not liveness: a killed daemon stays as a zombie and `pgrep` still matches it,
+# which made the report and the watchdog both believe privoxy was serving while nothing listened.
+port_up() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
 kill_active() { as_root nft list table inet blackthorn >/dev/null 2>&1; }
 
 emit_status() {
   local wp="down" torp="down" pv="down" ks="false" boot exit_ip tor_ip
-  pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 && wp="up"
-  pgrep -f "tor -f $TORRC" >/dev/null 2>&1 && torp="up"
-  pgrep -x privoxy >/dev/null 2>&1 && pv="up"
+  port_up "$WP_SOCKS_PORT" && wp="up"
+  port_up "$TOR_SOCKS_PORT" && torp="up"
+  port_up "$PRIVOXY_PORT" && pv="up"
   kill_active && ks="true"
   boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
   exit_ip="$(curl -s --connect-timeout 5 --max-time 12 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
@@ -390,7 +394,7 @@ watch() {
     pgrep -f "$BIN/wireproxy" >/dev/null 2>&1 || start_wp || true
     if [ "$MODE" = "vpn+tor" ]; then
       pgrep -f "tor -f $TORRC" >/dev/null 2>&1 || start_tor || true
-      pgrep -x privoxy >/dev/null 2>&1 || start_privoxy || true
+      port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
     if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
     sleep 30

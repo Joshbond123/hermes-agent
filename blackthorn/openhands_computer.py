@@ -658,6 +658,16 @@ class OpenHandsComputer:
         except OpenHandsError as exc:
             self._state, self._error = "ERROR", exc.message
             return {"ok": False, "adopted": False, "reason": "attach_failed", "detail": exc.message}
+        # An adopt follows an application restart, and the sandbox may have been resumed from a
+        # paused container in the meantime: the privacy processes are gone even though the files
+        # that describe them are still on disk. Re-applying is idempotent and is what makes the
+        # infrastructure independent of the API key, the model and the session that created it.
+        if self.privacy is not None and self._shell is not None:
+            try:
+                state = await self.privacy.ensure(self._shell)
+                log.info("privacy on adopt: %s", state.get("mode") or state.get("error"))
+            except Exception as exc:  # noqa: BLE001 - privacy must never block the attach
+                log.error("privacy apply on adopt failed: %s", type(exc).__name__)
         # A redeploy cannot know when the previous process last saw work; start the idle clock now so
         # an abandoned machine is still stopped after the full window instead of never.
         if self.tools is not None and self._shell is not None:

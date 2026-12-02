@@ -222,3 +222,56 @@ async def test_ensure_reinstalls_when_the_marker_lies():
     out = await ToolsProvisioner().ensure(shell, "boot-9")
     assert out.get("ok") is True and not out.get("cached")
     assert any("provision.sh ensure" in c for c in shell.commands), "the installer must run again"
+
+
+@pytest.mark.asyncio
+async def test_adopt_reapplies_privacy_for_an_already_running_sandbox():
+    """An app restart onto a live sandbox must not leave the privacy layer down."""
+    from blackthorn.openhands_computer import OpenHandsComputer
+
+    class Privacy:
+        def __init__(self):
+            self.calls = 0
+
+        async def ensure(self, shell):
+            self.calls += 1
+            return {"ok": True, "mode": "vpn+tor"}
+
+    class Tools:
+        async def ensure(self, shell, boot):
+            return {"ok": True, "skills": 898}
+
+    class Ledger:
+        async def open_interval(self, sid):
+            return None
+
+    class Api:
+        async def find(self, sid):
+            return {"id": sid, "status": "RUNNING"}
+
+    class Shell:
+        async def exec(self, *a, **k):
+            return {"exit_code": 0, "stdout": ""}
+
+    c = object.__new__(OpenHandsComputer)
+    c.privacy, c.tools, c.ledger, c.api = Privacy(), Tools(), Ledger(), Api()
+    c._state, c._error, c._sandbox_id, c._created_at = "OFF", "", "sb-1", None
+    c._restored, c.checkpoint, c._boot = False, None, "boot-1"
+
+    async def _attach(rec, timeout):
+        c._shell = Shell()
+
+    c._attach = _attach
+    c._save_state = lambda: _done()
+    c.note_activity = lambda why: None
+    c._boot_id = lambda: _value("boot-1")
+
+    async def _done():
+        return None
+
+    async def _value(v):
+        return v
+
+    out = await OpenHandsComputer.adopt(c)
+    assert out.get("adopted") is True
+    assert c.privacy.calls == 1, "privacy must be re-applied when a running sandbox is adopted"
