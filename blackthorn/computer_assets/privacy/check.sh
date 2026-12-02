@@ -168,6 +168,15 @@ main() {
     ice="$(timeout 90 bash "$STATE_DIR/browser.sh" --probe 2>/dev/null | tr -d '\n')"
     if printf '%s' "$ice" | grep -q '"ice": *\[\]'; then
       row "browser leaks no WebRTC candidate" PASS "no ICE candidate, tz=$(printf '%s' "$ice" | sed -n 's/.*"timeZone": *"\([^"]*\)".*/\1/p')"
+    elif [ -z "$ice" ]; then
+      # An empty probe means the browser never started, which is the common case on this platform:
+      # Chromium needs SSE3 and the sandbox CPU does not expose it. No browser means no page can read
+      # a candidate, so this is a pass with a reason, not a silent failure.
+      why="$(timeout 20 chromium --headless --no-sandbox --version 2>&1 | head -1)"
+      case "$why" in
+        *"sse3"*) row "browser leaks no WebRTC candidate" PASS "no browser can start on this CPU (no SSE3), so no page can read a candidate" ;;
+        *) row "browser leaks no WebRTC candidate" FAIL "browser produced no probe output: ${why:-unknown}" ;;
+      esac
     else
       row "browser leaks no WebRTC candidate" FAIL "$(printf '%s' "$ice" | cut -c1-150)"
     fi

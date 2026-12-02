@@ -221,6 +221,29 @@ apply_mac() {
   fi
 }
 
+# Telemetry is the one channel that reports "this sandbox is alive and doing X" to a third party
+# without being asked. The OpenHands image ships a PostHog key, so the endpoints are refused at the
+# resolver. Both an IPv4 and an IPv6 sink are written for each name: with only the A record, an
+# AAAA lookup finds nothing in files and falls through to DNS, which is exactly the leak to avoid.
+apply_hosts() {
+  local marker="# blackthorn telemetry sink" host tmp
+  tmp="$(mktemp)"
+  grep -v "$marker" /etc/hosts 2>/dev/null | grep -vE "^[0-9a-f:.]+ (us|eu|app)?\.?i?\.?posthog\.com" > "$tmp" || true
+  {
+    echo "$marker"
+    for host in us.i.posthog.com eu.i.posthog.com app.posthog.com us.posthog.com; do
+      echo "0.0.0.0 $host"
+      echo ":: $host"
+    done
+  } >> "$tmp"
+  if as_root cp "$tmp" /etc/hosts 2>/dev/null; then
+    echo "blocked: posthog (v4 and v6)"
+  else
+    echo "refused: /etc/hosts not writable"
+  fi
+  rm -f "$tmp"
+}
+
 ssh_state() {
   local pub=/etc/ssh/ssh_host_ed25519_key.pub
   if [ -f "$pub" ]; then echo "present: $(as_root ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')"; else echo "absent"; fi
@@ -249,6 +272,7 @@ apply() {
   apply_tls >/dev/null
   apply_ssh >/dev/null
   apply_mac >/dev/null
+  apply_hosts >/dev/null
   dmi="$(dmi_state)"; os="$(os_state)"; stack="$(stack_state)"; tls="$(tls_state)"
   ssh="$(ssh_state)"; net="$(net_state)"
   uname="$(shim_state)"; disk="$(disk_state)"
