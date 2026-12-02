@@ -229,6 +229,16 @@ table inet blackthorn {
     udp dport 53 redirect to :$TOR_DNS_PORT
     tcp dport 53 redirect to :$TOR_DNS_PORT
   }
+  chain in {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    # The platform reaches the agent server, the editor proxy and the worker apps from its own
+    # private network. Allow exactly those ports from RFC1918 and drop every other inbound packet:
+    # the container has no other legitimate listener, so anything else is unsolicited.
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 60000, 60001, 12000, 12001 } accept
+    icmp type echo-request accept
+  }
   chain out {
     type filter hook output priority 0; policy drop;
     oifname "lo" accept
