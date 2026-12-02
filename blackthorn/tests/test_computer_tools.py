@@ -193,3 +193,32 @@ async def test_healthy_flags_an_empty_library():
     out = await prov.healthy(Shell(broken))
     assert out["ok"] is False
     assert "empty: claude-red" in out["problems"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_reinstalls_when_the_marker_lies():
+    """A resumed sandbox keeps its skills but loses the apt packages. The marker must not win."""
+    marker = json.dumps({"version": assets_version(), "skills": 898,
+                         "binaries": "nmap sqlmap hydra", "repos": ["claude-red"]})
+
+    class Shell:
+        def __init__(self):
+            self.commands = []
+
+        async def exec(self, command, timeout=60):
+            self.commands.append(command)
+            if "provision.sh status" in command:
+                return {"exit_code": 0, "stdout": json.dumps(
+                    {"ok": True, "skills": 898, "binaries": "jq", "counts": {}})}
+            if "ready.json" in command and command.startswith("cat"):
+                return {"exit_code": 0, "stdout": marker}
+            if "provision.sh ensure" in command:
+                return {"exit_code": 0, "stdout": json.dumps(
+                    {"ok": True, "skills": 898, "binaries": " ".join(REQUIRED_BINARIES),
+                     "repos": ["claude-red", "hackingtool", "anthropic-cyber"]})}
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    out = await ToolsProvisioner().ensure(shell, "boot-9")
+    assert out.get("ok") is True and not out.get("cached")
+    assert any("provision.sh ensure" in c for c in shell.commands), "the installer must run again"
