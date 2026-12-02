@@ -125,6 +125,15 @@ EOF
 }
 
 # ---------------------------------------------------------------------------- binaries
+# `command -v tor` is not proof: a dpkg -i without its dependencies leaves a binary that exits
+# with "error while loading shared libraries". Run them instead.
+bins_ok() {
+  command -v tor >/dev/null 2>&1 && tor --version >/dev/null 2>&1 \
+    && command -v privoxy >/dev/null 2>&1 && privoxy --version >/dev/null 2>&1
+}
+
+missing_libs() { ldd "$(command -v tor)" 2>/dev/null | awk '/not found/{printf "%s ", $1}'; }
+
 install_bins() {
   if [ ! -x "$BIN/wireproxy" ]; then
     local tmp="$STATE_DIR/wireproxy.tgz"
@@ -141,26 +150,32 @@ install_bins() {
     tar xzf "$tmp" -C "$BIN" wireproxy && chmod 755 "$BIN/wireproxy" && rm -f "$tmp"
   fi
   local debdir="$STATE_DIR/debs"
-  if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
+  if ! bins_ok; then
     # A rebooted container has no tor or privoxy, and apt needs the network to fetch them. The
-    # packages are cached on the volume so the window between boot and a live layer is a dpkg
-    # run, not an apt-get run that depends on the network being reachable at all.
-    if ls "$debdir"/tor_*.deb >/dev/null 2>&1 && ls "$debdir"/privoxy_*.deb >/dev/null 2>&1; then
-      log "installing tor/privoxy from the cached packages"
-      as_root dpkg -i "$debdir"/tor_*.deb "$debdir"/privoxy_*.deb >/dev/null 2>&1 || true
+    # whole dependency closure is cached on the volume, because dpkg -i cannot resolve a missing
+    # library offline - that is exactly how tor came up broken with libevent absent.
+    if ls "$debdir"/*.deb >/dev/null 2>&1; then
+      log "installing tor/privoxy and their dependencies from the cached packages"
+      as_root dpkg -i "$debdir"/*.deb >/dev/null 2>&1 || true
+      as_root ldconfig >/dev/null 2>&1 || true
     fi
-    if ! command -v tor >/dev/null 2>&1 || ! command -v privoxy >/dev/null 2>&1; then
+    if ! bins_ok; then
       log "installing tor/privoxy from the archive"
       as_root apt-get update -qq >/dev/null 2>&1
       as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy iproute2 >/dev/null 2>&1
       # Best effort and separate: a missing bridge transport must never stop the plain chain installing.
       as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq obfs4proxy >/dev/null 2>&1 || true
+      as_root ldconfig >/dev/null 2>&1 || true
     fi
     mkdir -p "$debdir"
-    as_root sh -c "cp -n /var/cache/apt/archives/tor_*.deb /var/cache/apt/archives/privoxy_*.deb '$debdir'/ 2>/dev/null" || true
+    # Cache the closure, not just the two packages: whatever apt fetched is what a reboot needs.
+    as_root sh -c "cp -n /var/cache/apt/archives/*.deb '$debdir'/ 2>/dev/null" || true
     as_root chown openhands:openhands "$debdir" 2>/dev/null || true
   fi
-  command -v tor >/dev/null 2>&1 && command -v privoxy >/dev/null 2>&1
+  if ! bins_ok; then
+    log "tor/privoxy do not run; tor is missing: $(missing_libs)"
+    return 1
+  fi
 }
 
 # ---------------------------------------------------------------------------- processes
@@ -200,14 +215,28 @@ start_tor() {
   return 1
 }
 
+ensure_privoxy_user() {
+  id privoxy >/dev/null 2>&1 && return 0
+  as_root useradd --system --no-create-home --shell /usr/sbin/nologin privoxy >/dev/null 2>&1 \
+    || as_root adduser --system --no-create-home --disabled-login --group privoxy >/dev/null 2>&1 || true
+  id privoxy >/dev/null 2>&1
+}
+
 start_privoxy() {
   port_up "$PRIVOXY_PORT" && return 0
   as_root pkill -x privoxy >/dev/null 2>&1
   sleep 0.3
+  # dpkg -i does not always run the postinst that creates this user, and without it privoxy exits
+  # with "User 'privoxy' not found". Create it ourselves, and start as root only if that fails.
+  local as_user=""
+  if ensure_privoxy_user; then as_user="--user privoxy"; else log "no privoxy user; starting as root"; fi
   as_root mkdir -p /etc/privoxy
   printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$TOR_SOCKS_PORT" \
     | as_root tee /etc/privoxy/config >/dev/null
-  setsid privoxy --user privoxy /etc/privoxy/config >/dev/null 2>&1 < /dev/null 9>&- &
+  # The daemon drops privileges before it opens the config, so root-only perms are a fatal error.
+  as_root chmod 755 /etc/privoxy
+  as_root chmod 644 /etc/privoxy/config
+  setsid privoxy $as_user /etc/privoxy/config >/dev/null 2>&1 < /dev/null 9>&- &
   sleep 1.5
   port_up "$PRIVOXY_PORT"
 }
@@ -471,16 +500,30 @@ probe() {
   return "$ok"
 }
 
+# The environment carries HTTP_PROXY/HTTPS_PROXY/ALL_PROXY (see write_proxy_env), so a plain
+# `curl` measures the tunnel even when the caller believes it is testing the clearnet. Clear them
+# for every probe and print all four addresses, so the paths can be compared instead of guessed.
+paths() {
+  local nop='env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY'
+  local ip
+  ip() { curl -s -m "${2:-25}" "$@" https://api.ipify.org 2>/dev/null; }
+  printf 'direct (proxy env cleared) : %s\n' "$($nop curl -s -m 8 --noproxy '*' https://api.ipify.org 2>/dev/null || echo BLOCKED)"
+  printf 'proton vpn  (127.0.0.1:%s)  : %s\n' "$WP_SOCKS_PORT" "$(ip --socks5-hostname 127.0.0.1:$WP_SOCKS_PORT || echo FAILED)"
+  printf 'tor         (127.0.0.1:%s)  : %s\n' "$TOR_SOCKS_PORT" "$(ip --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT || echo FAILED)"
+  printf 'privoxy     (127.0.0.1:%s)  : %s\n' "$PRIVOXY_PORT" "$(ip --proxy http://127.0.0.1:$PRIVOXY_PORT || echo FAILED)"
+}
+
 case "${1:-apply}" in
   apply)  apply ;;
   status) emit_status ;;
   probe)  probe ;;
   verify) verify ;;
   rotate) rotate ;;
+  paths)  paths ;;
   mode)   set_mode "${2:-}" ;;
   off)    off ;;
   watch)  watch ;;
-  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
+  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|paths|mode <vpn|vpn+tor>|off|watch" >&2; exit 2 ;;
 esac
 
 
