@@ -505,12 +505,13 @@ probe() {
 # for every probe and print all four addresses, so the paths can be compared instead of guessed.
 paths() {
   local nop='env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY'
-  local ip
-  ip() { curl -s -m "${2:-25}" "$@" https://api.ipify.org 2>/dev/null; }
+  # A fresh Tor circuit can take longer than 25s to build, and a short timeout here reads as a
+  # dead path. 60s is enough to tell "slow circuit" from "broken".
+  probe() { curl -s -m 60 "$@" https://api.ipify.org 2>/dev/null; }
   printf 'direct (proxy env cleared) : %s\n' "$($nop curl -s -m 8 --noproxy '*' https://api.ipify.org 2>/dev/null || echo BLOCKED)"
-  printf 'proton vpn  (127.0.0.1:%s)  : %s\n' "$WP_SOCKS_PORT" "$(ip --socks5-hostname 127.0.0.1:$WP_SOCKS_PORT || echo FAILED)"
-  printf 'tor         (127.0.0.1:%s)  : %s\n' "$TOR_SOCKS_PORT" "$(ip --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT || echo FAILED)"
-  printf 'privoxy     (127.0.0.1:%s)  : %s\n' "$PRIVOXY_PORT" "$(ip --proxy http://127.0.0.1:$PRIVOXY_PORT || echo FAILED)"
+  printf 'proton vpn  (127.0.0.1:%s)  : %s\n' "$WP_SOCKS_PORT" "$(probe --socks5-hostname 127.0.0.1:$WP_SOCKS_PORT || echo FAILED)"
+  printf 'tor         (127.0.0.1:%s)  : %s\n' "$TOR_SOCKS_PORT" "$(probe --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT || echo FAILED)"
+  printf 'privoxy     (127.0.0.1:%s)  : %s\n' "$PRIVOXY_PORT" "$(probe --proxy http://127.0.0.1:$PRIVOXY_PORT || echo FAILED)"
 }
 
 case "${1:-apply}" in
