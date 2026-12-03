@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from pathlib import Path
 import json
 import logging
 import os
@@ -633,10 +634,37 @@ class OpenHandsComputer:
             # paused the moment it becomes usable: the clock starts when the machine is ready.
             self.note_activity("ready")
             self._state = "ON"
+            await self.provision_browser()
             await self.ledger.open_interval(self._sandbox_id)
             await self._save_state()
             return {"ok": True, "sandbox": self._sandbox_id, "state": "ON",
                     "url": self._agent_url(rec), "created": bool(self._created_at)}
+
+    async def provision_browser(self) -> Dict[str, Any]:
+        """Warm the browser before anyone asks for it.
+
+        A fresh sandbox has neither the Camoufox package nor its ~200MB bundle; installing both
+        inside a browse call outlasts the tool's budget. The warm-up runs detached, so attaching
+        does not wait for it.
+        """
+        if self._shell is None:
+            return {"ok": False, "reason": "not attached"}
+        try:
+            ready = "/workspace/.blackthorn/browser_ready"
+            check = await self._shell.exec(f"test -s {ready} && echo ready", timeout=20)
+            if "ready" in str(check.get("output") or ""):
+                return {"ok": True, "warm": True}
+            asset = Path(__file__).with_name("computer_assets") / "browse.py"
+            content = base64.b64encode(asset.read_bytes()).decode()
+            await self._shell.exec(f"mkdir -p /workspace/.blackthorn/bin && printf %s '{content}' | "
+                                   "base64 -d > /workspace/.blackthorn/bin/browse.py", timeout=60)
+            cmd = ("nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 /workspace/.blackthorn/bin/browse.py --warm "
+                   f"> /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
+            await self._shell.exec(cmd, timeout=30)
+            return {"ok": True, "warm": False, "started": True}
+        except Exception as exc:  # noqa: BLE001 - a warm-up must never fail an attach
+            log.warning("browser warm-up did not start: %s", type(exc).__name__)
+            return {"ok": False, "error": type(exc).__name__}
 
     @property
     def attached(self) -> bool:

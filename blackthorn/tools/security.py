@@ -194,6 +194,28 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     if args.get("screenshot"):
         request["screenshot"] = f"{SCREENSHOT_DIR}/shot-{time.time_ns()}.png"
     await _upload(ctx, "browse.py")
+    # A fresh sandbox has neither the Camoufox package nor its bundle, and paying for both inside
+    # this call outlasts the tool's budget. The warm-up job provisions them once and leaves a
+    # marker; this call waits for that marker rather than racing it.
+    ready = "/workspace/.blackthorn/browser_ready"
+    probe = await ctx.computer.call(
+        "/computer/exec",
+        {"command": f"test -s {ready} && echo ready; pgrep -f 'browse[.]py --warm' >/dev/null && echo warming",
+         "timeout_seconds": 20, "cwd": "."}, timeout=60.0, idempotent=True)
+    state = str(probe.get("output") or "")
+    if "ready" not in state:
+        if "warming" not in state:
+            warm = (f"mkdir -p {REMOTE_BIN} && nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 {REMOTE_BIN}/browse.py "
+                    f"--warm > /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
+            await ctx.computer.call("/computer/exec", {"command": warm, "timeout_seconds": 30, "cwd": "."},
+                                    timeout=90.0, idempotent=False)
+        for _ in range(56):
+            await asyncio.sleep(5)
+            check = await ctx.computer.call(
+                "/computer/exec", {"command": f"test -s {ready} && echo ready", "timeout_seconds": 20, "cwd": "."},
+                timeout=60.0, idempotent=True)
+            if "ready" in str(check.get("output") or ""):
+                break
     payload = base64.b64encode(json.dumps(request).encode()).decode()
     out, rc = "/tmp/bt_browse.out", "/tmp/bt_browse.rc"
     # Run detached and poll. One request held open for the whole browser start is at the mercy of

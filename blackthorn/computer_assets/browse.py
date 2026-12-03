@@ -853,8 +853,17 @@ def _trim_tree(node, depth: int) -> dict:
     return trimmed
 
 
+WARM_URL = "https://example.com"
+
+
 def main() -> None:
     started = time.monotonic()
+    if len(sys.argv) > 1 and sys.argv[1] == "--warm":
+        # Provisioning mode: install the package, fetch the bundle and open one page, so the first
+        # real browse does not pay for all of it while its caller waits.
+        warm = {"action": "open", "url": WARM_URL, "timeout_ms": 20000, "max_chars": 200,
+                "storage": "/tmp/blackthorn_browser/storage.json"}
+        sys.argv = [sys.argv[0], base64.b64encode(json.dumps(warm).encode()).decode()]
     req = load_request()
     notes: list = []
     attempts = 0
