@@ -209,7 +209,7 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                     f"--warm > /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
             await ctx.computer.call("/computer/exec", {"command": warm, "timeout_seconds": 30, "cwd": "."},
                                     timeout=90.0, idempotent=False)
-        for _ in range(96):  # a cold sandbox provisions once; later calls see the marker
+        for _ in range(24):  # the warm-up is a one-time provisioning step
             await asyncio.sleep(5)
             check = await ctx.computer.call(
                 "/computer/exec", {"command": f"test -s {ready} && echo ready", "timeout_seconds": 20, "cwd": "."},
@@ -276,7 +276,21 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
             result = parsed
             break
     if result is None:
-        return _fail("browser produced no result", {"kind": "browser", "output": "\n".join(raw)[-300:]})
+        # A cold computer has no browser bundle (Camoufox ships a 1.2GB archive, and `camoufox fetch`
+        # is rate-limited from the shared exit address), so say so instead of "no result".
+        hint = ""
+        try:
+            diag = await ctx.computer.call(
+                "/computer/exec",
+                {"command": "du -sh /workspace/.cache/camoufox 2>/dev/null; "
+                            "tail -c 200 /tmp/bt_warm.out 2>/dev/null; "
+                            "ls /workspace/.blackthorn/browser_ready 2>/dev/null || echo not-warm",
+                 "timeout_seconds": 20, "cwd": "."}, timeout=60.0, idempotent=True)
+            hint = str(diag.get("output") or "").strip()[-300:]
+        except Exception:  # noqa: BLE001 - a diagnostic must not mask the failure
+            hint = ""
+        return _fail("browser produced no result",
+                     {"kind": "browser", "output": "\n".join(raw)[-300:], "hint": hint})
     if not result.get("ok"):
         kind = str(result.get("error_kind", "error"))
         detail = str(result.get("error", ""))[:300]
