@@ -76,7 +76,7 @@
   "blackthorn/tools/computer.py": "6c235a5be1c0a0f36dd3ccb993187524861d829426414f09a046e86df7486000",
   "blackthorn/tools/lab.py": "baf159140f591e736a823e62605b670613c7e89643d9d8a1dcc05c8dc5be0c1a",
   "blackthorn/tools/memory.py": "014a048007b0d045c264f33450d56d293e8aca8331eeed1c5e53ea4e759f728f",
-  "blackthorn/tools/security.py": "4dd1cbc0ef23da9f241793c3dcdb35c95722fe14b0601932d143d377d09e69a1",
+  "blackthorn/tools/security.py": "7373c63b69377221016bb52bc2afaa2a2b724edaa48d572d5779606bb3e2fec1",
   "blackthorn/tools/task.py": "d516e5fe82517e63ede1551b859e885766a4a2d3a144b2d3e7585792eeea9340",
   "blackthorn/tools/web.py": "e98acbf8521a9cd1492aff0eb2a35e89bc97800d0bde5e2215b40df244f084fd",
   "blackthorn/version.py": "a3e10b7f2f39b4d9374851f0c9eb11bb878f68c35925994f623db312cf433ffe",
