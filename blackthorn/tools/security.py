@@ -201,7 +201,10 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     # with no page. Short polls also survive a sandbox that pauses mid-call, because the job keeps
     # running on the computer. The result is the JSON line itself, so a missing exit-code file
     # (the job was killed with the shell) is not mistaken for a missing result.
-    script = f"python3 {REMOTE_BIN}/browse.py {payload}"
+    # Every exec carries the identity shim in LD_PRELOAD, and a Python process started with it
+    # hangs part-way through the browser launch (a 6-second page became an unbounded wait).
+    # The browser does not need the shim: Camoufox spoofs the fingerprint it exists to hide.
+    script = f"env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py {payload}"
     cmd = (f"mkdir -p {SCREENSHOT_DIR} && rm -f {out} {rc} && "
            f"nohup bash -c 'timeout 330 {script} > {out} 2>&1; echo $? > {rc}' >/dev/null 2>&1 & echo started")
     started = await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 30, "cwd": "."},

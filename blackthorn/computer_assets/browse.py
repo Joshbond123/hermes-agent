@@ -649,6 +649,16 @@ def _launch(cache_root: str, options: dict, notes: list):
     three observed causes has one correct, cheap repair; anything else is reported as-is.
     """
     from camoufox.sync_api import Camoufox
+    # The layer exports HTTP(S)/ALL proxy variables for command-line tools. The browser is given
+    # its proxy explicitly below, and inheriting both made Firefox chain privoxy behind the SOCKS
+    # proxy: two Tor circuits per request, which stalls page loads until the tool times out.
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        os.environ.pop(key, None)
+    # The identity shim is preloaded into every agent command. Firefox inherits it and hangs on
+    # startup (a 6-second page became an unbounded wait), so the browser process does not get it:
+    # Camoufox already spoofs the fingerprint the shim exists to hide.
+    os.environ.pop("LD_PRELOAD", None)
     _ensure_temp_roots(cache_root, notes)
     if sys.platform.startswith("linux"):
         _prefer_bundle_libraries(_browser_binary(cache_root), notes)
