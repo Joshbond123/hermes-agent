@@ -44,9 +44,21 @@ def _asset(name: str) -> str:
 
 
 async def _upload(ctx: ToolContext, name: str) -> None:
-    """Write a helper script to the computer. Small and idempotent, so it runs before every call."""
-    await ctx.computer.call("/computer/write_file",
-                            {"path": f"{REMOTE_BIN}/{name}", "content": _asset(name)}, idempotent=True)
+    """Write a helper script to the computer and confirm it is there.
+
+    The write is verified because a sandbox restored from a snapshot can lose a file that was
+    written after the snapshot: the tool then ran a path that did not exist and reported an empty
+    result minutes later.
+    """
+    target = f"{REMOTE_BIN}/{name}"
+    content = _asset(name)
+    for _ in range(2):
+        await ctx.computer.call("/computer/write_file", {"path": target, "content": content}, idempotent=True)
+        check = await ctx.computer.call("/computer/exec",
+                                        {"command": f"test -s {target} && echo present", "timeout_seconds": 30, "cwd": "."},
+                                        timeout=60.0, idempotent=True)
+        if "present" in str(check.get("output") or ""):
+            return
 
 
 async def _run_skillctl(ctx: ToolContext, subcommand: str, flags: str, timeout: int = 300) -> Dict[str, Any]:
@@ -183,19 +195,30 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         request["screenshot"] = f"{SCREENSHOT_DIR}/shot-{time.time_ns()}.png"
     await _upload(ctx, "browse.py")
     payload = base64.b64encode(json.dumps(request).encode()).decode()
-    # Run detached and poll. A single request that stays open for the whole browser start is at the
-    # mercy of the transport: one dropped connection lost a completed session and reported
-    # "ReadError" with no page. Short polls also survive a sandbox that pauses mid-call, because
-    # the job keeps running on the computer and the next poll picks its output up.
     out, rc = "/tmp/bt_browse.out", "/tmp/bt_browse.rc"
+    # Run detached and poll. One request held open for the whole browser start is at the mercy of
+    # the transport: a single dropped connection lost a completed session and reported ReadError
+    # with no page. Short polls also survive a sandbox that pauses mid-call, because the job keeps
+    # running on the computer. The result is the JSON line itself, so a missing exit-code file
+    # (the job was killed with the shell) is not mistaken for a missing result.
+    script = f"python3 {REMOTE_BIN}/browse.py {payload}"
     cmd = (f"mkdir -p {SCREENSHOT_DIR} && rm -f {out} {rc} && "
-           f"nohup bash -c 'timeout 330 python3 {REMOTE_BIN}/browse.py {payload} > {out} 2>&1; "
-           f"echo $? > {rc}' >/dev/null 2>&1 & echo started")
-    await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 30, "cwd": "."},
-                            timeout=90.0, idempotent=False)
+           f"nohup bash -c 'timeout 330 {script} > {out} 2>&1; echo $? > {rc}' >/dev/null 2>&1 & echo started")
+    started = await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 30, "cwd": "."},
+                                      timeout=90.0, idempotent=False)
+    if "started" not in str(started.get("output") or ""):
+        started = None
     output = ""
-    for _ in range(170):
+    found = None
+    for attempt in range(170):
         await asyncio.sleep(2)
+        if started is None and attempt >= 3:
+            # The detached job never began; run it in the foreground instead of waiting for nothing.
+            data = await ctx.computer.call("/computer/exec",
+                                           {"command": f"timeout 330 {script}", "timeout_seconds": 340, "cwd": "."},
+                                           timeout=360.0, idempotent=False)
+            output = str(data.get("output") or "")
+            break
         try:
             poll = await ctx.computer.call("/computer/exec",
                                            {"command": f"cat {rc} 2>/dev/null; echo __SEP__; cat {out} 2>/dev/null",
@@ -206,7 +229,15 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         text = str(poll.get("output") or "")
         done, _, body = text.partition("__SEP__")
         output = body
-        if done.strip():
+        for line in reversed(body.strip().splitlines()):
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and "ok" in candidate:
+                found = candidate
+                break
+        if found is not None or done.strip():
             break
     data = {"output": output}
     raw = str(data.get("output") or "").strip().splitlines()
