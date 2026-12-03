@@ -625,6 +625,9 @@ class OpenHandsComputer:
         self.note_activity("ensure_running")
         async with self._lock:
             if self._state == "ON" and self._shell is not None:
+                # An attach that was already up (a redeploy, a resumed pod) still owes the browser
+                # its warm-up: the marker check is one cheap command and skips it when warm.
+                await self.provision_browser()
                 return {"ok": True, "sandbox": self._sandbox_id, "state": "ON", "reused": True}
             self._state = "STARTING"
             rec = await self._resolve(timeout)

@@ -209,7 +209,7 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                     f"--warm > /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
             await ctx.computer.call("/computer/exec", {"command": warm, "timeout_seconds": 30, "cwd": "."},
                                     timeout=90.0, idempotent=False)
-        for _ in range(56):
+        for _ in range(96):  # a cold sandbox provisions once; later calls see the marker
             await asyncio.sleep(5)
             check = await ctx.computer.call(
                 "/computer/exec", {"command": f"test -s {ready} && echo ready", "timeout_seconds": 20, "cwd": "."},
@@ -544,5 +544,5 @@ def specs() -> List[ToolSpec]:
                      "timeout_ms": {"type": "integer", "minimum": 3000, "maximum": 90000, "default": 25000},
                      "screenshot": {"type": "boolean", "default": False}},
                   "required": []},
-                 browse, timeout=360.0, kind="net", describe=lambda a: str(a.get("url") or "")),
+                 browse, timeout=900.0, kind="net", describe=lambda a: str(a.get("url") or "")),
     ]
