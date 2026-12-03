@@ -661,13 +661,70 @@ class OpenHandsComputer:
             content = base64.b64encode(asset.read_bytes()).decode()
             await self._shell.exec(f"mkdir -p /workspace/.blackthorn/bin && printf %s '{content}' | "
                                    "base64 -d > /workspace/.blackthorn/bin/browse.py", timeout=60)
+            bundle = await self._install_browser_bundle()
             cmd = ("nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 /workspace/.blackthorn/bin/browse.py --warm "
                    f"> /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
             await self._shell.exec(cmd, timeout=30)
-            return {"ok": True, "warm": False, "started": True}
+            return {"ok": True, "warm": False, "started": True, "bundle": bundle}
         except Exception as exc:  # noqa: BLE001 - a warm-up must never fail an attach
             log.warning("browser warm-up did not start: %s", type(exc).__name__)
             return {"ok": False, "error": type(exc).__name__}
+
+    async def _install_browser_bundle(self) -> str:
+        """Fetch the Camoufox bundle without asking the sandbox to talk to the GitHub API.
+
+        ``camoufox fetch`` resolves the release through ``api.github.com``, and behind the privacy
+        layer that call answers 403 rate limit exceeded (shared exit address), so a fresh sandbox
+        could never download a browser. The release metadata is resolved here, with this process's
+        token, and the sandbox only downloads the public asset — the credential never enters the
+        machine the agent can read.
+        """
+        if self._shell is None:
+            return "no-shell"
+        prefix = PrivacyManager.env_prefix()
+        cache = "/workspace/.cache/camoufox"
+        present = await self._shell.exec(f"ls {cache}/browsers/official/*/ 2>/dev/null | head -3", timeout=30)
+        if str(present.get("output") or "").strip():
+            return "present"
+        token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        pin = await self._shell.exec(
+            "cat /workspace/.local/lib/python3*/site-packages/camoufox/browser-pin.json 2>/dev/null", timeout=30)
+        tag = ""
+        try:
+            pin_data = json.loads(str(pin.get("output") or "{}") or "{}")
+            ver, build = str(pin_data.get("version") or ""), str(pin_data.get("build") or "")
+            tag = str(pin_data.get("tag") or (f"v{ver}-{build}" if ver and build else ""))
+        except ValueError:
+            tag = ""
+        if not tag or not token:
+            log.info("browser bundle: no pin or token, leaving camoufox fetch to try")
+            return "skipped"
+        try:
+            resp = await self.http.get(
+                f"https://api.github.com/repos/daijro/camoufox/releases/tags/{tag}",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                timeout=60)
+            assets = (resp.json() or {}).get("assets") or []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("browser bundle: release lookup failed (%s)", type(exc).__name__)
+            return "lookup-failed"
+        candidates = [a for a in assets
+                      if ("lin." in str(a.get("name", "")) or "linux" in str(a.get("name", "")))
+                      and ("x86_64" in str(a.get("name", "")) or "x86-64" in str(a.get("name", "")))]
+        candidates.sort(key=lambda a: 0 if str(a.get("name", "")).endswith(".tar.xz") else 1)
+        if not candidates:
+            return "no-asset"
+        url = str(candidates[0].get("browser_download_url") or "")
+        name = str(candidates[0].get("name") or "bundle")
+        extract = ("tar -xJf /tmp/cf-bundle -C " + f"{cache}/browsers/official" if name.endswith(".tar.xz")
+                   else f"python3 -m zipfile -e /tmp/cf-bundle {cache}/browsers/official")
+        cmd = (f"{prefix}mkdir -p {cache}/browsers/official && "
+               f"curl -fL --retry 3 --max-time 1500 -o /tmp/cf-bundle '{url}' && {extract} && "
+               f"ls {cache}/browsers/official/*/ | head -2")
+        res = await self._shell.exec(cmd, timeout=1700)
+        ok = str(res.get("exit_code")) == "0"
+        log.info("browser bundle %s (%s)", "installed" if ok else "failed", name)
+        return "installed" if ok else "failed"
 
     @property
     def attached(self) -> bool:
