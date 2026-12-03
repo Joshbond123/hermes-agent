@@ -37,6 +37,7 @@ import json
 import os
 import pathlib
 import subprocess
+import socket
 import sys
 import time
 
@@ -393,6 +394,42 @@ def _browser_present(cache_root: str) -> bool:
     return False
 
 
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), 0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _download_proxy() -> str:
+    """HTTP proxy for bulk downloads, preferring the VPN over Tor.
+
+    The browser bundle is a public build artifact, not browsing, and 200 MB through a Tor circuit
+    is slow enough that the fetch times out. The VPN's own HTTP proxy is still inside the tunnel,
+    so the kill switch stays satisfied; Tor remains the path for anything the browser loads.
+    """
+    for port in (25345, 8118):
+        if _port_open(port):
+            return f"http://127.0.0.1:{port}"
+    return ""
+
+
+def _browse_proxy() -> dict:
+    """Playwright proxy for the browser itself: Tor when it is up, else the VPN.
+
+    Playwright ignores proxy environment variables, so without this the browser dials the internet
+    directly and the kill switch drops every connection — the page simply never loads.
+    """
+    if _port_open(9050):
+        return {"server": "socks5://127.0.0.1:9050"}
+    if _port_open(8118):
+        return {"server": "http://127.0.0.1:8118"}
+    if _port_open(25345):
+        return {"server": "http://127.0.0.1:25345"}
+    return {}
+
+
 def _layer_proxy_env() -> dict:
     """Proxy variables from the privacy layer, for the bootstrap's own downloads.
 
@@ -415,6 +452,10 @@ def _layer_proxy_env() -> dict:
                 env[key.strip()] = value.strip()
         if env:
             break
+    fast = _download_proxy()
+    if fast:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = fast
     return env
 
 
@@ -444,7 +485,7 @@ def _ensure_runtime(notes: list) -> None:
         notes.append("restored Camoufox Python package")
     if not _browser_present(cache_root):
         proc = _run([sys.executable, "-m", "camoufox", "fetch"], 1800,
-                    env={"XDG_CACHE_HOME": cache_root})
+                    env={**_layer_proxy_env(), "XDG_CACHE_HOME": cache_root})
         if proc.returncode != 0:
             raise RuntimeError("camoufox browser download failed: " + ((proc.stderr or proc.stdout or "")[-300:]))
         notes.append("downloaded Camoufox browser after replacement")
@@ -646,6 +687,9 @@ def run_session(req: dict, notes: list, started: float) -> dict:
     storage = str(req.get("storage") or DEFAULT_STORAGE)
     cookies = storage if os.path.exists(storage) else None
     launch_options = {"headless": bool(req.get("headless", True)), "humanize": False}
+    proxy = _browse_proxy()
+    if proxy:
+        launch_options["proxy"] = proxy
     with _launch(cache_root, launch_options, notes) as browser:
         context = browser.new_context(storage_state=cookies,
                                       accept_downloads=True,
