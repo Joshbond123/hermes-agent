@@ -248,7 +248,10 @@ async def cyber_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     timeout = max(10, min(1800, int(args.get("timeout_seconds") or 300)))
     flags = f"--id {shlex.quote(tool_id)} --timeout {timeout}"
     if raw_args:
-        flags += f" --args {shlex.quote(raw_args)}"
+        # shlex.quote leaves a leading dash alone ("--help" needs no quoting), and argparse then
+        # reads the value as an option: every tool run with a flag failed with "expected one
+        # argument". The --opt=value form keeps the value attached whatever it starts with.
+        flags += f" --args={shlex.quote(raw_args)}"
     data = await _run_skillctl(ctx, "run", flags, timeout=timeout + 120)
     status = str(data.get("status") or "")
     if not data.get("ok"):

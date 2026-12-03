@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -99,12 +100,70 @@ def path_of(source: str, *parts: str) -> str:
     return os.path.join(ROOT, SOURCES[source]["dir"], *parts)
 
 
+GO_VERSION = "1.23.4"
+GO_ROOT = "/usr/local/go"
+_LAYER_PROXY_FILE = "/workspace/privacy/proxy.env"
+
+
+def _layer_env() -> dict:
+    """The privacy layer's proxy variables.
+
+    With the kill switch up, an installer that does not use the tunnel is dropped, and the
+    failure looks like a broken tool ("go: command not found" was the honest one; a Go module
+    fetch just times out). These come from the same file the rest of the computer reads.
+    """
+    env = {}
+    try:
+        text = open(_LAYER_PROXY_FILE, encoding="utf-8").read()
+    except OSError:
+        return env
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            key, _, value = line[7:].partition("=")
+            if key:
+                env[key.strip()] = value.strip()
+    # Package registries refuse Tor exits (proxy.golang.org answers 403), so installs use the
+    # VPN's HTTP proxy: still inside the tunnel, so the kill switch stays satisfied.
+    for port in (25345, 8118):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.4):
+                fast = f"http://127.0.0.1:{port}"
+                for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                    env[key] = fast
+                return env
+        except OSError:
+            continue
+    return env
+
+
+def _ensure_toolchain(cmd: str) -> str:
+    """Install the compiler an install step needs, if it is missing. Returns a note."""
+    if "go install" not in cmd or shutil.which("go"):
+        return ""
+    url = f"https://go.dev/dl/go{GO_VERSION}.linux-amd64.tar.gz"
+    tarball = "/tmp/go-toolchain.tar.gz"
+    env = {**os.environ, **_layer_env(), "DEBIAN_FRONTEND": "noninteractive"}
+    steps = [f"curl -fsSL --retry 3 -o {tarball} {url}",
+             f"rm -rf {GO_ROOT} && mkdir -p /usr/local && tar -C /usr/local -xzf {tarball}",
+             f"ln -sf {GO_ROOT}/bin/go /usr/local/bin/go && ln -sf {GO_ROOT}/bin/gofmt /usr/local/bin/gofmt"]
+    for step in steps:
+        proc = subprocess.run(["/bin/bash", "-c", step], capture_output=True, text=True,
+                              timeout=600, stdin=subprocess.DEVNULL, env=env)
+        if proc.returncode != 0:
+            return f"go toolchain install failed: {(proc.stderr or proc.stdout)[-160:]}"
+    return f"installed Go {GO_VERSION} for this install"
+
+
 def _run(cmd: str, timeout: int, cwd: str | None = None) -> dict:
     started = time.time()
+    home = os.path.expanduser("~")
+    path = f"{GO_ROOT}/bin:{home}/go/bin:" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     try:
         proc = subprocess.run(["/bin/bash", "-c", cmd], capture_output=True, text=True,
                               timeout=timeout, cwd=cwd or ROOT, stdin=subprocess.DEVNULL,
-                              env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+                              env={**os.environ, **_layer_env(), "DEBIAN_FRONTEND": "noninteractive",
+                                   "PATH": path, "GOFLAGS": "-mod=mod"})
         code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         code = 124
@@ -510,6 +569,9 @@ def run_tool(name_or_id: str, args: str = "", timeout: int = 300, install: bool 
                 return {"ok": False, "id": item["id"], "status": "blocked_remote_script",
                         "error": "refusing to pipe a downloaded script into a shell", "cmd": cmd[:200]}
             clean = re.sub(r"\bsudo\s+", "", cmd)               # the guest runs as root
+            note = _ensure_toolchain(clean)
+            if note:
+                state.setdefault(item["id"], {})["toolchain"] = note
             os.makedirs(SCRATCH, exist_ok=True)
             step = _run(clean, min(timeout, 1500), cwd=SCRATCH)
             state[item["id"]] = {"status": "install_attempted", "at": time.time(),
