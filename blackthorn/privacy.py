@@ -35,6 +35,20 @@ REMOTE_SCRIPT = f"{REMOTE_DIR}/privacy.sh"
 MODES = ("vpn", "vpn+tor")
 
 
+def _int(value: Any, default: int = 0) -> int:
+    """First integer in a probe value.
+
+    ``grep -c`` and ``pgrep -c`` print ``0`` *and* exit non-zero, so a shell that appends
+    ``|| echo 0`` produces ``"0 0"``; a missing tool produces an empty string. Neither may
+    turn a status report into an exception: the report runs right after the layer is applied,
+    and a raise there used to make the application believe the apply itself had failed.
+    """
+    try:
+        return int(str(value).split()[0])
+    except (ValueError, IndexError, TypeError, AttributeError):
+        return default
+
+
 class PrivacyError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -133,7 +147,11 @@ class PrivacyManager:
             self._applied = state
             return state
         res = await self._run(shell, "apply", timeout=420)
-        state = await self.status(shell)
+        try:
+            state = await self.status(shell)
+        except Exception as exc:  # noqa: BLE001 - the apply result is the truth, not the report
+            state = {"ok": bool(res["ok"]), "applied": bool(res["ok"]), "mode": self.mode,
+                     "report_error": type(exc).__name__}
         state["apply"] = {"ok": res["ok"], "exit_code": res["exit_code"]}
         if not res["ok"]:
             state["error"] = (res.get("error") or res.get("output") or "")[:300]
@@ -175,8 +193,8 @@ class PrivacyManager:
         """One cheap exec for the facts the component table needs that status.json does not carry."""
         cmd = (
             "echo ipv6=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo ?); "
-            f"echo katzenpost=$(pgrep -c -x kpclientd 2>/dev/null || echo 0); "
-            f"echo bridges=$(sudo -n grep -c '^UseBridges 1' {self.remote_dir}/torrc 2>/dev/null || echo 0)"
+            f"echo katzenpost=$(pgrep -c -x kpclientd 2>/dev/null || true); "
+            f"echo bridges=$(sudo -n grep -c '^UseBridges 1' {self.remote_dir}/torrc 2>/dev/null || true)"
         )
         try:
             res = await shell.exec(cmd, timeout=30)
@@ -194,9 +212,9 @@ class PrivacyManager:
         up = lambda k: str(data.get(k) or "").lower() == "up"  # noqa: E731
         vpn = "VERIFIED" if up("wireproxy") and data.get("exit_ip") else "FAILED"
         tor = "VERIFIED" if up("tor") and data.get("tor_exit_ip") else "FAILED"
-        bridges = int(facts.get("bridges") or 0)
+        bridges = _int(facts.get("bridges"))
         bridge = ("ACTIVE" if tor == "VERIFIED" else "FAILED") if bridges else "NOT SUPPORTED"
-        katzen = "ACTIVE" if int(facts.get("katzenpost") or 0) > 0 else "NOT VERIFIED"
+        katzen = "ACTIVE" if _int(facts.get("katzenpost")) > 0 else "NOT VERIFIED"
         ipv6 = "BLOCKED" if str(facts.get("ipv6")) == "1" else "FAILED"
         dns = "VERIFIED" if str(data.get("dns") or "").startswith("127.") else "FAILED"
         fw = "VERIFIED" if data.get("kill_switch") is True else "FAILED"
@@ -226,7 +244,11 @@ class PrivacyManager:
                     "error": "the privacy layer has not been applied on this computer yet"}
         data["applied"] = True
         data["profile"] = self.summary()
-        comps = self._components(data, await self._facts(shell))
+        try:
+            comps = self._components(data, await self._facts(shell))
+        except Exception as exc:  # noqa: BLE001 - a report must never look like a failed apply
+            comps = []
+            data["report_error"] = type(exc).__name__
         data["components"] = comps
         data["findings"] = [f"{c['name']}: {c['status']} - {c['detail']}"
                             for c in comps if c["status"] not in ("VERIFIED", "ACTIVE", "BLOCKED")]
