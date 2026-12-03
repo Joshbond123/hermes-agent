@@ -358,6 +358,10 @@ write_installer_proxy() {
   as_root git config --system https.proxy "$http" 2>/dev/null || true
   printf 'export HTTP_PROXY=%s\nexport HTTPS_PROXY=%s\nexport ALL_PROXY=%s\n' "$http" "$http" "$http" \
     | as_root tee /etc/profile.d/99-blackthorn-proxy.sh >/dev/null
+  # sudo's umask is 077, so tee creates root-only files the agent user cannot read: pip then
+  # silently ignores its config and every install times out again. Make them world-readable.
+  as_root chmod 644 /etc/pip.conf /etc/npmrc /etc/apt/apt.conf.d/99blackthorn-proxy \
+    /etc/profile.d/99-blackthorn-proxy.sh
   local home
   for home in /root /home/openhands; do
     [ -d "$home" ] || continue
