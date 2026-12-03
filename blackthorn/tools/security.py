@@ -17,6 +17,7 @@ Design rules
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -182,9 +183,32 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
         request["screenshot"] = f"{SCREENSHOT_DIR}/shot-{time.time_ns()}.png"
     await _upload(ctx, "browse.py")
     payload = base64.b64encode(json.dumps(request).encode()).decode()
-    cmd = f"mkdir -p {SCREENSHOT_DIR} && timeout 330 python3 {REMOTE_BIN}/browse.py {payload}"
-    data = await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 340, "cwd": "."},
-                                   timeout=360.0, idempotent=False)
+    # Run detached and poll. A single request that stays open for the whole browser start is at the
+    # mercy of the transport: one dropped connection lost a completed session and reported
+    # "ReadError" with no page. Short polls also survive a sandbox that pauses mid-call, because
+    # the job keeps running on the computer and the next poll picks its output up.
+    out, rc = "/tmp/bt_browse.out", "/tmp/bt_browse.rc"
+    cmd = (f"mkdir -p {SCREENSHOT_DIR} && rm -f {out} {rc} && "
+           f"nohup bash -c 'timeout 330 python3 {REMOTE_BIN}/browse.py {payload} > {out} 2>&1; "
+           f"echo $? > {rc}' >/dev/null 2>&1 & echo started")
+    await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 30, "cwd": "."},
+                            timeout=90.0, idempotent=False)
+    output = ""
+    for _ in range(170):
+        await asyncio.sleep(2)
+        try:
+            poll = await ctx.computer.call("/computer/exec",
+                                           {"command": f"cat {rc} 2>/dev/null; echo __SEP__; cat {out} 2>/dev/null",
+                                            "timeout_seconds": 30, "cwd": "."},
+                                           timeout=60.0, idempotent=True)
+        except Exception:  # noqa: BLE001 - a dropped poll is not a failed browse
+            continue
+        text = str(poll.get("output") or "")
+        done, _, body = text.partition("__SEP__")
+        output = body
+        if done.strip():
+            break
+    data = {"output": output}
     raw = str(data.get("output") or "").strip().splitlines()
     result = None
     for line in reversed(raw):
