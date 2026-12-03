@@ -342,6 +342,47 @@ EOF
   chmod 644 "$STATE_DIR/proxy.env"
 }
 
+# Package managers do not read HTTP_PROXY from the parent shell: pip, npm, git, apt, curl and
+# wget each keep their own configuration, and an install started from a fresh exec session has
+# none of the layer's variables. With the kill switch up, that made every install the agent
+# attempted fail with a connect timeout. These files put every installer inside the tunnel
+# instead, and ``off`` removes them so an unprotected machine does not inherit a dead proxy.
+write_installer_proxy() {
+  local http="$1"
+  as_root mkdir -p /etc/apt/apt.conf.d
+  printf '[global]\nproxy = %s\n' "$http" | as_root tee /etc/pip.conf >/dev/null
+  printf 'proxy=%s\nhttps-proxy=%s\n' "$http" "$http" | as_root tee /etc/npmrc >/dev/null
+  printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' "$http" "$http" \
+    | as_root tee /etc/apt/apt.conf.d/99blackthorn-proxy >/dev/null
+  as_root git config --system http.proxy "$http" 2>/dev/null || true
+  as_root git config --system https.proxy "$http" 2>/dev/null || true
+  printf 'export HTTP_PROXY=%s\nexport HTTPS_PROXY=%s\nexport ALL_PROXY=%s\n' "$http" "$http" "$http" \
+    | as_root tee /etc/profile.d/99-blackthorn-proxy.sh >/dev/null
+  local home
+  for home in /root /home/openhands; do
+    [ -d "$home" ] || continue
+    as_root mkdir -p "$home/.config/pip"
+    printf '[global]\nproxy = %s\n' "$http" | as_root tee "$home/.config/pip/pip.conf" >/dev/null
+    printf 'proxy=%s\nhttps-proxy=%s\n' "$http" "$http" | as_root tee "$home/.npmrc" >/dev/null
+    printf 'proxy = "%s"\n' "$http" | as_root tee "$home/.curlrc" >/dev/null
+    printf 'use_proxy = on\nhttp_proxy = %s\nhttps_proxy = %s\n' "$http" "$http" \
+      | as_root tee "$home/.wgetrc" >/dev/null
+    chown -R openhands:openhands "$home/.config/pip" "$home/.npmrc" "$home/.curlrc" "$home/.wgetrc" 2>/dev/null || true
+  done
+}
+
+clear_installer_proxy() {
+  as_root rm -f /etc/pip.conf /etc/npmrc /etc/apt/apt.conf.d/99blackthorn-proxy \
+    /etc/profile.d/99-blackthorn-proxy.sh
+  as_root git config --system --unset http.proxy 2>/dev/null || true
+  as_root git config --system --unset https.proxy 2>/dev/null || true
+  local home
+  for home in /root /home/openhands; do
+    [ -d "$home" ] || continue
+    as_root rm -f "$home/.config/pip/pip.conf" "$home/.npmrc" "$home/.curlrc" "$home/.wgetrc"
+  done
+}
+
 # ---------------------------------------------------------------------------- status
 # A process name is not liveness: a killed daemon stays as a zombie and `pgrep` still matches it,
 # which made the report and the watchdog both believe privoxy was serving while nothing listened.
@@ -445,6 +486,7 @@ apply() {
     start_privoxy || log "privoxy did not start"
   fi
   write_proxy_env
+  write_installer_proxy "$( [ "$MODE" = "vpn+tor" ] && echo "http://127.0.0.1:$PRIVOXY_PORT" || echo "http://127.0.0.1:$WP_HTTP_PORT" )"
   if [ "$KILL" = "1" ]; then
     apply_kill || log "kill switch could not be installed"
     dns_on
@@ -497,6 +539,7 @@ set_mode() {
 off() {
   drop_kill
   dns_off
+  clear_installer_proxy
   pkill -f "privacy.sh watch" >/dev/null 2>&1
   pkill -x wireproxy >/dev/null 2>&1
   pkill -x tor >/dev/null 2>&1

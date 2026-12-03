@@ -335,7 +335,7 @@ def _repair_bundle(cache_root: str) -> bool:
             pass
     try:
         proc = _run([sys.executable, "-m", "camoufox", "fetch"], 1800,
-                    env={"XDG_CACHE_HOME": cache_root})
+                    env={**_layer_proxy_env(), "XDG_CACHE_HOME": cache_root})
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0 and _browser_present(cache_root)
@@ -393,6 +393,31 @@ def _browser_present(cache_root: str) -> bool:
     return False
 
 
+def _layer_proxy_env() -> dict:
+    """Proxy variables from the privacy layer, for the bootstrap's own downloads.
+
+    ``pip`` reads ``/etc/pip.conf`` but ``camoufox fetch`` uses urllib, which reads only the
+    environment. Without this, the bundle download is blocked by the kill switch and the browser
+    reports a launch failure instead of installing itself.
+    """
+    env = {}
+    for path in ("/workspace/privacy/proxy.env", os.path.expanduser("~/.config/blackthorn/proxy.env")):
+        try:
+            text = pathlib.Path(path).read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("export "):
+                continue
+            key, _, value = line[7:].partition("=")
+            if key:
+                env[key.strip()] = value.strip()
+        if env:
+            break
+    return env
+
+
 def _run(cmd: list, timeout: int, env: dict | None = None):
     """Run a bootstrap command, capturing output (tests replace this hook)."""
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
@@ -413,7 +438,7 @@ def _ensure_runtime(notes: list) -> None:
     cache_root = _prepare_disk(notes)
     if importlib.util.find_spec("camoufox") is None:
         proc = _run([sys.executable, "-m", "pip", "install", "--no-input",
-                     "--disable-pip-version-check", "camoufox"], 900)
+                     "--disable-pip-version-check", "camoufox"], 900, env=_layer_proxy_env())
         if proc.returncode != 0:
             raise RuntimeError("camoufox package could not be installed: " + (proc.stderr or "")[-200:])
         notes.append("restored Camoufox Python package")
