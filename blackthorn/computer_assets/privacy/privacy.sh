@@ -702,12 +702,16 @@ apply() {
   if [ -x "$(dirname "$SCRIPT")/identity.sh" ]; then
     bash "$(dirname "$SCRIPT")/identity.sh" apply >/dev/null 2>&1 || log "identity scrub incomplete"
   fi
-  # The security policy is applied after the network rules exist, because it verifies them.
+  # The security policy is applied after the network rules exist, because it verifies them. A
+  # policy that cannot be verified is a failed apply: the caller must keep the computer blocked.
+  local policy_ok=1
   if [ -x "$(dirname "$SCRIPT")/policy.sh" ]; then
     bash "$(dirname "$SCRIPT")/policy.sh" apply >/dev/null 2>&1 || log "policy apply incomplete"
+    bash "$(dirname "$SCRIPT")/policy.sh" verify >/dev/null 2>&1 || { policy_ok=0; log "security policy did not verify"; }
   fi
   emit_status
   start_watch
+  [ "$policy_ok" = "1" ] || return 1
   return 0
 }
 
