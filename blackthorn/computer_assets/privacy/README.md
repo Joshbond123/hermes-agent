@@ -4,27 +4,67 @@ This directory is copied into every sandbox at `/workspace/privacy` and re-appli
 
 | file | role |
 | --- | --- |
-| `privacy.sh` | builds the network path: Tor → wireproxy → Proton WireGuard, the nftables kill switch, DNS redirection, `verify`, `rotate` |
+| `privacy.sh` | builds the network path, the nftables kill switch, DNS redirection, `verify`, `probe`, `rotate`, and the fail-closed `quarantine` |
 | `identity.sh` | makes the machine's own identifiers generic for the current boot |
 | `browser.sh` | launches the browser through the layer with WebRTC and persistence removed |
 | `check.sh` | runs every probe and prints PASS/FAIL, exit 0 only when all pass |
 | `katzenpost.sh` | installs and runs the Katzenpost client through Tor (messaging only), and reports what it cannot do |
-| `identity_mask.c` | preloaded object: rewrites `uname(2)` and redirects reads of `/proc/*/cgroup` |
+| `identity_mask.c` | preloaded object: rewrites `uname(2)`, `gethostname(2)` and redirects reads of `/proc/*/cgroup` |
 
 ## Path
+
+The default is `vpn`. A Tor exit is publicly enumerable and many services refuse it by address, so
+the traffic exit is the Proton WireGuard endpoint. Tor still runs, but only as the DNS transport:
+system lookups go to its DNSPort, whose circuits themselves ride WireGuard. Services never see a
+Tor exit, and the sandbox's own address never appears.
+
+```
+agent / curl / browser
+   └─ SOCKS 127.0.0.1:25344 (wireproxy, userspace WireGuard)
+         └─ Proton endpoint 149.22.82.55:51820 → internet
+
+DNS: every :53 query → Tor DNSPort 127.0.0.1:5353
+         └─ Tor Socks5Proxy 127.0.0.1:25344 → Proton → internet
+```
+
+`vpn+tor` is one setting away (panel button, `privacy.sh mode vpn+tor`, or
+`BLACKTHORN_PRIVACY_MODE`). It adds privoxy at 8118 and carries the traffic through Tor on top of
+WireGuard:
 
 ```
 agent / curl / browser
    └─ HTTP 127.0.0.1:8118 (privoxy) ──┐
    └─ SOCKS 127.0.0.1:9050 (tor)  ────┤
-                                      └─ SOCKS 127.0.0.1:25344 (wireproxy, userspace WireGuard)
-                                            └─ Proton endpoint 149.22.82.55:51820 → internet
-DNS: every :53 query is dnat'ed to Tor's DNSPort 127.0.0.1:5353, so lookups ride the same path.
+                                      └─ SOCKS 127.0.0.1:25344 (wireproxy)
+                                            └─ Proton endpoint → Tor network → internet
 ```
 
 The kill switch is `nft` table `inet blackthorn`, output policy `drop`, allowing loopback, replies
 to connections the machine did not open (the OpenHands control plane), and UDP to the WireGuard
 endpoint only. If the tunnel dies, egress stops rather than falling back to the host network.
+
+## Enforcement: the computer is not ready until this passes
+
+`verify` writes a single `passed` verdict, for one boot and one profile, from live probes: direct
+egress blocked, the VPN exit reachable, Tor confirmed in `vpn+tor`, DNS answered from inside the
+tunnel (`resolver.dnscrypt.info` reports a public resolver, not the cluster resolver), IPv6 blocked,
+the kill switch held with the tunnel process killed, and no WebRTC candidate that names a local
+address. It waits for Tor to bootstrap before measuring, and after the kill-switch failover test it
+waits for the replacement tunnel and re-measures DNS; a verdict never describes the tunnel that was
+killed.
+
+The control plane treats that file as the only proof:
+
+- `ready = applied AND live status ok AND a fresh passing verify for the current boot AND the
+  machine's `profile_id` matches the profile this deployment configured`.
+- `OpenHandsComputer.ensure_running` raises `privacy_blocked` and sets `BLOCKED` when `ready` is
+  false; every tool call checks the same flag and refuses.
+- A status file from an earlier boot is stale, not "applied": a resumed container has no processes.
+- The watchdog probes every 120s, re-verifies when the proof expires, and re-applies on failure.
+- When recovery does not produce a pass, `quarantine` removes the resolver and installs the
+  default-deny policy, so the machine has no egress until a later apply and verify succeed.
+- `BLACKTHORN_PRIVACY_REQUIRED=0` is the only way to run a computer without this gate, and it is
+  for a development machine that has no WireGuard profile at all.
 
 ## Identifiers: local versus remote
 
@@ -33,7 +73,10 @@ application reads it and transmits it, which is why the browser is treated as th
 
 | identifier | before | after | who can see it |
 | --- | --- | --- | --- |
-| hostname | `runtime-hspojcqzlyidpbhn-86b9df4c4f-r5c7k` (names cluster + deployment) | `sandbox-<8 hex>`, new each boot | local processes; leaks into some HTTP clients and logs |
+| hostname | `runtime-hspojcqzlyidpbhn-86b9df4c4f-r5c7k` (names cluster + deployment) | `sandbox-<8 hex>`, new each boot, exported to children | local processes; leaks into some HTTP clients and logs |
+| `/proc/sys/kernel/hostname` | the GKE node name (`gke-prod-runtime-sysbox-...`) even after `sethostname()` | bind-mounted over with the rotated name | local processes only |
+| `/etc/hosts` | the pod name and deployment (`runtime-...`) | deployment lines removed; only loopback and the rotated name remain | local processes only |
+| process environment | `OH_*`, `OPENHANDS_*`, `RUNTIME_*`, `KUBERNETES_*`, `AI_AGENT` | unset by `env.scrub` before every agent command | local processes; a command that forwards its environment |
 | `/etc/machine-id` | image-wide constant, identical on every sandbox built from that image | 32 random hex, new each boot | local processes; the classic cross-session correlator |
 | MAC | assigned by the runtime when the sandbox starts | left alone: changing it stopped egress for 60 s and did not recover (measured), so `BT_MAC_RANDOMIZE=1` is opt-in only | local processes and the local L2 segment; never sent to a website |
 | clock / locale | already UTC, `C.UTF-8` | enforced UTC, `C.UTF-8`, exported to children | JS in a browser, HTTP headers |
@@ -41,8 +84,8 @@ application reads it and transmits it, which is why the browser is treated as th
 | DMI serial, board serial, product UUID | empty strings in this runtime | unchanged (nothing to mask) | local only |
 | TPM | absent (`/dev/tpm*` missing) | unchanged | nobody |
 | disk serial | `nvme_card-pd` placeholder, not a real serial | unchanged | local only |
-| public IP | datacentre address | Tor exit in a random country | every server you contact |
-| browser | Chromium 156 with default profile | fixed UA, UTC, en-US, ephemeral profile, proxy-only, WebRTC candidates suppressed | every site you visit |
+| public IP | datacentre address | Proton VPN exit (`vpn`), or a Tor exit (`vpn+tor`) | every server you contact |
+| browser | stock Chromium profile | fixed generic UA with no product name, UTC, en-US, ephemeral profile, proxy-only, WebRTC candidates suppressed | every site you visit |
 
 The two identifiers that a bind mount cannot reach are handled by `identity_mask.c`, which
 `policy.sh` compiles and every agent command preloads through `identity.env`:
@@ -51,6 +94,7 @@ The two identifiers that a bind mount cannot reach are handled by `identity_mask
 | --- | --- | --- |
 | kernel release | `uname(2)` syscall, never a file | returns `6.8.0-generic` / `#1 SMP` |
 | hostname in `utsname` | `uname(2)` | returns `sandbox-<8 hex>` |
+| hostname | `gethostname(2)` syscall | returns `sandbox-<8 hex>` even if the UTS namespace cannot be renamed |
 | container path | `/proc/self/cgroup` (generated per process, cannot be bind-mounted) | reads redirect to a generic `0::/` |
 
 Measured, not assumed: `check.sh` runs the same reads through the shim and reports PASS/FAIL for

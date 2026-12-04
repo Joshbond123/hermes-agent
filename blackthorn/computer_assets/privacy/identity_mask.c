@@ -46,6 +46,25 @@ int uname(struct utsname *buf) {
     return rc;
 }
 
+/* gethostname(2) is a syscall, so a container whose UTS namespace cannot be renamed still reports
+ * the pod name to any program that asks libc instead of reading /proc. Answer with the rotated name. */
+int gethostname(char *name, size_t len) {
+    const char *node = getenv("BT_UNAME_NODENAME");
+    if (node != NULL && node[0] != '\0') {
+        put(name, len, node);
+        return 0;
+    }
+    static int (*real)(char *, size_t) = NULL;
+    if (real == NULL) real = (int (*)(char *, size_t))dlsym(RTLD_NEXT, "gethostname");
+    if (real == NULL) return -1;
+    return real(name, len);
+}
+
+int getdomainname(char *name, size_t len) {
+    put(name, len, "(none)");
+    return 0;
+}
+
 /* A cgroup file names the container. Anything under /proc/ that ends in /cgroup is redirected. */
 static int is_cgroup(const char *path) {
     size_t n;

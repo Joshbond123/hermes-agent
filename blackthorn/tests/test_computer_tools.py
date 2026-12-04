@@ -235,7 +235,7 @@ async def test_adopt_reapplies_privacy_for_an_already_running_sandbox():
 
         async def ensure(self, shell):
             self.calls += 1
-            return {"ok": True, "mode": "vpn+tor"}
+            return {"ok": True, "ready": True, "mode": "vpn+tor"}
 
     class Tools:
         async def ensure(self, shell, boot):
@@ -291,7 +291,7 @@ async def test_adopt_discovers_a_running_sandbox_when_no_id_is_stored():
 
         async def ensure(self, shell):
             self.calls += 1
-            return {"ok": True, "mode": "vpn+tor"}
+            return {"ok": True, "ready": True, "mode": "vpn+tor"}
 
     class Tools:
         async def ensure(self, shell, boot):

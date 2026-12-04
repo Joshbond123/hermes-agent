@@ -44,20 +44,23 @@ ip_via_layer() {
   curl -fsS --connect-timeout 6 -m 20 https://api.ipify.org 2>/dev/null || curl -fsS --connect-timeout 6 -m 20 https://ifconfig.me/ip 2>/dev/null
 }
 ip_direct() {
+  # -q ignores ~/.curlrc (the installer proxy writes one) and --noproxy ignores the environment:
+  # without both this "direct" probe measures the proxy and invents a leak.
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    curl -fsS --connect-timeout 5 -m 12 https://api.ipify.org 2>/dev/null
+    curl -q --noproxy '*' -fsS --connect-timeout 5 -m 12 https://api.ipify.org 2>/dev/null
 }
 ip_v6() {
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    curl -6 -fsS --connect-timeout 5 -m 12 https://api64.ipify.org 2>/dev/null
+    curl -q --noproxy '*' -6 -fsS --connect-timeout 5 -m 12 https://api64.ipify.org 2>/dev/null
 }
 
 # 3. DNS: every :53 is dnat'ed to Tor's DNSPort, so a public resolver must still answer from inside
 dns_state() {
-  local ns answer
+  local ns answer resolver
   ns="$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null)"
   answer="$(getent ahostsv4 example.com | awk '{print $1; exit}')"
-  echo "nameserver=$ns answer=$answer"
+  resolver="$(getent ahostsv4 resolver.dnscrypt.info 2>/dev/null | awk '{print $1; exit}')"
+  echo "nameserver=$ns answer=$answer resolver=${resolver:-none}"
 }
 
 # 4. ask the Tor network what it sees, twice, so rotation is visible
@@ -111,6 +114,12 @@ main() {
 
   dns="$(dns_state)"
   row "DNS path" "$(printf '%s' "$dns" | grep -q 'nameserver=127.0.0.1' && echo PASS || echo FAIL)" "$dns"
+  resolver="$(printf '%s' "$dns" | sed -n 's/.*resolver=\([^ ]*\).*/\1/p')"
+  case "$resolver" in
+    ""|none|10.*|127.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|fe80:*|fc*|fd*|::1) resolver_ok=0 ;;
+    *) resolver_ok=1 ;;
+  esac
+  row "DNS resolver is not the sandbox" "$([ "$resolver_ok" = 1 ] && echo PASS || echo FAIL)" "resolver=${resolver:-none}"
 
   tor="$(tor_state)"
   tor_first="$(printf '%s' "$tor" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
@@ -135,6 +144,26 @@ main() {
   row "exit identifies itself to a website" "$([ -n "$owner_ip" ] && echo PASS || echo FAIL)" \
       "ip=${owner_ip:-none} country=${owner_country:-?} org=${owner_org:-?}"
 
+  # Fingerprint: metadata a local process (or a page with script execution) can read and forward.
+  # None of it is needed for the work, so none of it should name the sandbox or its cluster.
+  local resv envleft ua
+  resv="$(grep -E '^(search|nameserver)' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
+  if printf '%s' "$resv" | grep -Eq 'cluster\.local|google\.internal|nameserver 10\.'; then
+    row "resolver names no cluster" FAIL "resolv.conf=$resv"
+  else
+    row "resolver names no cluster" PASS "resolv.conf=$resv"
+  fi
+  envleft="$(env RUNTIME_ID=x RUNTIME_URL=x AI_AGENT=x OH_X=x OPENHANDS_X=x KUBERNETES_X=x \
+    bash -c '. /workspace/privacy/env.scrub 2>/dev/null; env' 2>/dev/null \
+    | grep -E '^(RUNTIME_ID|RUNTIME_URL|AI_AGENT|OPENHANDS_|OH_|KUBERNETES_)' | cut -d= -f1 | tr '\n' ' ')"
+  row "sandbox env is scrubbed" "$([ -z "$envleft" ] && echo PASS || echo FAIL)" \
+      "$([ -z "$envleft" ] && echo 'no RUNTIME/OH/KUBERNETES variables' || echo "still present: $envleft")"
+  ua="$(bash -c '. /workspace/privacy/env.scrub 2>/dev/null; printf %s "${BT_GENERIC_UA:-}"' 2>/dev/null)"
+  case "$ua" in
+    ""|*Blackthorn*|*OpenHands*|*Camoufox*|*Hermes*) row "outbound user agent names no product" FAIL "${ua:-unset}" ;;
+    *) row "outbound user agent names no product" PASS "$ua" ;;
+  esac
+
   # The machine's own identity. None of it reaches a website unless an application reads it and
   # sends it, but a browser on this machine is exactly such an application, so it is scrubbed.
   local idjson hostname_now mid_now mac_now tz_now v6_now serials tpm_now ice
@@ -148,6 +177,13 @@ main() {
   serials="$(cat /sys/class/dmi/id/product_serial /sys/class/dmi/id/board_serial /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '[:space:]')"
   tpm_now="$(ls /dev/tpm* 2>/dev/null | head -1)"
 
+  hosts_leak="$(grep -E 'runtime-|openhands|gke-|sysbox|hermes' /etc/hosts 2>/dev/null | head -2 | tr '\n' ' ')"
+  row "hosts file names no deployment" "$([ -z "$hosts_leak" ] && echo PASS || echo FAIL)" "${hosts_leak:-clean}"
+  proc_host="$(cat /proc/sys/kernel/hostname 2>/dev/null)"
+  case "$proc_host" in
+    *runtime-*|*gke-*|*sysbox*) row "proc hostname is not the pod name" FAIL "hostname=$proc_host" ;;
+    *) row "proc hostname is not the pod name" PASS "hostname=$proc_host" ;;
+  esac
   case "$hostname_now" in
     runtime-*|*-*-*-*-*) row "hostname is not the pod name" FAIL "hostname=$hostname_now" ;;
     "") row "hostname is not the pod name" FAIL "hostname is empty" ;;
@@ -231,7 +267,7 @@ main() {
   row "disk model and serial masked" "$([ -z "$dsk" ] && echo PASS || echo FAIL)" \
     "$([ -z "$dsk" ] && echo 'volume identifiers unreadable' || echo "still readable: ${dsk:0:40}")"
   meta="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-    timeout 6 curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null)"
+    timeout 6 curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null)"
   case "$meta" in 000|"") row "cloud metadata endpoint unreachable" PASS "no answer from 169.254.169.254" ;;
     *) row "cloud metadata endpoint unreachable" FAIL "answered http $meta" ;; esac
   priv=""

@@ -327,6 +327,17 @@ export default function App() {
       )
     }
     const privacy = computer.privacy
+    if (st === 'BLOCKED' || computer.status?.blocked) {
+      return (
+        <div className="banner bad" data-testid="privacy-blocked-banner" role="status">
+          <span>
+            Privacy protection is not verified, so the computer is blocked and network activity is refused
+            {computer.status?.privacy_reason ? `: ${computer.status.privacy_reason}` : '.'}
+          </span>
+          <button type="button" className="link" onClick={() => setComputerOpen(true)}>Privacy</button>
+        </div>
+      )
+    }
     if (privacy?.configured && privacy.applied && privacy.kill_switch === false) {
       return (
         <div className="banner warn" data-testid="privacy-banner" role="status">

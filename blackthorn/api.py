@@ -89,6 +89,13 @@ def _err(status: int, code: str, message: str, **extra: Any) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message, **extra})
 
 
+def _computer_err(exc: Exception, fallback_code: str) -> HTTPException:
+    """A closed privacy gate is 423 Locked, not a generic 502: it is a policy refusal, not an outage."""
+    if getattr(exc, "code", "") == "privacy_blocked":
+        return _err(423, "privacy_blocked", getattr(exc, "message", str(exc)))
+    return _err(502, fallback_code, f"{type(exc).__name__}: {str(exc)[:200]}")
+
+
 # --------------------------------------------------------------------------- health / version
 @router.api_route("/api/health", methods=["GET", "HEAD"])
 async def health(request: Request) -> Dict[str, Any]:
@@ -533,7 +540,7 @@ async def computer_start(request: Request):
     try:
         return await power.ensure_running()
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "computer_start_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _computer_err(exc, "computer_start_failed") from exc
 
 
 @router.post("/api/computer/stop")
@@ -552,7 +559,7 @@ async def computer_restart(request: Request):
     try:
         return await power.handover(reason="manual")
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "computer_restart_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _computer_err(exc, "computer_restart_failed") from exc
 
 
 @router.get("/api/computer/tools")
@@ -569,7 +576,7 @@ async def computer_tools(request: Request):
             return {"ok": False, "error": "the computer is not attached"}
         return await tools.status(shell)
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "computer_tools_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _computer_err(exc, "computer_tools_failed") from exc
 
 
 @router.post("/api/computer/tools/verify")
@@ -581,7 +588,7 @@ async def computer_tools_verify(request: Request):
     try:
         return await power.ensure_tools()
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "computer_tools_verify_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _computer_err(exc, "computer_tools_verify_failed") from exc
 
 
 @router.post("/api/computer/tools/install")
@@ -598,7 +605,7 @@ async def computer_tools_install(request: Request):
             return {"ok": False, "error": "the computer is not attached"}
         return await tools.ensure(shell, getattr(power, "_boot", ""), force=True)
     except Exception as exc:  # noqa: BLE001
-        raise _err(502, "computer_tools_install_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        raise _computer_err(exc, "computer_tools_install_failed") from exc
 
 
 @router.get("/api/computer/usage")

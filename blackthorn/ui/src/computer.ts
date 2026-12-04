@@ -107,10 +107,10 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
       const result = await api.computer.verify()
       setVerify(result)
       setPrivacy(result)
-      const blocked = (result as { direct_egress?: string }).direct_egress === 'blocked'
-      notify(blocked ? 'info' : 'error', blocked
-        ? 'Leak test finished: no direct route was found.'
-        : 'Leak test finished; one probe did not confirm protection. See the panel.')
+      const passed = result.ok === true || result.passed === true || result.ready === true
+      notify(passed ? 'info' : 'error', passed
+        ? 'Leak test passed: traffic exits through the privacy layer and direct egress is blocked.'
+        : `Leak test did not pass${result.error ? `: ${result.error}` : ''}. The computer stays blocked.`)
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'The leak test could not run.')
     } finally {
@@ -124,7 +124,11 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
     try {
       const next = await api.computer.setMode(mode)
       setPrivacy(next)
-      notify('info', mode === 'vpn+tor' ? 'Traffic now leaves through Proton VPN and then Tor.' : 'Traffic now leaves through Proton VPN.')
+      if (next.ready === false) {
+        notify('error', `Mode changed but privacy did not verify: ${next.error || 'see the panel'}. The computer stays blocked.`)
+      } else {
+        notify('info', mode === 'vpn+tor' ? 'Traffic now leaves through Proton VPN and then Tor.' : 'Traffic now leaves through Proton VPN.')
+      }
       void refresh()
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'The privacy mode could not be changed.')
@@ -148,6 +152,7 @@ const LABEL: Record<string, string> = {
   STARTING: 'Computer starting',
   STOPPING: 'Computer pausing',
   ERROR: 'Computer error',
+  BLOCKED: 'Privacy blocked',
 }
 
 /** "2h 41m" for the idle clock, capped for display. */
@@ -165,6 +170,10 @@ export function summarize(c: ComputerView): { label: string; tone: Tone; detail:
   if (!s) return { label: 'Checking computer', tone: 'idle', detail: 'Asking the server about the sandbox', idle: '' }
   const state = (c.busy === 'start' ? 'STARTING' : c.busy === 'stop' ? 'STOPPING' : s.state) || 'OFF'
   const idle = state === 'ON' && !s.agent_using ? idleText(s.idle_seconds) : ''
+  if (state === 'BLOCKED' || s.blocked) {
+    return { label: LABEL.BLOCKED, tone: 'bad',
+             detail: s.privacy_reason || s.error || 'Privacy is not verified, so the computer is not usable', idle: '' }
+  }
   if (state === 'ERROR') return { label: LABEL.ERROR, tone: 'bad', detail: s.error || 'The sandbox reported an error', idle }
   if (state === 'STARTING' || state === 'STOPPING') {
     return { label: LABEL[state], tone: 'warn', detail: state === 'STARTING' ? 'Starting the sandbox' : 'Pausing safely', idle }

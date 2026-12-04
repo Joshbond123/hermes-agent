@@ -78,14 +78,17 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     oh_key = _env("OPENHANDS_API_KEY")
     privacy = PrivacyManager(
         store=store,
-        mode=(os.environ.get("BLACKTHORN_PRIVACY_MODE") or "vpn+tor").strip(),
+        # vpn is the default: a Proton WireGuard exit is not a Tor exit, so services do not refuse
+        # it by address. vpn+tor is one setting away for stronger anonymity.
+        mode=(os.environ.get("BLACKTHORN_PRIVACY_MODE") or "vpn").strip(),
         kill_switch=(os.environ.get("BLACKTHORN_PRIVACY_KILL_SWITCH") or "1").strip() not in ("0", "false", "no"),
         proton_private_key=_env("PROTON_WG_PRIVATE_KEY", "PROTON_PRIVATE_KEY"),
         proton_peer_public_key=_env("PROTON_WG_PEER_PUBLIC_KEY", "PROTON_PEER_PUBLIC_KEY"),
         proton_endpoint=_env("PROTON_WG_ENDPOINT", "PROTON_ENDPOINT"),
         proton_address=_env("PROTON_WG_ADDRESS", "PROTON_ADDRESS") or "10.2.0.2/32",
         proton_dns=_env("PROTON_WG_DNS", "PROTON_DNS") or "10.2.0.1",
-        exclude_nodes=(os.environ.get("BLACKTHORN_PRIVACY_EXCLUDE_NODES") or "{us}").strip())
+        exclude_nodes=(os.environ.get("BLACKTHORN_PRIVACY_EXCLUDE_NODES") or "{us}").strip(),
+        verify_ttl=int(float(os.environ.get("BLACKTHORN_PRIVACY_VERIFY_TTL_SECONDS") or 1800)))
     checkpoint = None
     drive_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or "").strip()
     drive_repo = (os.environ.get("COMPUTER_DRIVE_REPO") or "").strip()
@@ -328,12 +331,14 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                     interval = 120.0
                 while True:
                     try:
-                        if bt.power.attached:
-                            probe = await bt.power.privacy_probe()
-                            if not probe.get("ok"):
-                                log.warning("privacy layer down (%s); re-applying", probe.get("detail"))
-                                state = await bt.power.reapply_privacy()
-                                log.info("privacy re-applied: %s", state.get("mode") or state.get("error"))
+                        # `linked` (not `attached`) so a BLOCKED machine is still watched: that is
+                        # exactly the state the watchdog exists to get out of.
+                        if getattr(bt.power, "linked", False):
+                            result = await bt.power.privacy_watchdog()
+                            if result.get("recovered"):
+                                log.info("privacy recovered and re-verified")
+                            elif not result.get("ok"):
+                                log.warning("privacy gate is closed: %s", result.get("reason"))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - the loop must outlive any failure

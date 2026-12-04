@@ -62,10 +62,13 @@ class PrivacyManager:
     def __init__(self, *, store: Any = None, mode: str = "vpn+tor", kill_switch: bool = True,
                  proton_private_key: str = "", proton_peer_public_key: str = "", proton_endpoint: str = "",
                  proton_address: str = "10.2.0.2/32", proton_dns: str = "10.2.0.1",
-                 exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR):
+                 exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR, verify_ttl: int = 1800):
         self.store = store
-        self.mode = mode if mode in MODES else "vpn+tor"
+        self.mode = mode if mode in MODES else "vpn"
         self.kill_switch = bool(kill_switch)
+        # A verification older than this no longer counts: the tunnel can die silently and a stale
+        # "passed" must not keep the computer available.
+        self.verify_ttl = max(120, int(verify_ttl))
         self.profile = {
             "BT_PROTON_PRIVATE_KEY": (proton_private_key or "").strip(),
             "BT_PROTON_PEER_PUBLIC_KEY": (proton_peer_public_key or "").strip(),
@@ -88,7 +91,21 @@ class PrivacyManager:
         """What the API may say out loud: never the key, only whether one is set."""
         return {"configured": self.configured, "mode": self.mode, "kill_switch": self.kill_switch,
                 "endpoint": self.profile["BT_PROTON_ENDPOINT"], "profile": "proton-wireguard",
-                "private_key_set": bool(self.profile["BT_PROTON_PRIVATE_KEY"])}
+                "private_key_set": bool(self.profile["BT_PROTON_PRIVATE_KEY"]),
+                "profile_id": self.profile_id()}
+
+    def profile_id(self) -> str:
+        """Fingerprint of the profile this app would apply. No secret is included, only a hash.
+
+        The machine reports the same fingerprint for the profile it is actually running, so a
+        changed endpoint, key, address or mode cannot inherit an old verification.
+        """
+        addr = (self.profile["BT_PROTON_ADDRESS"] or "10.2.0.2/32").split(",")[0].strip()
+        dns = (self.profile["BT_PROTON_DNS"] or "10.2.0.1").split(",")[0].strip()
+        raw = "|".join([self.profile["BT_PROTON_ENDPOINT"].strip(),
+                        self.profile["BT_PROTON_PEER_PUBLIC_KEY"].strip(),
+                        addr, dns, self.mode, "1" if self.kill_switch else "0"])
+        return hashlib.sha256(raw.encode()).hexdigest()
 
     # --------------------------------------------------------------- transport
     @staticmethod
@@ -142,21 +159,80 @@ class PrivacyManager:
             res = await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
             state = await self.policy(shell)
             state["mode"] = "none"
+            state["applied"] = False
+            state["verified"] = False
+            state["ready"] = False
             state["apply"] = {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code")}
             state["error"] = "no Proton WireGuard profile configured; the network layer is not applied"
             self._applied = state
             return state
         res = await self._run(shell, "apply", timeout=420)
+        # Applying is not proving. Run the leak probes and require a passing verdict for *this*
+        # boot before the layer may be reported as ready; a failed probe leaves the computer blocked.
+        verification: Dict[str, Any] = {}
+        try:
+            verification = await self.verify(shell)
+        except Exception as exc:  # noqa: BLE001 - a failed probe is a failed gate, not a crash
+            verification = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
         try:
             state = await self.status(shell)
         except Exception as exc:  # noqa: BLE001 - the apply result is the truth, not the report
             state = {"ok": bool(res["ok"]), "applied": bool(res["ok"]), "mode": self.mode,
                      "report_error": type(exc).__name__}
         state["apply"] = {"ok": res["ok"], "exit_code": res["exit_code"]}
+        state["verify"] = {k: verification.get(k) for k in
+                           ("ok", "passed", "direct_egress", "vpn_exit_ip", "tor_exit_ip", "tor_confirmed",
+                            "dns_resolver_ip", "dns_tunneled", "ipv6_egress", "kill_switch",
+                            "kill_switch_failover", "webrtc", "error")}
+        state["verified"] = bool(verification.get("ok"))
+        state["ready"] = bool(state.get("ready"))
         if not res["ok"]:
             state["error"] = (res.get("error") or res.get("output") or "")[:300]
+        elif not state["ready"]:
+            if verification.get("passed") and not verification.get("same_profile"):
+                state["error"] = ("the privacy proof belongs to a different profile; "
+                                  "the layer must be re-applied")
+            elif not verification.get("ok"):
+                state["error"] = ("the layer applied but the leak probe did not pass on this boot; "
+                                  "the computer stays blocked")
+            else:
+                state["error"] = "the layer is applied but not yet verified"
         self._applied = state
         return state
+
+    async def enforce(self, shell: Any) -> Dict[str, Any]:
+        """The gate the computer must pass before it may be used.
+
+        Returns ``{"ok": bool, "state": <status>, "reason": str}``. It never returns ``ok`` without a
+        fresh, passing probe for this boot; when there is none it makes one recovery attempt
+        (apply + verify) and reports what it measured either way.
+        """
+        try:
+            state = await self.status(shell)
+        except Exception as exc:  # noqa: BLE001 - an unreadable state is a closed gate
+            return {"ok": False, "reason": f"privacy status unreadable: {type(exc).__name__}", "state": {}}
+        if state.get("ready"):
+            return {"ok": True, "reason": "verified", "state": state}
+        reason = state.get("error") or "the privacy layer is not verified"
+        # A live layer whose proof merely expired needs a fresh probe, not a restart of the tunnel.
+        if state.get("applied") and state.get("ok") and not state.get("verified") \
+                and state.get("profile_matches", True):
+            try:
+                verification = await self.verify(shell)
+                state = await self.status(shell)
+                if state.get("ready"):
+                    return {"ok": True, "reason": "re-verified", "state": state}
+                reason = verification.get("error") or reason
+            except Exception as exc:  # noqa: BLE001 - fall through to a full recovery
+                reason = f"{type(exc).__name__}: {str(exc)[:160]}"
+        try:
+            state = await self.ensure(shell)
+        except Exception as exc:  # noqa: BLE001 - recovery failure is still a closed gate
+            return {"ok": False, "reason": f"privacy recovery failed: {type(exc).__name__}: {str(exc)[:160]}",
+                    "state": state}
+        if state.get("ready"):
+            return {"ok": True, "reason": "recovered and verified", "state": state}
+        return {"ok": False, "reason": state.get("error") or reason, "state": state}
 
     async def probe(self, shell: Any) -> Dict[str, Any]:
         """Cheap liveness: the two sockets and the kernel rule, with no network round trip.
@@ -211,18 +287,30 @@ class PrivacyManager:
         """Per-component verdicts, from measurements only. Nothing here is asserted without a source."""
         up = lambda k: str(data.get(k) or "").lower() == "up"  # noqa: E731
         vpn = "VERIFIED" if up("wireproxy") and data.get("exit_ip") else "FAILED"
-        tor = "VERIFIED" if up("tor") and data.get("tor_exit_ip") else "FAILED"
+        role = str(data.get("tor_role") or ("exit" if data.get("mode") == "vpn+tor" else "dns"))
+        if role == "exit":
+            tor = "VERIFIED" if up("tor") and data.get("tor_exit_ip") else "FAILED"
+            tor_detail = f"traffic exit {data.get('tor_exit_ip') or 'n/a'}"
+        else:
+            tor = "ACTIVE" if up("tor") else "FAILED"
+            tor_detail = "DNS transport only; web traffic exits through the VPN"
         bridges = _int(facts.get("bridges"))
-        bridge = ("ACTIVE" if tor == "VERIFIED" else "FAILED") if bridges else "NOT SUPPORTED"
+        bridge = ("ACTIVE" if tor != "FAILED" else "FAILED") if bridges else "NOT SUPPORTED"
         katzen = "ACTIVE" if _int(facts.get("katzenpost")) > 0 else "NOT VERIFIED"
         ipv6 = "BLOCKED" if str(facts.get("ipv6")) == "1" else "FAILED"
         dns = "VERIFIED" if str(data.get("dns") or "").startswith("127.") else "FAILED"
         fw = "VERIFIED" if data.get("kill_switch") is True else "FAILED"
+        verified = bool(data.get("verified"))
+        verification = "VERIFIED" if verified else "NOT VERIFIED"
+        same_profile = bool((data.get("verification") or {}).get("same_profile"))
+        leak_detail = ("a live probe passed on this boot" if verified else
+                       "the verdict belongs to a different profile; re-apply required" if data.get("verification")
+                       and not same_profile else
+                       "no fresh passing probe for this boot; the computer stays blocked")
         return [
             {"name": "Proton VPN", "status": vpn,
              "detail": f"endpoint {data.get('endpoint') or 'n/a'}; exit {data.get('exit_ip') or 'n/a'}"},
-            {"name": "Tor", "status": tor,
-             "detail": f"exit {data.get('tor_exit_ip') or 'n/a'}"},
+            {"name": "Tor", "status": tor, "detail": tor_detail},
             {"name": "Bridges", "status": bridge,
              "detail": f"{bridges} UseBridges line(s)" if bridges else
                        "no bridge lines supplied (BT_TOR_BRIDGES); obfs4 support is present"},
@@ -233,17 +321,61 @@ class PrivacyManager:
             {"name": "DNS", "status": dns, "detail": f"resolver {data.get('dns') or 'n/a'}"},
             {"name": "IPv6", "status": ipv6,
              "detail": "disabled at the kernel" if ipv6 == "BLOCKED" else "not disabled"},
+            {"name": "Leak verification", "status": verification, "detail": leak_detail},
         ]
+
+    async def _boot(self, shell: Any) -> str:
+        """The kernel boot id, so a status file from a previous boot can be told apart."""
+        try:
+            res = await shell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown", timeout=20)
+            return str(res.get("stdout") or "").strip()
+        except Exception:  # noqa: BLE001 - an unreadable boot id must not become a false "active"
+            return ""
+
+    def _verification(self, data: Dict[str, Any], boot: str, profile_sha: str = "",
+                      profile_matches: bool = True) -> Dict[str, Any]:
+        """Is there a *fresh, passing* probe for this boot and this profile? The only source of "verified"."""
+        at = _int(data.get("at"))
+        age = int(time.time()) - at if at else 10 ** 9
+        same_boot = bool(boot) and str(data.get("boot_id") or "") == boot
+        fresh = 0 <= age < self.verify_ttl
+        passed = data.get("passed") is True
+        # A changed endpoint, key or mode invalidates the old verdict even on the same boot.
+        same_profile = (profile_matches and bool(profile_sha)
+                        and str(data.get("profile_sha") or "") == profile_sha)
+        ok = bool(passed and same_boot and fresh and same_profile)
+        return {"ok": ok, "passed": passed, "same_boot": same_boot, "fresh": fresh,
+                "same_profile": same_profile, "age_s": age, "at": at,
+                "boot_id": str(data.get("boot_id") or "")}
 
     async def status(self, shell: Any) -> Dict[str, Any]:
         if shell is None:
             return dict(self._applied)
         data = await self._read_json(shell, "status.json")
         if not data:
-            return {"ok": False, "mode": "none", "applied": False,
+            return {"ok": False, "mode": "none", "applied": False, "verified": False, "ready": False,
                     "error": "the privacy layer has not been applied on this computer yet"}
+        boot = await self._boot(shell)
+        if not boot or str(data.get("boot_id") or "") != boot:
+            # The file describes a container that no longer exists. Reporting it as applied is how a
+            # resumed sandbox looked protected while every process was gone.
+            return {"ok": False, "mode": data.get("mode") or "none", "applied": False, "stale": True,
+                    "verified": False, "ready": False, "profile": self.summary(),
+                    "reported_boot": str(data.get("boot_id") or ""), "boot_id": boot,
+                    "error": "the privacy status is from an earlier boot; the layer must be re-applied"}
+        expected_id = self.profile_id() if self.configured else ""
+        actual_id = str(data.get("profile_id") or "")
+        profile_matches = bool(expected_id) and actual_id == expected_id
+        verification = self._verification(await self._read_json(shell, "verify.json"), boot,
+                                          str(data.get("profile_sha") or ""), profile_matches)
         data["applied"] = True
+        data["boot_id"] = boot
         data["profile"] = self.summary()
+        data["verified"] = verification["ok"]
+        data["verified_at"] = verification["at"] or _int(data.get("verified_at"))
+        data["verification"] = verification
+        data["profile_matches"] = profile_matches
+        data["ready"] = bool(data.get("ok")) and verification["ok"] and profile_matches
         try:
             comps = self._components(data, await self._facts(shell))
         except Exception as exc:  # noqa: BLE001 - a report must never look like a failed apply
@@ -252,7 +384,7 @@ class PrivacyManager:
         data["components"] = comps
         data["findings"] = [f"{c['name']}: {c['status']} - {c['detail']}"
                             for c in comps if c["status"] not in ("VERIFIED", "ACTIVE", "BLOCKED")]
-        data["last_verified"] = data.get("applied_at")
+        data["last_verified"] = verification["at"] or data.get("applied_at")
         return data
 
     async def policy(self, shell: Any, *, apply: bool = False) -> Dict[str, Any]:
@@ -279,14 +411,23 @@ class PrivacyManager:
         return state
 
     async def verify(self, shell: Any) -> Dict[str, Any]:
-        """Run the leak probes inside the sandbox and return what they measured."""
+        """Run the leak probes inside the sandbox and return what they measured.
+
+        ``ok`` is the probe's own verdict, not "a file exists": a report that did not pass is a
+        failed gate, and the caller must keep the computer blocked.
+        """
         if not self.configured:
             return {"ok": False, "error": "no Proton WireGuard profile configured"}
         res = await self._run(shell, "verify", timeout=420)
         data = await self._read_json(shell, "verify.json")
         if not data:
             return {"ok": False, "error": (res.get("error") or res.get("output") or "verify produced no result")[:300]}
-        data["ok"] = True
+        data["ok"] = data.get("passed") is True
+        if not data["ok"]:
+            data["error"] = "the leak probe did not pass: " + ", ".join(
+                f"{k}={v}" for k, v in data.items()
+                if k in ("direct_egress", "vpn_exit_ip", "dns_resolver_ip", "ipv6_egress",
+                         "kill_switch_failover", "webrtc") and v not in (None, "", "blocked", True, "held"))
         return data
 
     async def set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:
@@ -297,11 +438,29 @@ class PrivacyManager:
             return {"ok": False, "mode": mode, "error": "no Proton WireGuard profile configured"}
         await self._ship(shell)
         await self._run(shell, "mode", mode, timeout=420)
-        return await self.status(shell)
+        # A mode change restarts the path, so the old verification no longer describes it.
+        verification = await self.verify(shell)
+        state = await self.status(shell)
+        state["verified"] = bool(verification.get("ok"))
+        state["ready"] = bool(state.get("ready")) and state["verified"]
+        if not state["ready"]:
+            state["error"] = verification.get("error") or "the new mode did not pass verification"
+        return state
 
     async def off(self, shell: Any) -> Dict[str, Any]:
         res = await self._run(shell, "off", timeout=120)
         return {"ok": res["ok"], "stopped": True}
+
+    async def quarantine(self, shell: Any) -> Dict[str, Any]:
+        """Emergency fail-closed: default-deny output and no resolver on the sandbox.
+
+        Used when the gate cannot be restored. It deliberately does not rely on the tunnel: the
+        machine loses all egress except WireGuard packets to the configured endpoint.
+        """
+        if shell is None:
+            return {"ok": False, "error": "not attached"}
+        res = await self._run(shell, "quarantine", timeout=120)
+        return {"ok": res["ok"], "detail": (res.get("output") or "")[:200]}
 
     async def curl_proxy(self, shell: Any) -> str:
         """The proxy arguments a fetch must use so it cannot bypass the layer."""
@@ -331,4 +490,6 @@ class PrivacyManager:
         return ("[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
                 # The uname shim is exported here rather than in proxy.env: it belongs to the identity
                 # policy, not the network path, and a machine without a compiler simply has no file.
-                "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; ")
+                "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; "
+                # Generic HOSTNAME and user agent for every child process (identity.sh writes it).
+                "[ -r /workspace/privacy/env.scrub ] && . /workspace/privacy/env.scrub; ")

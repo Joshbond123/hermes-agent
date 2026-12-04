@@ -59,10 +59,11 @@ def test_components_survive_double_zero_from_grep_and_pgrep():
 def test_status_degrades_instead_of_raising_on_garbage_probe():
     pm = _manager()
     shell = FakeShell({
+        "/proc/sys/kernel/random/boot_id": {"stdout": "boot-1\n", "exit_code": 0},
         "status.json": {"stdout": json.dumps({"ok": True, "mode": "vpn+tor", "kill_switch": True,
                                               "wireproxy": "up", "tor": "up",
                                               "exit_ip": "1.2.3.4", "tor_exit_ip": "5.6.7.8",
-                                              "dns": "127.0.0.1:5353"}), "exit_code": 0},
+                                              "dns": "127.0.0.1:5353", "boot_id": "boot-1"}), "exit_code": 0},
         "disable_ipv6": {"stdout": "ipv6=1\nkatzenpost=0 0\nbridges=0 0\n", "exit_code": 0},
     })
     state = asyncio.run(pm.status(shell))

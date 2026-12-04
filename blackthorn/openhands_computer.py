@@ -59,6 +59,10 @@ MAX_UPLOAD_CHUNK = 32_000
 # PIP_USER + PYTHONUSERBASE puts them in /workspace/.local, which Python adds to sys.path itself.
 PERSIST_PREFIX = ("export PIP_USER=1 PYTHONUSERBASE=/workspace/.local "
                   "PATH=/workspace/.local/bin:$PATH; ")
+# A request the agent makes must not name the product or the sandbox. Kept in sync with the UA that
+# identity.sh exports for shell commands.
+GENERIC_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
 class OpenHandsError(RuntimeError):
@@ -435,6 +439,14 @@ class OpenHandsComputer:
         self._boot = ""                     # boot id the privacy stack was applied to
         self._restored = False
         self._created_at = 0.0
+        # Fail closed: the computer is not "ready" until the privacy layer has passed a live probe
+        # on this boot. Set BLACKTHORN_PRIVACY_REQUIRED=0 only for a development machine that has no
+        # WireGuard profile at all.
+        self._privacy_required = (os.environ.get("BLACKTHORN_PRIVACY_REQUIRED") or "1").strip() not in ("0", "false", "no")
+        self._privacy_ready = not self._privacy_required
+        self._privacy_reason = "not checked yet" if self._privacy_required else "privacy not required by configuration"
+        self._privacy_checked_at = 0.0
+        self._privacy_state: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ state
     def _busy(self) -> bool:
@@ -605,12 +617,12 @@ class OpenHandsComputer:
             self._restored = True
             log.info("checkpoint restore on new sandbox: %s", "ok" if restored.get("ok") else restored.get("error"))
         self._boot = await self._boot_id()
-        if self.privacy is not None:
-            try:
-                state = await self.privacy.ensure(self._shell)
-                log.info("privacy on %s: %s", self._boot[:8], state.get("mode") or state.get("error"))
-            except Exception as exc:  # noqa: BLE001 - privacy must never make the computer unusable
-                log.error("privacy apply failed: %s", type(exc).__name__)
+        # Privacy comes before anything else that touches the network. A failure is recorded and the
+        # caller refuses to mark the computer ready; it is never swallowed into "usable anyway".
+        await self._ensure_privacy_gate()
+        if not self._privacy_ready:
+            log.error("privacy gate closed on %s: %s", self._boot[:8], self._privacy_reason)
+            return
         if self.tools is not None:
             try:
                 # The toolset belongs to the machine, not to the model: re-created here on every
@@ -620,19 +632,82 @@ class OpenHandsComputer:
             except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
                 log.error("tool provisioning failed: %s", type(exc).__name__)
 
+    async def _ensure_privacy_gate(self) -> bool:
+        """Run the privacy gate and record the result. Never returns True without a live pass.
+
+        ``enforce`` re-applies and re-verifies when the state is stale or failing, so this is also
+        the recovery path after a resume, a dropped tunnel or a restart. The computer is set to
+        ``BLOCKED`` while the gate is closed, which every tool call checks.
+        """
+        if not getattr(self, "_privacy_required", True):
+            self._privacy_ready = True
+            self._privacy_reason = "privacy not required by configuration"
+            return True
+        if self.privacy is None or self._shell is None:
+            self._privacy_ready = False
+            self._privacy_reason = "no privacy layer is configured" if self.privacy is None else "not attached"
+            self._privacy_checked_at = time.time()
+            self._state, self._error = "BLOCKED", self._privacy_reason
+            return False
+        try:
+            if hasattr(self.privacy, "enforce"):
+                result = await self.privacy.enforce(self._shell)
+            else:  # a test double or an older manager: only an explicit "ready" counts
+                st = await self.privacy.ensure(self._shell)
+                result = {"ok": (st or {}).get("ready") is True,
+                          "reason": (st or {}).get("error") or "not verified",
+                          "state": st or {}}
+        except Exception as exc:  # noqa: BLE001 - any gate failure is a closed gate
+            result = {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}", "state": {}}
+        self._privacy_ready = bool(result.get("ok"))
+        self._privacy_reason = str(result.get("reason") or ("verified" if self._privacy_ready else "not verified"))
+        self._privacy_state = result.get("state") or {}
+        self._privacy_checked_at = time.time()
+        if self._privacy_ready:
+            if self._state == "BLOCKED":
+                self._state = "ON"
+            self._error = ""
+            log.info("privacy verified on %s (%s)", self._boot[:8], self._privacy_reason)
+        else:
+            self._state, self._error = "BLOCKED", self._privacy_reason
+            log.warning("privacy gate closed on %s: %s", self._boot[:8], self._privacy_reason)
+            # Fail closed on the machine itself, not only in this process: with no passing proof,
+            # drop egress and remove the resolver until a later apply and verify succeed.
+            try:
+                await self.privacy.quarantine(self._shell)
+            except Exception as exc:  # noqa: BLE001 - quarantine is best effort; the block still holds
+                log.warning("privacy quarantine failed: %s", type(exc).__name__)
+        return self._privacy_ready
+
     async def ensure_running(self, *, timeout: float = START_TIMEOUT_S) -> Dict[str, Any]:
-        """Attach to the sandbox, resuming or creating it, and wait until its agent answers."""
+        """Attach to the sandbox and wait until its agent answers *and* privacy is verified."""
         self.note_activity("ensure_running")
         async with self._lock:
             if self._state == "ON" and self._shell is not None:
+                if not self._privacy_ready:
+                    # The gate was closed while the machine stayed attached: do not hand it back
+                    # until it passes again.
+                    await self._ensure_privacy_gate()
+                    if not self._privacy_ready:
+                        self._state, self._error = "BLOCKED", self._privacy_reason
+                        raise OpenHandsError("privacy_blocked",
+                                             f"The computer is blocked until privacy is verified: {self._privacy_reason}")
                 # An attach that was already up (a redeploy, a resumed pod) still owes the browser
                 # its warm-up: the marker check is one cheap command and skips it when warm.
                 await self.provision_browser()
-                return {"ok": True, "sandbox": self._sandbox_id, "state": "ON", "reused": True}
+                return {"ok": True, "sandbox": self._sandbox_id, "state": "ON", "reused": True,
+                        "privacy_ready": True, "privacy_verified": self._privacy_ready}
             self._state = "STARTING"
             rec = await self._resolve(timeout)
             await self._attach(rec, timeout)
             await self._after_start()
+            if not self._privacy_ready:
+                # The machine is running but must not be handed to the agent until the layer passes.
+                self._state = "BLOCKED"
+                self._error = self._privacy_reason
+                await self._save_state()
+                raise OpenHandsError("privacy_blocked",
+                                     f"The computer is blocked until privacy is verified: {self._privacy_reason}")
             # A boot that outlasts the idle window (a fresh sandbox, a slow image) must not be
             # paused the moment it becomes usable: the clock starts when the machine is ready.
             self.note_activity("ready")
@@ -641,7 +716,8 @@ class OpenHandsComputer:
             await self.ledger.open_interval(self._sandbox_id)
             await self._save_state()
             return {"ok": True, "sandbox": self._sandbox_id, "state": "ON",
-                    "url": self._agent_url(rec), "created": bool(self._created_at)}
+                    "url": self._agent_url(rec), "created": bool(self._created_at),
+                    "privacy_ready": True, "privacy_verified": True}
 
     async def provision_browser(self) -> Dict[str, Any]:
         """Warm the browser before anyone asks for it.
@@ -673,16 +749,61 @@ class OpenHandsComputer:
     def attached(self) -> bool:
         return self._state == "ON" and self._shell is not None
 
+    @property
+    def linked(self) -> bool:
+        """The agent server is reachable, even if the privacy gate currently blocks its use."""
+        return self._shell is not None
+
     async def reapply_privacy(self) -> Dict[str, Any]:
         if self.privacy is None or self._shell is None:
             return {"ok": False, "error": "not attached"}
-        return await self.privacy.ensure(self._shell)
+        ok = await self._ensure_privacy_gate()
+        return {**self._privacy_state, "ok": ok, "ready": self._privacy_ready,
+                "error": None if ok else self._privacy_reason}
 
     async def privacy_probe(self) -> Dict[str, Any]:
         """Is the privacy layer still up on an attached machine? Cheap enough to poll often."""
         if self.privacy is None or self._shell is None:
             return {"ok": False, "detail": "not attached"}
         return await self.privacy.probe(self._shell)
+
+    async def privacy_watchdog(self) -> Dict[str, Any]:
+        """Continuous enforcement: probe often, re-verify when the proof expires, recover if it can.
+
+        A failing probe closes the gate immediately (``BLOCKED``), so the next tool call is refused
+        even before the re-apply finishes. A successful recovery reopens it. Nothing here reports
+        "verified" without a fresh passing probe.
+        """
+        if not self._privacy_required:
+            return {"ok": True, "reason": "privacy not required by configuration"}
+        if self.privacy is None or self._shell is None:
+            return {"ok": False, "reason": "not attached"}
+        probe = await self.privacy.probe(self._shell)
+        if not probe.get("ok"):
+            log.warning("privacy probe failed (%s); closing the gate and re-applying", probe.get("detail"))
+            self._privacy_ready = False
+            self._privacy_reason = str(probe.get("detail") or "probe failed")
+            self._privacy_checked_at = time.time()
+            if self._state == "ON":
+                self._state, self._error = "BLOCKED", self._privacy_reason
+            ok = await self._ensure_privacy_gate()
+            return {"ok": ok, "reason": self._privacy_reason, "recovered": ok,
+                    "detail": probe.get("detail")}
+        try:
+            state = await self.privacy.status(self._shell)
+        except Exception as exc:  # noqa: BLE001 - an unreadable state closes the gate
+            state = {"ready": False, "error": f"{type(exc).__name__}"}
+        self._privacy_state = state
+        if state.get("ready"):
+            self._privacy_ready = True
+            self._privacy_reason = "verified"
+            self._privacy_checked_at = time.time()
+            if self._state == "BLOCKED":
+                self._state, self._error = "ON", ""
+            return {"ok": True, "reason": "verified"}
+        log.warning("privacy verification is not current (%s); re-verifying", state.get("error"))
+        ok = await self._ensure_privacy_gate()
+        return {"ok": ok, "reason": self._privacy_reason}
 
     async def adopt(self, *, throttle_s: float = 60.0) -> Dict[str, Any]:
         """Take responsibility for a sandbox a previous process started (a redeploy forgets it)."""
@@ -722,26 +843,23 @@ class OpenHandsComputer:
             return {"ok": False, "adopted": False, "reason": "attach_failed", "detail": exc.message}
         # An adopt follows an application restart, and the sandbox may have been resumed from a
         # paused container in the meantime: the privacy processes are gone even though the files
-        # that describe them are still on disk. Re-applying is idempotent and is what makes the
-        # infrastructure independent of the API key, the model and the session that created it.
-        if self.privacy is not None and self._shell is not None:
-            try:
-                state = await self.privacy.ensure(self._shell)
-                log.info("privacy on adopt: %s", state.get("mode") or state.get("error"))
-            except Exception as exc:  # noqa: BLE001 - privacy must never block the attach
-                log.error("privacy apply on adopt failed: %s", type(exc).__name__)
+        # that describe them are still on disk. The gate re-applies and re-verifies; if it cannot,
+        # the computer is BLOCKED rather than quietly left unprotected.
+        self._boot = self._boot or await self._boot_id()
+        await self._ensure_privacy_gate()
         # A redeploy cannot know when the previous process last saw work; start the idle clock now so
         # an abandoned machine is still stopped after the full window instead of never.
-        if self.tools is not None and self._shell is not None:
+        if self._privacy_ready and self.tools is not None and self._shell is not None:
             try:
-                await self.tools.ensure(self._shell, await self._boot_id())
+                await self.tools.ensure(self._shell, self._boot)
             except Exception as exc:  # noqa: BLE001
                 log.error("tool provisioning on adopt failed: %s", type(exc).__name__)
         self.note_activity("adopt")
         await self.ledger.open_interval(sid)
         await self._save_state()
-        log.info("adopted running sandbox %s", sid)
-        return {"ok": True, "adopted": True, "sandbox": sid}
+        log.info("adopted running sandbox %s (privacy %s)", sid, "verified" if self._privacy_ready else "BLOCKED")
+        return {"ok": True, "adopted": True, "sandbox": sid,
+                "privacy_ready": self._privacy_ready, "privacy_reason": self._privacy_reason}
 
     # ------------------------------------------------------------- computer API
     async def call(self, path: str, payload: Optional[Dict[str, Any]] = None, *, method: str = "POST",
@@ -750,8 +868,16 @@ class OpenHandsComputer:
         self.note_activity(f"tool:{path}")
         self._inflight += 1
         try:
-            if self._state != "ON" or self._shell is None:
-                await self.ensure_running()
+            if self._state != "ON" or self._shell is None or not self._privacy_ready:
+                # A closed gate is not a reason to fail permanently: try to recover once (re-apply
+                # and re-verify), and only then refuse the call.
+                if self._shell is not None and not self._privacy_ready:
+                    await self._ensure_privacy_gate()
+                if self._state != "ON" or self._shell is None:
+                    await self.ensure_running()
+                if not self._privacy_ready:
+                    raise OpenHandsError("privacy_blocked",
+                                         f"The computer is blocked until privacy is verified: {self._privacy_reason}")
             try:
                 return await self._dispatch(path, payload, timeout)
             except OpenHandsError as exc:
@@ -815,13 +941,17 @@ class OpenHandsComputer:
             if not url.lower().startswith(("http://", "https://")):
                 return {"ok": False, "error": "url must start with http:// or https://"}
             proxy = await self._proxy_env()
+            # -q ignores ~/.curlrc (which carries the installer proxy) and the UA is a plain browser
+            # string: a fetch must not announce "Blackthorn" to the site it contacts.
             res = await shell.exec(
-                f"curl -sSL --max-time 60 --compressed -A 'Mozilla/5.0 (X11; Linux x86_64) Blackthorn' "
+                f"curl -q -sSL --max-time 60 --compressed -A {shlex_quote(GENERIC_UA)} "
                 f"{proxy} {shlex_quote(url)} | head -c 400000", timeout=120)
             return {"ok": res.get("exit_code") == 0, "text": str(res.get("stdout") or ""),
                     "error": "" if res.get("exit_code") == 0 else str(res.get("output"))[:200]}
         if path == "/computer/info":
+            prefix = PrivacyManager.env_prefix() if self.privacy is not None else ""
             res = await shell.exec(
+                f"{prefix}"
                 "echo HOST=$(hostname); echo PLATFORM=$(uname -srm); echo PYTHON=$(python3 -V 2>&1); "
                 "echo DISK=$(df -h /workspace 2>/dev/null | tail -1); echo GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1); "
                 "echo KERNEL_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)", timeout=60)
@@ -887,13 +1017,18 @@ class OpenHandsComputer:
                 raise
             await self.ledger.close_interval()
             self._state, self._shell, self._boot = "OFF", None, ""
+            # The processes are gone with the container; nothing may be reported as verified until a
+            # resumed machine has passed a fresh probe.
+            self._privacy_ready = not self._privacy_required
+            self._privacy_reason = "computer is off; privacy is re-verified on the next attach"
+            self._privacy_state = {}
             await self._save_state()
             log.info("sandbox paused (%s)", reason)
             return {"ok": True, "stopped": True, "reason": reason, "sandbox": sid}
 
     async def maybe_stop(self) -> Dict[str, Any]:
         """Stop only when the agent is genuinely idle: three hours of no work, no run, no call."""
-        if self._state not in ("ON", "ERROR"):
+        if self._state not in ("ON", "ERROR", "BLOCKED"):
             return {"ok": True, "stopped": False, "reason": "already_off"}
         if self._busy():
             return {"ok": True, "stopped": False, "reason": "busy"}
@@ -937,6 +1072,12 @@ class OpenHandsComputer:
                 "workspace": self.workspace, "provider": "OpenHands sandbox",
                 "agent_server": self._agent_url(self._sandbox) if self._sandbox else "",
                 "boot": self._boot,
+                "privacy_required": self._privacy_required,
+                "privacy_ready": bool(self._privacy_ready),
+                "privacy_verified": bool(self._privacy_ready),
+                "privacy_reason": self._privacy_reason,
+                "privacy_checked_at": int(self._privacy_checked_at),
+                "blocked": self._state == "BLOCKED",
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
                                "last": (self.checkpoint.last if self.checkpoint else {})}}
 
@@ -972,29 +1113,65 @@ class OpenHandsComputer:
         return await self.tools.ensure(self._shell, self._boot, force=True)
 
     # ------------------------------------------------------------------ privacy
+    async def _attach_for_control(self) -> None:
+        """Attach for a privacy/policy action even when the gate is closed.
+
+        The control plane must be able to inspect and repair a blocked computer; ``ensure_running``
+        intentionally raises when privacy fails, so a blocked-but-attached machine is used as-is.
+        """
+        if self._shell is not None:
+            return
+        try:
+            await self.ensure_running()
+        except OpenHandsError as exc:
+            if exc.code != "privacy_blocked" or self._shell is None:
+                raise
+
+    def _record_privacy(self, state: Dict[str, Any], fallback_reason: str = "") -> None:
+        self._privacy_state = state or {}
+        self._privacy_ready = bool((state or {}).get("ready"))
+        self._privacy_checked_at = time.time()
+        if self._privacy_ready:
+            self._privacy_reason = "verified"
+            self._state, self._error = "ON", ""
+        else:
+            self._privacy_reason = str((state or {}).get("error") or fallback_reason or "not verified")
+            if self._state in ("ON", "BLOCKED"):
+                self._state, self._error = "BLOCKED", self._privacy_reason
+
     async def privacy_status(self) -> Dict[str, Any]:
         """What the privacy layer reports for this computer right now."""
         if self.privacy is None:
-            return {"configured": False, "applied": False, "error": "no privacy layer is configured"}
+            return {"configured": False, "applied": False, "verified": False, "ready": False,
+                    "privacy_required": self._privacy_required, "error": "no privacy layer is configured"}
         if self._shell is None:
-            return {**self.privacy.summary(), "applied": False, "state": "computer_off"}
-        return await self.privacy.status(self._shell)
+            return {**self.privacy.summary(), "applied": False, "verified": False, "ready": False,
+                    "privacy_required": self._privacy_required, "state": "computer_off",
+                    "privacy_reason": self._privacy_reason}
+        state = await self.privacy.status(self._shell)
+        state["privacy_required"] = self._privacy_required
+        state["privacy_ready"] = bool(self._privacy_ready)
+        state["blocked"] = self._privacy_required and not self._privacy_ready
+        return state
 
     async def privacy_verify(self) -> Dict[str, Any]:
-        """Run the leak probes on the computer (starts it first if it is paused)."""
+        """Run the leak probes on the computer (attaches if paused, works while blocked)."""
         if self.privacy is None:
             return {"ok": False, "error": "no privacy layer is configured"}
-        if self._state != "ON" or self._shell is None:
-            await self.ensure_running()
+        await self._attach_for_control()
         self.note_activity("privacy_verify")
-        return await self.privacy.verify(self._shell)
+        result = await self.privacy.verify(self._shell)
+        state = await self.privacy.status(self._shell)
+        self._record_privacy(state, str(result.get("error") or ""))
+        result["ready"] = self._privacy_ready
+        result["privacy_state"] = state
+        return result
 
     async def policy(self, *, apply: bool = False) -> Dict[str, Any]:
-        """The sandbox security policy for this computer (starts it if it is paused)."""
+        """The sandbox security policy for this computer (attaches if paused, works while blocked)."""
         if self.privacy is None:
             return {"ok": False, "error": "no privacy layer is configured"}
-        if self._state != "ON" or self._shell is None:
-            await self.ensure_running()
+        await self._attach_for_control()
         self.note_activity("policy_apply" if apply else "policy_check")
         return await self.privacy.policy(self._shell, apply=apply)
 
@@ -1002,10 +1179,12 @@ class OpenHandsComputer:
         """Switch between ``vpn`` and ``vpn+tor`` and re-apply on the computer."""
         if self.privacy is None:
             raise OpenHandsError("privacy_unconfigured", "no privacy layer is configured")
-        if self._state != "ON" or self._shell is None:
-            await self.ensure_running()
+        await self._attach_for_control()
         self.note_activity("privacy_mode")
-        return await self.privacy.set_mode(self._shell, mode)
+        result = await self.privacy.set_mode(self._shell, mode)
+        self._record_privacy(result, str(result.get("error") or "the new mode did not verify"))
+        result["privacy_ready"] = self._privacy_ready
+        return result
 
 def shlex_quote(value: Any) -> str:
     import shlex

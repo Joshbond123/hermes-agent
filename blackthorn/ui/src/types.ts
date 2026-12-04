@@ -66,13 +66,30 @@ export interface Session {
   model?: string
 }
 
-export type ComputerState = 'ON' | 'OFF' | 'STARTING' | 'STOPPING' | 'ERROR'
+export type ComputerState = 'ON' | 'OFF' | 'STARTING' | 'STOPPING' | 'ERROR' | 'BLOCKED'
 
 /** What the privacy layer reports for the computer (measured inside the sandbox). */
+export interface PrivacyComponent {
+  name: string
+  status: string
+  detail: string
+}
+
+export interface PrivacyVerification {
+  ok?: boolean
+  passed?: boolean
+  same_boot?: boolean
+  fresh?: boolean
+  age_s?: number
+  at?: number
+  boot_id?: string
+}
+
 export interface PrivacyStatus {
   configured?: boolean
   applied?: boolean
   mode?: 'vpn' | 'vpn+tor' | 'none'
+  tor_role?: 'exit' | 'dns'
   kill_switch?: boolean
   wireproxy?: 'up' | 'down'
   tor?: 'up' | 'down'
@@ -83,6 +100,30 @@ export interface PrivacyStatus {
   boot_id?: string
   endpoint?: string
   applied_at?: number
+  /** a fresh, passing leak probe exists for this boot; the only source of "active" */
+  verified?: boolean
+  /** applied AND verified AND liveness ok; the computer is usable only when true */
+  ready?: boolean
+  /** the leak probe's own verdict, as returned by /api/computer/privacy/verify */
+  ok?: boolean
+  passed?: boolean
+  direct_egress?: string
+  vpn_exit_ip?: string
+  tor_confirmed?: boolean
+  dns_resolver_ip?: string
+  dns_tunneled?: boolean
+  ipv6_egress?: string
+  kill_switch_failover?: string
+  webrtc?: string
+  at?: number
+  verification?: PrivacyVerification
+  components?: PrivacyComponent[]
+  findings?: string[]
+  privacy_required?: boolean
+  privacy_ready?: boolean
+  blocked?: boolean
+  stale?: boolean
+  last_verified?: number
   error?: string
   profile?: { configured: boolean; mode: string; kill_switch: boolean; endpoint: string; private_key_set: boolean }
 }
@@ -104,6 +145,12 @@ export interface ComputerStatus {
   agent_server?: string
   boot?: string
   privacy?: PrivacyStatus
+  privacy_required?: boolean
+  privacy_ready?: boolean
+  privacy_verified?: boolean
+  privacy_reason?: string
+  privacy_checked_at?: number
+  blocked?: boolean
   checkpoint?: { enabled?: boolean; last?: { ok?: boolean; at?: number; bytes?: number } }
 }
 
