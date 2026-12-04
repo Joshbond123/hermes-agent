@@ -98,7 +98,10 @@ apply_os() {
 # the pod/cluster name stays readable there. A bind mount hides it from every process in the sandbox.
 apply_names() {
   local name fake masked=0
-  name="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  # The live hostname is the value a reader actually sees, so mask /proc with that. Falling back to
+  # identity.json keeps the mask correct when hostname(1) itself is unavailable.
+  name="$(hostname 2>/dev/null | head -1)"
+  [ -n "$name" ] || name="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
   [ -n "$name" ] || name="${BT_UNAME_NODENAME:-sandbox}"
   fake="$STATE_DIR/hostname.masked"
   printf '%s\n' "$name" > "$fake" 2>/dev/null && chmod 644 "$fake" 2>/dev/null

@@ -185,7 +185,9 @@ class PrivacyManager:
                             "dns_resolver_ip", "dns_tunneled", "ipv6_egress", "kill_switch",
                             "kill_switch_failover", "webrtc", "error")}
         state["verified"] = bool(verification.get("ok"))
-        state["ready"] = bool(state.get("ready"))
+        # A stale status.json must not outvote this apply or this probe: ready means the apply
+        # succeeded, the leak probe passed, and the machine still matches its security policy.
+        state["ready"] = bool(state.get("ready")) and bool(res.get("ok")) and bool(verification.get("ok"))
         if not res["ok"]:
             state["error"] = (res.get("error") or res.get("output") or "")[:300]
         elif not state["ready"]:
@@ -212,8 +214,18 @@ class PrivacyManager:
         except Exception as exc:  # noqa: BLE001 - an unreadable state is a closed gate
             return {"ok": False, "reason": f"privacy status unreadable: {type(exc).__name__}", "state": {}}
         if state.get("ready"):
-            return {"ok": True, "reason": "verified", "state": state}
-        reason = state.get("error") or "the privacy layer is not verified"
+            # A status file can say ready after a later policy change; check the live policy before
+            # honouring it, and fall through to recovery when it has drifted.
+            try:
+                policy_state = await self.policy(shell)
+            except Exception as exc:  # noqa: BLE001 - an unreadable policy is a closed gate
+                policy_state = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            if policy_state.get("ok"):
+                return {"ok": True, "reason": "verified", "state": state}
+            state["ready"] = False
+            reason = "security policy drift: " + str(policy_state.get("drift") or policy_state.get("error") or "verify failed")
+        else:
+            reason = state.get("error") or "the privacy layer is not verified"
         # A live layer whose proof merely expired needs a fresh probe, not a restart of the tunnel.
         if state.get("applied") and state.get("ok") and not state.get("verified") \
                 and state.get("profile_matches", True):
@@ -428,6 +440,17 @@ class PrivacyManager:
                 f"{k}={v}" for k, v in data.items()
                 if k in ("direct_egress", "vpn_exit_ip", "dns_resolver_ip", "ipv6_egress",
                          "kill_switch_failover", "webrtc") and v not in (None, "", "blocked", True, "held"))
+        # Network isolation is necessary but not sufficient: a leaked /proc hostname or a removed
+        # syscall shim is also a failed gate, even though it does not change the exit IP.
+        try:
+            policy_state = await self.policy(shell)
+        except Exception as exc:  # noqa: BLE001 - an unreadable policy is a failed gate
+            policy_state = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        data["policy"] = policy_state
+        if data["ok"] and not policy_state.get("ok"):
+            drift = policy_state.get("drift") or policy_state.get("error") or "policy verify failed"
+            data["ok"] = False
+            data["error"] = f"security policy drift: {drift}"
         return data
 
     async def set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:
