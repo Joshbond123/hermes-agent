@@ -94,6 +94,24 @@ apply_os() {
   echo "masked=$masked"
 }
 
+# gVisor keeps /proc/sys/kernel/hostname pointing at the node even after sethostname() succeeds, so
+# the pod/cluster name stays readable there. A bind mount hides it from every process in the sandbox.
+apply_names() {
+  local name fake masked=0
+  name="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  [ -n "$name" ] || name="${BT_UNAME_NODENAME:-sandbox}"
+  fake="$STATE_DIR/hostname.masked"
+  printf '%s\n' "$name" > "$fake" 2>/dev/null && chmod 644 "$fake" 2>/dev/null
+  mask_file "$fake" /proc/sys/kernel/hostname && masked=$((masked + 1))
+  printf '(none)\n' > "$STATE_DIR/domain.masked" 2>/dev/null && chmod 644 "$STATE_DIR/domain.masked" 2>/dev/null
+  mask_file "$STATE_DIR/domain.masked" /proc/sys/kernel/domainname && masked=$((masked + 1))
+  echo "masked=$masked name=$name"
+}
+
+names_state() {
+  echo "proc_hostname=$(cat /proc/sys/kernel/hostname 2>/dev/null) domain=$(cat /proc/sys/kernel/domainname 2>/dev/null)"
+}
+
 os_state() {
   local file cpu
   file="$(head -1 /proc/version 2>/dev/null)"
@@ -266,6 +284,7 @@ apply() {
   local dmi os stack tls ssh net uname disk digest
   apply_dmi >/dev/null
   apply_os >/dev/null
+  apply_names >/dev/null
   apply_shim >/dev/null
   apply_disk >/dev/null
   apply_stack >/dev/null
@@ -273,7 +292,7 @@ apply() {
   apply_ssh >/dev/null
   apply_mac >/dev/null
   apply_hosts >/dev/null
-  dmi="$(dmi_state)"; os="$(os_state)"; stack="$(stack_state)"; tls="$(tls_state)"
+  dmi="$(dmi_state)"; os="$(os_state) $(names_state)"; stack="$(stack_state)"; tls="$(tls_state)"
   ssh="$(ssh_state)"; net="$(net_state)"
   uname="$(shim_state)"; disk="$(disk_state)"
   digest="$(digest_of "$dmi" "$os" "$stack" "$tls" "$ssh" "$net" "$uname" "$disk")"
@@ -306,7 +325,7 @@ EOF
 verify() {
   local dmi os stack tls ssh net uname disk digest recorded drift=()
   dmi="$(dmi_state)"
-  os="$(os_state)"
+  os="$(os_state) $(names_state)"
   stack="$(stack_state)"
   tls="$(tls_state)"
   ssh="$(ssh_state)"
@@ -316,6 +335,8 @@ verify() {
   recorded="$(sed -n 's/.*"digest": *"\([^"]*\)".*/\1/p' "$STATE" 2>/dev/null)"
   case "$dmi" in exposed:*) drift+=("host_identifiers");; esac
   case "$os" in *proc_version=generic*) ;; *) drift+=("os_fingerprint");; esac
+  want_host="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  case "$os" in *"proc_hostname=$want_host"*) ;; *) drift+=("proc_hostname");; esac
   case "$stack" in *timestamps=0*) ;; *) drift+=("tcp_stack");; esac
   case "$tls" in *TLSv1.2*) ;; *) drift+=("tls_floor");; esac
   case "$net" in *metadata=drop*private=drop*) ;; *) drift+=("network_isolation");; esac

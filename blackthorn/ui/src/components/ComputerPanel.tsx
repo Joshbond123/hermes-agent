@@ -3,7 +3,7 @@ import type { PrivacyStatus } from '../types'
 import { Popover } from './Menu'
 
 const STATE_TEXT: Record<string, string> = {
-  ON: 'On', OFF: 'Off', STARTING: 'Starting', STOPPING: 'Pausing', ERROR: 'Error',
+  ON: 'On', OFF: 'Off', STARTING: 'Starting', STOPPING: 'Pausing', ERROR: 'Error', BLOCKED: 'Blocked',
 }
 
 /** Header button: state dot, what the computer is doing, and how long it has been idle. */
@@ -47,33 +47,61 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
   if (!privacy.configured) {
     return (
       <p className="muted small" data-testid="privacy-state">
-        No WireGuard profile is configured on this server, so the privacy layer is not active.
+        No WireGuard profile is configured on this server, so the privacy layer is not active and the
+        computer is blocked.
+      </p>
+    )
+  }
+  if (privacy.stale) {
+    return (
+      <p className="muted small" data-testid="privacy-state">
+        {privacy.error || 'The saved privacy status is from an earlier boot. It is re-applied and re-verified on the next start.'}
       </p>
     )
   }
   if (!privacy.applied) {
     return (
       <p className="muted small" data-testid="privacy-state">
-        {privacy.error || 'The privacy layer is not applied on this computer yet; it is applied when the computer starts.'}
+        {privacy.error || 'The privacy layer is not applied on this computer yet; it is applied before the computer becomes usable.'}
       </p>
     )
   }
   const tor = privacy.mode === 'vpn+tor'
-  const healthy = privacy.kill_switch && privacy.wireproxy === 'up' && (!tor || privacy.tor === 'up')
+  const verified = privacy.verified === true
+  const ready = privacy.ready === true
+  const label = ready
+    ? (tor ? 'VPN + Tor verified' : 'VPN verified')
+    : verified ? 'Layer down — re-verifying' : 'Not verified — computer blocked'
+  const age = privacy.verification?.age_s
   return (
     <>
-      <div className={`cs-pill tone-${healthy ? 'ok' : 'bad'}`} data-testid="privacy-state">
-        {healthy ? (tor ? 'VPN + Tor active' : 'VPN active') : 'Privacy degraded'}
-      </div>
+      <div className={`cs-pill tone-${ready ? 'ok' : 'bad'}`} data-testid="privacy-state">{label}</div>
+      {!ready && (
+        <p className="cs-note" data-testid="privacy-blocked">
+          {privacy.error || 'The computer stays blocked until a live leak probe passes on this boot.'}
+        </p>
+      )}
       <div className="cs-grid">
         <div><div className="cs-kv-label">Exit (VPN)</div><div className="cs-kv-value" data-testid="privacy-vpn-ip">{privacy.exit_ip || '—'}</div></div>
-        <div><div className="cs-kv-label">Exit (Tor)</div><div className="cs-kv-value" data-testid="privacy-tor-ip">{privacy.tor_exit_ip || '—'}</div></div>
+        {tor && <div><div className="cs-kv-label">Exit (Tor)</div><div className="cs-kv-value" data-testid="privacy-tor-ip">{privacy.tor_exit_ip || '—'}</div></div>}
         <div><div className="cs-kv-label">DNS</div><div className="cs-kv-value">{privacy.dns || '—'}</div></div>
         <div><div className="cs-kv-label">Kill switch</div><div className="cs-kv-value">{privacy.kill_switch ? 'on' : 'off'}</div></div>
       </div>
       <Row label="WireGuard" value={privacy.wireproxy === 'up' ? 'connected' : 'down'} />
-      <Row label="Tor" value={privacy.tor === 'up' ? 'bootstrapped' : 'down'} />
+      <Row label="Tor" value={privacy.tor === 'up'
+        ? (tor ? 'bootstrapped (traffic exit)' : 'bootstrapped (DNS transport)')
+        : 'down'} />
+      <Row label="Verified" value={verified
+        ? `yes${typeof age === 'number' ? ` · ${Math.max(0, Math.round(age))}s ago` : ''}`
+        : 'no — blocked until a probe passes'} />
       <Row label="Endpoint" value={privacy.endpoint || '—'} />
+      {privacy.components && privacy.components.length > 0 && (
+        <div data-testid="privacy-components">
+          {privacy.components.map((c) => (
+            <Row key={c.name} label={c.name} value={`${c.status} — ${c.detail}`} />
+          ))}
+        </div>
+      )}
       <div className="cs-actions">
         <button type="button" className="btn" onClick={onVerify} disabled={busy !== null} data-testid="privacy-verify">
           {busy === 'verify' ? 'Testing…' : 'Run leak test'}
@@ -90,7 +118,8 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
 export function ComputerPanel({ computer, onClose }: { computer: ComputerView; onClose: () => void }) {
   const { status, usage, privacy, verify, error, busy } = computer
   const state = status?.state || usage?.state || 'OFF'
-  const canStop = state === 'ON' || state === 'ERROR'
+  const blocked = state === 'BLOCKED' || Boolean(status?.blocked)
+  const canStop = state === 'ON' || state === 'ERROR' || state === 'BLOCKED'
   const idle = status ? idleText(status.idle_seconds) : ''
   const window = status ? idleText(status.idle_stop_seconds) : '3h 0m'
   return (
@@ -100,10 +129,17 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
           <div className="cs-panel-title">Computer</div>
           <div className="muted small">{status?.workspace || '/workspace'} · OpenHands sandbox</div>
         </div>
-        <span className={`cs-pill tone-${state === 'ON' ? 'ok' : state === 'ERROR' ? 'bad' : state === 'OFF' ? 'off' : 'warn'}`} data-testid="computer-state">
+        <span className={`cs-pill tone-${blocked ? 'bad' : state === 'ON' ? 'ok' : state === 'ERROR' ? 'bad' : state === 'OFF' ? 'off' : 'warn'}`} data-testid="computer-state">
           {STATE_TEXT[state] || state}
         </span>
       </div>
+
+      {blocked && (
+        <p className="cs-note" data-testid="computer-blocked">
+          The computer is blocked until its privacy protection is verified. Network activity is refused, not merely
+          reported. Use “Retry privacy” or “Run leak test” below.
+        </p>
+      )}
 
       <div className="cs-grid">
         <div><div className="cs-kv-label">Idle</div><div className="cs-kv-value" data-testid="computer-idle">{state === 'ON' ? idle : '—'}</div></div>
@@ -116,9 +152,9 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
       {(error || status?.error) && <p className="muted small" data-testid="computer-error">{error || status?.error}</p>}
 
       <div className="cs-actions">
-        {state === 'OFF' || state === 'ERROR' ? (
+        {state === 'OFF' || state === 'ERROR' || blocked ? (
           <button type="button" className="btn" onClick={() => void computer.start()} disabled={busy !== null} data-testid="computer-start">
-            {busy === 'start' ? 'Starting…' : 'Start computer'}
+            {busy === 'start' ? 'Starting…' : blocked ? 'Retry privacy' : 'Start computer'}
           </button>
         ) : (
           <button type="button" className="btn" onClick={() => void computer.stop()} disabled={busy !== null || !canStop} data-testid="computer-stop">
@@ -139,10 +175,11 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
       <PrivacyBody privacy={privacy} busy={busy} onVerify={() => void computer.verifyLeaks()} onMode={(m) => void computer.setMode(m)} />
       {verify && (
         <div className="cs-grid" data-testid="privacy-verify-result">
-          <div><div className="cs-kv-label">Direct route</div><div className="cs-kv-value">{(verify as { direct_egress?: string }).direct_egress || '—'}</div></div>
-          <div><div className="cs-kv-label">IPv6</div><div className="cs-kv-value">{(verify as { ipv6_egress?: string }).ipv6_egress || '—'}</div></div>
-          <div><div className="cs-kv-label">DNS resolver</div><div className="cs-kv-value">{(verify as { dns_resolver_ip?: string }).dns_resolver_ip || '—'}</div></div>
-          <div><div className="cs-kv-label">Kill switch</div><div className="cs-kv-value">{(verify as { kill_switch_failover?: string }).kill_switch_failover || '—'}</div></div>
+          <div><div className="cs-kv-label">Verdict</div><div className="cs-kv-value">{verify.ok === true ? 'passed' : 'not passed'}</div></div>
+          <div><div className="cs-kv-label">Direct route</div><div className="cs-kv-value">{verify.direct_egress || '—'}</div></div>
+          <div><div className="cs-kv-label">IPv6</div><div className="cs-kv-value">{verify.ipv6_egress || '—'}</div></div>
+          <div><div className="cs-kv-label">DNS resolver</div><div className="cs-kv-value">{verify.dns_resolver_ip || '—'}</div></div>
+          <div><div className="cs-kv-label">Kill switch</div><div className="cs-kv-value">{verify.kill_switch_failover || '—'}</div></div>
         </div>
       )}
 

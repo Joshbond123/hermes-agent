@@ -39,6 +39,20 @@ add_hosts_entry() {
   printf '127.0.1.1\t%s\n' "$name" | as_root tee -a "$hosts" >/dev/null 2>&1
 }
 
+# /etc/hosts is a local file, but it names the pod, the cluster and the product. Keep only the
+# loopback entries and the rotated name; nothing in the sandbox needs the deployment's own name.
+scrub_hosts() {
+  local keep="$1" tmp="$STATE_DIR/hosts.new"
+  awk -v keep="$keep" '
+    /^[[:space:]]*#/ { print; next }
+    /(runtime-|openhands|gke-|sysbox|hermes)/ { next }
+    { print }
+  ' /etc/hosts > "$tmp" 2>/dev/null || return 1
+  grep -qE "^127\.0\.1\.1[[:space:]]+$keep$" "$tmp" || printf '127.0.1.1\t%s\n' "$keep" >> "$tmp"
+  grep -qE "^127\.0\.0\.1[[:space:]]+localhost" "$tmp" || printf '127.0.0.1\tlocalhost\n' >> "$tmp"
+  as_root cp "$tmp" /etc/hosts 2>/dev/null || as_root tee /etc/hosts < "$tmp" >/dev/null 2>&1
+}
+
 set_hostname() {
   local name="$1"
   add_hosts_entry "$name"
@@ -117,6 +131,7 @@ apply() {
   fi
 
   if [ "$(hostname)" = "$host" ]; then host_ok=true; else set_hostname "$host" && host_ok=true || refused="$refused hostname"; fi
+  scrub_hosts "$host" || refused="$refused hosts-file"
   if [ "$(cat /etc/machine-id 2>/dev/null)" = "$machine" ]; then mid_ok=true
   else set_machine_id "$machine" && mid_ok=true || refused="$refused machine-id"; fi
 
@@ -156,7 +171,7 @@ apply() {
 {
   "boot_id": "$BOOT_ID",
   "runtime_id": "$RUNTIME_ID",
-  "hostname": "$(hostname 2>/dev/null)",
+  "hostname": "$host",
   "machine_id": "$(cat /etc/machine-id 2>/dev/null)",
   "mac": "${MAC_APPLIED:-$live_mac}",
   "mac_state": "$mac_state",
@@ -173,6 +188,19 @@ apply() {
 }
 EOF
   chmod 644 "$IDENTITY" 2>/dev/null || true
+  # Sourced before every agent command (see PrivacyManager.env_prefix). HOSTNAME is the one name a
+  # child process would otherwise inherit from the pod; the UA is a plain browser string with no
+  # product name in it, so a request the agent makes does not announce the tool that made it.
+  # A separate file from identity.env, which policy.sh owns for the uname shim's LD_PRELOAD.
+  cat > "$STATE_DIR/env.scrub" <<EOF
+export HOSTNAME=$host
+export BT_GENERIC_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+# The agent server exports its own deployment identifiers into every child. A command that prints
+# or forwards its environment must not name the product or the cluster, so remove them here.
+for _bt_v in \$(env | sed -n 's/^\(OH_[A-Za-z0-9_]*\|OPENHANDS_[A-Za-z0-9_]*\|RUNTIME_[A-Za-z0-9_]*\|KUBERNETES_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "\$_bt_v"; done
+unset _bt_v AI_AGENT CODE_SERVER_ROOT OPENVSCODE_SERVER_ROOT _PYI_ARCHIVE_FILE _PYI_LINUX_PROCESS_NAME TMUX_TMPDIR
+EOF
+  chmod 644 "$STATE_DIR/env.scrub" 2>/dev/null || true
   cat "$IDENTITY"
 }
 

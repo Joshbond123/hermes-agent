@@ -37,6 +37,30 @@ is no overlay, no download-and-extract step, and no credential in the repository
 | `devcontainer/blackthorn_agent.py` (in the computer repo) | the in-codespace agent: authenticated exec/files/info over the outbound channel |
 | `blackthorn/ui/` | **UI source** (React + TypeScript + Vite) — `blackthorn/static/` is its committed, hashed build |
 
+## Sandbox privacy gate
+
+The OpenHands computer is treated as unusable until its network identity is measured and proven.
+`blackthorn/privacy.py` ships `computer_assets/privacy/` into the sandbox and exposes
+`status`, `verify`, `ensure`, `enforce`, `quarantine` and `env_prefix`. The default path is Proton
+WireGuard; Tor is kept as the DNS transport, not the traffic exit, because Tor exits are publicly
+listed and widely refused. `vpn+tor` remains available per account.
+
+`OpenHandsComputer` records the sandbox boot id, re-applies and re-verifies on start, resume and
+adopt, sets `BLOCKED` when the gate cannot be opened, refuses every tool call in that state, and
+quarantines the sandbox (default-deny output, no resolver) if recovery fails. The panel, the header
+banner and `/api/computer/privacy` report only measured values; "verified" is never inferred from
+a configuration file. `BLACKTHORN_PRIVACY_REQUIRED=0` is the single opt-out for a machine with no
+profile. The proof is bound to the exact profile (`profile_id`, a hash of endpoint, peer key,
+address, DNS, mode and kill-switch setting): changing any of them invalidates the old verdict and
+forces a re-apply. The same rule applies to every account and every newly added OpenHands API key,
+because the gate lives on the computer, not on the key.
+
+Configure the profile in Render's secret environment as `PROTON_WG_PRIVATE_KEY`,
+`PROTON_WG_PEER_PUBLIC_KEY`, `PROTON_WG_ENDPOINT`, `PROTON_WG_ADDRESS` (default `10.2.0.2/32`) and
+`PROTON_WG_DNS` (default `10.2.0.1`); `BLACKTHORN_PRIVACY_MODE` selects `vpn` (default) or
+`vpn+tor`. Without a profile the gate stays closed. Details and the measured identifier table live
+in `blackthorn/computer_assets/privacy/README.md`.
+
 ## Deployment contract (Render)
 
 Render builds `main` from GitHub automatically. Required environment variables (Render → Environment):

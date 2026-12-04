@@ -160,6 +160,8 @@ async def test_a_slow_boot_starts_the_idle_clock_when_the_machine_is_ready(monke
         computer._last_activity = _time.time() - 600     # boot time still counts as idle
 
     async def after_start(*_a, **_k):
+        # This test is about the idle clock, not the privacy gate; the gate has its own tests.
+        computer._privacy_ready = True
         return None
 
     computer._resolve, computer._attach, computer._after_start = slow_boot, attach, after_start
