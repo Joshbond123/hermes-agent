@@ -370,10 +370,19 @@ class ColabAccounts:
                 except ValueError:
                     pass
             row = await self._row(account_id)
+            detail = "llama.cpp on Colab; OpenAI-compatible endpoint"
+            if status:
+                try:
+                    parsed = json.loads(status.group(1))
+                    offload = [str(x) for x in (parsed.get("offload") or []) if x]
+                    if offload:
+                        detail += " · " + " | ".join(offload[-2:])
+                except ValueError:
+                    pass
             row.setdefault("runtime", {}).update({
                 "state": "serving", "base_url": url, "gpu": gpu,
                 "model": "orcarouter/Qwen3.8-27B-Uncensored",
-                "detail": "llama.cpp on Colab; OpenAI-compatible endpoint",
+                "detail": detail[:1200],
             })
             row["active"] = True
             await self._save()
