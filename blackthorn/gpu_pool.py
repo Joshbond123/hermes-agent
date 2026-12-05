@@ -123,6 +123,7 @@ class GpuPool:
             self._switch("primary", "primary ensured")
             return result
         reason = str(result.get("error") or result.get("status") or "")
+        self._share_source()
         spare = await self.backup.ensure()
         if spare.get("ok"):
             self._switch("backup", f"primary failed: {reason}"[:160])
@@ -134,11 +135,25 @@ class GpuPool:
         if result.get("ok") or self.backup is None:
             self._switch("primary", "primary started")
             return result
+        self._share_source()
         spare = await self.backup.start(wait=wait)
         if spare.get("ok"):
             self._switch("backup", "primary could not start")
             return spare
         return result
+
+    def _share_source(self) -> None:
+        """Give the spare the source the primary already read.
+
+        A spare token can be scoped to push but not to pull. Re-reading the same notebook with it
+        then fails before the push, so recovery never happens even though the account is healthy.
+        The source is the same notebook; only the control key is patched per slot.
+        """
+        if self.backup is None or getattr(self.backup, "_source", ""):
+            return
+        source = getattr(self.primary, "_source", "")
+        if source:
+            self.backup._source = source
 
     async def stop(self, *, reason: str = "switched off by the operator", force: bool = False) -> Dict[str, Any]:
         return await self.active.stop(reason=reason, force=force)
