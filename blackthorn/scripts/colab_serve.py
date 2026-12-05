@@ -19,8 +19,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-REPO = "orcarouter/Qwen3.8-27B-Uncensored-GGUF"
-FILE = "Qwen3.8-27B-Uncensored-IQ3_M.gguf"
+REPO = "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF"
+FILE = "Qwen3.8-27B-Uncensored-IQ2_M.gguf"
 MODEL_ID = "orcarouter/Qwen3.8-27B-Uncensored"
 ROOT = Path("/content/blackthorn")
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -138,9 +138,9 @@ ctx = 4096
 cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", "8000",
        "-ngl", str(ngl), "-c", str(ctx), "--jinja", "--metrics", "--alias", MODEL_ID]
 # A 16 GB T4 cannot hold Q4_K_M (16.8 GB): llama.cpp silently leaves layers on the CPU and
-# prompt processing drops to ~0.25 tok/s. IQ3_M is 12.77 GB, so every layer fits and the same
-# card answers at interactive speed. Keep the context at 4096: 8192 needs 14.6 GB before CUDA
-# overhead and OOMs on this card.
+# prompt processing drops to ~0.25 tok/s. This public IQ2_M file is 10.62 GB, so every layer
+# fits and the card answers at interactive speed. Keep the context at 4096: 8192 needs more
+# VRAM than the card has after weights and CUDA buffers.
 cmd += ["--parallel", "1", "-t", "4",
         "--chat-template-kwargs", '{"enable_thinking": false}']
 log("starting", " ".join(cmd))
