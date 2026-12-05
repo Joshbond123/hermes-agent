@@ -110,6 +110,10 @@ apply_names() {
   mask_file "$fake" /proc/sys/kernel/hostname && masked=$((masked + 1))
   printf '(none)\n' > "$STATE_DIR/domain.masked" 2>/dev/null && chmod 644 "$STATE_DIR/domain.masked" 2>/dev/null
   mask_file "$STATE_DIR/domain.masked" /proc/sys/kernel/domainname && masked=$((masked + 1))
+  # The global shim reports "sandbox" when no per-command identity is exported. Keep the local
+  # hostname files and sudo's resolver in agreement so a raw command does not fail on its own name.
+  as_root sh -c "grep -q '^127\\.0\\.1\\.1[[:space:]]*sandbox$' /etc/hosts || printf '127.0.1.1\\tsandbox\\n' >> /etc/hosts" 2>/dev/null || true
+  printf 'sandbox\n' | as_root tee /etc/hostname >/dev/null 2>&1 || true
   echo "masked=$masked name=$name"
 }
 
