@@ -135,6 +135,9 @@ for path, _dirs, files in os.walk(bin_dir):
 libs.append(str(server.parent))
 env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(libs)) + (
     ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+# llama.cpp loads its CUDA backend dynamically. --list-devices finds it from the executable
+# directory, but the server only does so reliably when the backend search path is explicit.
+env["GGML_BACKEND_PATH"] = os.pathsep.join(dict.fromkeys([str(server.parent), str(bin_dir)]))
 
 # Fail loudly instead of silently running a 27B model on the CPU. llama.cpp loads its CUDA
 # backend dynamically; a missing libcudart/libcublas makes --list-devices empty and `-ngl 99`
