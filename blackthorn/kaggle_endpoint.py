@@ -464,6 +464,8 @@ class KaggleDirectEndpoint:
             recovered = await self.restart()
             if recovered.get("ok"):
                 return await self.health(force=True)
+            if not recovered.get("waiting"):
+                log.warning("kaggle recovery for %s failed: %s", self.kernel, recovered.get("error"))
             return {**state, "recovery": recovered}
 
     # --------------------------------------------------------------- reporting
@@ -679,11 +681,18 @@ class KaggleDirectEndpoint:
 
     # ------------------------------------------------------- kernel channel (register/heartbeat)
     async def register(self, *, base_url: str = "", session: str = "", **_: Any) -> Dict[str, Any]:
-        """The kernel says it is serving. A stop already ordered stays ordered."""
+        """The kernel says it is serving. A manual stop stays ordered; a stale idle stop does not."""
         if base_url:
             self.url = base_url.rstrip("/")
         await self._save_power(started_at=time.time(), last_heartbeat=time.time(),
                                last_activity=time.time(), last_activity_reason="kernel registered")
+        # While a kernel is queued, check_idle can order an idle stop against the previous
+        # session. That order must not kill the run that has just come up, or the GPU can
+        # never recover: it registers, reads the stale stop, and exits in the same second.
+        state = await self._power()
+        if state.get("stop_requested") and str(state.get("stop_reason") or "").startswith("idle"):
+            await self._save_power(stop_requested=False, stop_reason="", stop_requested_at=0,
+                                   last_activity=time.time(), last_activity_reason="kernel registered")
         await self._open_session()
         await self.health(force=True)
         return {"ok": True, "state": "READY" if self._health.get("ok") else "LOADING"}
