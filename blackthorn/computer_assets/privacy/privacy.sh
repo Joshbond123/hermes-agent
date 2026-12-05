@@ -190,6 +190,7 @@ install_bins() {
 # pgrep counts unreaped zombies, which stay visible after a killed tunnel. Treat only a live
 # (non-Z) process as running, or a watcher can decide the tunnel exists when it does not.
 wp_running() { ps -C wireproxy -o stat= 2>/dev/null | grep -qv '^Z'; }
+tor_running() { ps -C tor -o stat= 2>/dev/null | grep -qv '^Z'; }
 
 start_wp() {
   # Already tunnelling: leave it alone. Re-creating a healthy tunnel drops every open connection.
@@ -220,7 +221,7 @@ start_wp() {
 }
 
 start_tor() {
-  if pgrep -x tor >/dev/null 2>&1 && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
+  if tor_running && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
     return 0
   fi
   pkill -x tor >/dev/null 2>&1
