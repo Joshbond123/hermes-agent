@@ -133,8 +133,8 @@ libs.append(str(server.parent))
 env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(libs)) + (
     ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
 
-ngl = 99 if vram >= 20 else 52
-ctx = 4096 if vram >= 20 else 2048
+ngl = 99 if vram >= 20 else 40
+ctx = 4096
 cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", "8000",
        "-ngl", str(ngl), "-c", str(ctx), "--jinja", "--metrics", "--alias", MODEL_ID]
 if vram < 20:
