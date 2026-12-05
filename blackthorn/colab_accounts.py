@@ -118,6 +118,35 @@ class ColabAccounts:
         rows = await self._load()
         return [self._public(row) for row in rows]
 
+    async def hydrate(self) -> None:
+        """Load persisted accounts before the first model-catalogue read.
+
+        ``live_endpoints`` is a synchronous property because the route resolver is synchronous.
+        Without this call a freshly started process has an empty in-memory account list, so a
+        perfectly healthy Colab endpoint looks unconfigured until someone opens the Colab panel.
+        A saved endpoint that no longer answers is marked unavailable instead of being advertised.
+        """
+        rows = await self._load()
+        for row in rows:
+            runtime = row.get("runtime") or {}
+            url = str(runtime.get("base_url") or "").rstrip("/")
+            if row.get("active") and runtime.get("state") == "serving" and url:
+                if not await self._endpoint_alive(url):
+                    runtime.update({"state": "error", "detail": "the saved Colab endpoint did not answer"})
+                    row["active"] = False
+                    log.warning("Colab endpoint for %s did not answer at startup", row.get("id"))
+        await self._save()
+
+    @staticmethod
+    async def _endpoint_alive(url: str, timeout: float = 8.0) -> bool:
+        def probe() -> bool:
+            try:
+                with urllib.request.urlopen(f"{url}/v1/models", timeout=timeout) as response:
+                    return response.status == 200
+            except Exception:
+                return False
+        return await asyncio.to_thread(probe)
+
     # ------------------------------------------------------------------ CLI plumbing
     @staticmethod
     def _binary() -> Optional[str]:
@@ -256,7 +285,8 @@ class ColabAccounts:
                     other.setdefault("runtime", {})["state"] = "not_started"
             session = f"blackthorn-{account_id}"
             runtime = row.setdefault("runtime", {})
-            runtime.update({"state": "starting", "gpu": gpu, "session": session, "detail": "requesting runtime"})
+            runtime.update({"state": "starting", "gpu": gpu, "session": session,
+                            "base_url": "", "detail": "requesting runtime"})
             await self._save()
         code, text = await self._run(account_id, ["new", "--gpu", gpu, "-s", session], timeout=600)
         if code != 0:
@@ -281,7 +311,8 @@ class ColabAccounts:
             await self._run(account_id, ["stop", "-s", session], timeout=120)
         except ColabError:
             pass
-        row.setdefault("runtime", {}).update({"state": "not_started", "detail": "stopped by the operator"})
+        row.setdefault("runtime", {}).update({"state": "not_started", "base_url": "",
+                                              "detail": "stopped by the operator"})
         row["active"] = False
         await self._save()
         return self._public(row)
@@ -291,7 +322,11 @@ class ColabAccounts:
         row = await self._row(account_id)
         runtime = row.setdefault("runtime", {})
         if runtime.get("state") == "serving" and runtime.get("base_url"):
-            return self._public(row)
+            if await self._endpoint_alive(str(runtime["base_url"])):
+                return self._public(row)
+            runtime.update({"state": "not_started", "base_url": "",
+                            "detail": "the saved endpoint stopped answering; restarting the model"})
+            await self._save()
         if runtime.get("state") == "starting_model":
             return self._public(row)
         token = (hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
