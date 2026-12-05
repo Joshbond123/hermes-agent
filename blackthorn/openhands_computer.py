@@ -1076,6 +1076,7 @@ class OpenHandsComputer:
         return self._shell is not None and self._state == "ON"
 
     async def status(self) -> Dict[str, Any]:
+        await self._refresh_privacy_probe()
         return {"state": self._state, "name": self._sandbox_id, "sandbox": self._sandbox_id,
                 "error": self._error, "agent_using": self.agent_using(), "runs_active": self._runs,
                 "agent_connected": self.agent_connected(),
@@ -1152,8 +1153,23 @@ class OpenHandsComputer:
             if self._state in ("ON", "BLOCKED"):
                 self._state, self._error = "BLOCKED", self._privacy_reason
 
+    async def _refresh_privacy_probe(self) -> None:
+        """A status read must not repeat a cached "ready" after the tunnel has gone away."""
+        if not self._privacy_ready or self._shell is None or self.privacy is None:
+            return
+        try:
+            probe = await self.privacy.probe(self._shell)
+        except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
+            probe = {"ok": False, "detail": type(exc).__name__}
+        if not probe.get("ok"):
+            self._privacy_ready = False
+            self._privacy_reason = str(probe.get("detail") or "privacy probe failed")
+            self._privacy_checked_at = time.time()
+            self._state, self._error = "BLOCKED", self._privacy_reason
+
     async def privacy_status(self) -> Dict[str, Any]:
         """What the privacy layer reports for this computer right now."""
+        await self._refresh_privacy_probe()
         if self.privacy is None:
             return {"configured": False, "applied": False, "verified": False, "ready": False,
                     "privacy_required": self._privacy_required, "error": "no privacy layer is configured"}
