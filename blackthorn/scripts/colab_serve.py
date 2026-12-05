@@ -133,8 +133,8 @@ libs.append(str(server.parent))
 env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(libs)) + (
     ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
 
-ngl = 99 if vram >= 20 else 40
-ctx = 4096
+ngl = 99 if vram >= 20 else 52
+ctx = 2048
 cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", "8000",
        "-ngl", str(ngl), "-c", str(ctx), "--jinja", "--metrics", "--alias", MODEL_ID]
 if vram < 20:
@@ -159,34 +159,57 @@ if server_proc.poll() is not None:
     raise SystemExit(f"llama-server exited {server_proc.returncode}; see {ROOT / 'serve.log'}")
 log("server ready")
 
-cloudflared = ROOT / "cloudflared"
-if not cloudflared.exists():
-    urllib.request.urlretrieve(
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-        cloudflared,
-    )
-    cloudflared.chmod(0o755)
-tunnel = subprocess.Popen(
-    [str(cloudflared), "tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate"],
-    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
-)
-(ROOT / "tunnel.pid").write_text(str(tunnel.pid))
-url = None
-deadline = time.time() + 180
-while time.time() < deadline:
-    line = tunnel.stdout.readline()
-    if not line:
-        time.sleep(0.2)
-        continue
-    LOG.write(line)
-    LOG.flush()
-    if "trycloudflare.com" in line:
-        for token in line.replace('"', " ").split():
-            if token.startswith("https://") and "trycloudflare.com" in token:
-                url = token.rstrip(".,")
+def read_url(proc, pattern, deadline):
+    import select
+    url = None
+    while time.time() < deadline:
+        ready, _, _ = select.select([proc.stdout], [], [], 1.0)
+        if not ready:
+            if proc.poll() is not None:
                 break
-    if url:
-        break
+            continue
+        line = proc.stdout.readline()
+        if not line:
+            break
+        LOG.write(line)
+        LOG.flush()
+        match = re.search(pattern, line)
+        if match:
+            url = match.group(0)
+            break
+    return url
+
+# Quick tunnels are rate-limited (HTTP 429) and have no uptime guarantee. Try them first,
+# then fall back to localhost.run's SSH forward, which needs no account and no installed client.
+url = None
+cloudflared = ROOT / "cloudflared"
+try:
+    if not cloudflared.exists():
+        urllib.request.urlretrieve(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+            cloudflared,
+        )
+        cloudflared.chmod(0o755)
+    tunnel = subprocess.Popen(
+        [str(cloudflared), "tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+    )
+    (ROOT / "tunnel.pid").write_text(str(tunnel.pid))
+    url = read_url(tunnel, r"https://[a-z0-9-]+\.trycloudflare\.com", time.time() + 45)
+    if not url:
+        tunnel.terminate()
+except Exception as exc:
+    log("cloudflared failed", type(exc).__name__)
+
+if not url:
+    ssh = subprocess.Popen(
+        ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes",
+         "-R", "80:localhost:8000", "nokey@localhost.run"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+    )
+    (ROOT / "tunnel.pid").write_text(str(ssh.pid))
+    url = read_url(ssh, r"https://[a-zA-Z0-9.-]+\.lhr\.life", time.time() + 90)
 if not url:
     raise SystemExit("no tunnel URL")
 

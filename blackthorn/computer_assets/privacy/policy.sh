@@ -168,7 +168,13 @@ apply_shim() {
     printf 'export BT_UNAME_NODENAME=%s\n' "$node"
   } > "$SHIM_ENV" 2>/dev/null
   chmod 644 "$SHIM_ENV" 2>/dev/null || true
-  echo "shim=ready"
+  # The agent server runs commands without sourcing identity.env. Loading the same shim for every
+  # dynamically linked process closes the raw /proc and uname view, not just the wrapped tools.
+  if as_root sh -c "printf '%s\n' '$SHIM_SO' > /etc/ld.so.preload" 2>/dev/null; then
+    echo "shim=ready global=yes"
+  else
+    echo "shim=ready global=no"
+  fi
 }
 
 shim_state() {

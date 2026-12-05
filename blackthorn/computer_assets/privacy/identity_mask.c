@@ -21,6 +21,14 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+/* The preloaded shim is also installed in /etc/ld.so.preload, where no shell has exported
+ * BT_UNAME_NODENAME yet. Fall back to a generic name instead of the host's UTS name. */
+static const char *node_name(void) {
+    const char *node = getenv("BT_UNAME_NODENAME");
+    if (node != NULL && node[0] != '\0') return node;
+    return "sandbox";
+}
+
 static void put(char *dst, size_t size, const char *src) {
     size_t n = strlen(src);
     if (n >= size) n = size - 1;
@@ -37,7 +45,7 @@ int uname(struct utsname *buf) {
     int rc = real(buf);
     if (rc != 0 || buf == NULL) return rc;
 
-    const char *node = getenv("BT_UNAME_NODENAME");
+    const char *node = node_name();
     put(buf->sysname, sizeof(buf->sysname), "Linux");
     put(buf->release, sizeof(buf->release), "6.8.0-generic");
     put(buf->version, sizeof(buf->version), "#1 SMP");
@@ -49,7 +57,7 @@ int uname(struct utsname *buf) {
 /* gethostname(2) is a syscall, so a container whose UTS namespace cannot be renamed still reports
  * the pod name to any program that asks libc instead of reading /proc. Answer with the rotated name. */
 int gethostname(char *name, size_t len) {
-    const char *node = getenv("BT_UNAME_NODENAME");
+    const char *node = node_name();
     if (node != NULL && node[0] != '\0') {
         put(name, len, node);
         return 0;
@@ -84,7 +92,7 @@ static const char *generic_hostname(void) {
     static int ready = 0;
     const char *node;
     if (ready) return path;
-    node = getenv("BT_UNAME_NODENAME");
+    node = node_name();
     if (node == NULL || node[0] == '\0') node = "sandbox";
     snprintf(path, sizeof(path), "/tmp/.bt-hostname-%ld", (long)getpid());
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
