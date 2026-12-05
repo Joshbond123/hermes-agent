@@ -169,13 +169,25 @@ function ColabSection({ colab }: { colab: ColabView }) {
             <li key={a.id} className="cs-colab-account" data-testid={`colab-account-${a.id}`}>
               <div className="cs-colab-identity">
                 <strong>{a.email || a.label}</strong>
-                <span className="muted small">{a.email ? a.label : 'Google Colab'} · {a.runtime?.state?.replace('_', ' ') || 'not started'}</span>
+                <span className="muted small">{a.email ? a.label : 'Google Colab'} · {a.runtime?.state?.replace('_', ' ') || 'not started'}{a.runtime?.gpu ? ` · ${a.runtime.gpu}` : ''}</span>
+                {a.runtime?.base_url && <a href={a.runtime.base_url} target="_blank" rel="noreferrer" className="cs-colab-link small">Open model endpoint</a>}
+                {a.runtime?.detail && <span className="muted small cs-colab-detail">{a.runtime.detail}</span>}
               </div>
               <span className={`cs-pill tone-${statusTone(a)}`}>{a.status}</span>
               {a.active && <span className="cs-pill tone-ok">active</span>}
-              <button type="button" className="btn ghost small" onClick={() => void colab.remove(a.id)} disabled={colab.busy} data-testid={`colab-remove-${a.id}`}>
-                Remove
-              </button>
+              <div className="cs-colab-actions">
+                {(a.runtime?.state === 'not_started' || a.runtime?.state === 'error') && (
+                  <button type="button" className="btn small" onClick={() => void colab.activate(a.id)} disabled={colab.busy} data-testid={`colab-activate-${a.id}`}>Activate GPU</button>
+                )}
+                {(a.runtime?.state === 'running' || a.runtime?.state === 'starting') && (
+                  <button type="button" className="btn small" onClick={() => void colab.serve(a.id)} disabled={colab.busy} data-testid={`colab-serve-${a.id}`}>Start model</button>
+                )}
+                {a.runtime?.state === 'starting_model' && <span className="muted small">Starting model…</span>}
+                {a.runtime?.state !== 'not_started' && (
+                  <button type="button" className="btn ghost small" onClick={() => void colab.stop(a.id)} disabled={colab.busy} data-testid={`colab-stop-${a.id}`}>Stop</button>
+                )}
+                <button type="button" className="btn ghost small" onClick={() => void colab.remove(a.id)} disabled={colab.busy} data-testid={`colab-remove-${a.id}`}>Remove</button>
+              </div>
             </li>
           ))}
         </ul>

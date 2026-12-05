@@ -11,7 +11,7 @@ export type ColabAccount = {
   oauth_url?: string
   error?: string
   active?: boolean
-  runtime?: { state: string; gpu?: string; model?: string; detail?: string }
+  runtime?: { state: string; gpu?: string; model?: string; detail?: string; base_url?: string; session?: string }
 }
 
 export type ColabSummary = {
@@ -33,6 +33,9 @@ export type ColabView = {
   connect: (label: string) => Promise<ColabAccount | null>
   submitCode: (id: string, code: string) => Promise<ColabAccount | null>
   remove: (id: string) => Promise<void>
+  activate: (id: string) => Promise<ColabAccount | null>
+  serve: (id: string) => Promise<ColabAccount | null>
+  stop: (id: string) => Promise<ColabAccount | null>
 }
 
 export function useColab(): ColabView {
@@ -130,9 +133,57 @@ export function useColab(): ColabView {
     }
   }, [refresh])
 
+  const activate = useCallback(async (id: string) => {
+    setBusy(true)
+    try {
+      const account = await api.colab.activate(id)
+      setSummary((prev) => prev ? { ...prev, accounts: prev.accounts.map((a) => a.id === id ? account : a), active: account.active ? id : prev.active } : prev)
+      setError('')
+      return account
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not activate the Colab GPU.')
+      return null
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }, [refresh])
+
+  const serve = useCallback(async (id: string) => {
+    setBusy(true)
+    try {
+      const account = await api.colab.serve(id)
+      setSummary((prev) => prev ? { ...prev, accounts: prev.accounts.map((a) => a.id === id ? account : a) } : prev)
+      setError('')
+      return account
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start the Colab model.')
+      return null
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }, [refresh])
+
+  const stop = useCallback(async (id: string) => {
+    setBusy(true)
+    try {
+      const account = await api.colab.stop(id)
+      setSummary((prev) => prev ? { ...prev, accounts: prev.accounts.map((a) => a.id === id ? account : a), active: prev.active === id ? null : prev.active } : prev)
+      setError('')
+      return account
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not stop the Colab runtime.')
+      return null
+    } finally {
+      setBusy(false)
+      refresh()
+    }
+  }, [refresh])
+
   const accounts = summary?.accounts ?? []
   return {
     summary, accounts, pending: accounts.find((a) => a.status === 'authorizing') ?? null,
-    loading, busy, error, refresh, connect, submitCode, remove,
+    loading, busy, error, refresh, connect, submitCode, remove, activate, serve, stop,
   }
 }

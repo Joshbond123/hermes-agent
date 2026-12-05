@@ -187,19 +187,30 @@ class RouteResolver:
         live_key = str(getattr(self._live, "key", "") or "")
         live_url = str(getattr(self._live, "url", "") or "")
         served = str(getattr(self._live, "model", "") or "")
+        colab_live = bool(getattr(self._live, "colab_live", False))
         for option in options:
-            url = live.get(option.key) or live.get(option.model)
-            # The kernel publishes the id it actually serves, which need not equal the id this
-            # deployment was configured with; the self-hosted slot follows the GPU regardless.
-            adopt = served if (url is None and not option.base_url and option.provider != "nvidia") else ""
-            if url is None and adopt and live_url:
-                url = live_url
+            if colab_live and option.provider != "nvidia":
+                url = str(getattr(self._live, "url", "") or "")
+                adopt = str(getattr(self._live, "model", "") or option.model)
+            else:
+                url = live.get(option.key) or live.get(option.model)
+                # The kernel publishes the id it actually serves, which need not equal the id this
+                # deployment was configured with; the self-hosted slot follows the GPU regardless.
+                adopt = served if (url is None and not option.base_url and option.provider != "nvidia") else ""
+                if url is None and adopt and live_url:
+                    url = live_url
             if url and (not option.base_url or url != option.base_url or (adopt and adopt != option.model)):
                 # The key that the kernel actually enforces wins over a configured one: a rotated
                 # key must not leave the catalogue advertising a credential the endpoint rejects.
-                option = replace(option, base_url=url, api_key=live_key or option.api_key or "sk-local",
-                                 model=(adopt or option.model),
-                                 detail=(option.detail + " · served by the Kaggle GPU").strip(" ·"))
+                if getattr(self._live, "colab_live", False) and option.provider != "nvidia":
+                    option = replace(option, base_url=url, api_key=live_key or "sk-local",
+                                     model=(adopt or option.model),
+                                     label="Qwen3.8 27B (Colab GPU)",
+                                     detail="Q4_K_M · served by llama.cpp on Colab · tool calling")
+                else:
+                    option = replace(option, base_url=url, api_key=live_key or option.api_key or "sk-local",
+                                     model=(adopt or option.model),
+                                     detail=(option.detail + " · served by the Kaggle GPU").strip(" ·"))
             out.append(option)
         return out
 
@@ -208,6 +219,10 @@ class RouteResolver:
         wanted = (key or "").strip()
         options = self.options()
         if not wanted:
+            if getattr(self._live, "colab_live", False):
+                for option in options:
+                    if option.provider != "nvidia" and option.base_url:
+                        return option
             return options[0]
         for option in options:
             if wanted in (option.key, option.model, option.label):
@@ -216,7 +231,10 @@ class RouteResolver:
 
     def describe_all(self, *, active: str = "") -> dict:
         options = self.options()
-        chosen = (active or "").strip() or options[0].key
+        default = options[0]
+        if getattr(self._live, "colab_live", False):
+            default = next((o for o in options if o.provider != "nvidia" and o.base_url), default)
+        chosen = (active or "").strip() or default.key
         # The Kaggle endpoint publishes its own probe result, so the picker can show a live
         # connection state and latency instead of a guess.
         health = dict(getattr(self._live, "health_snapshot", {}) or {})
@@ -230,7 +248,7 @@ class RouteResolver:
                 if not health.get("ok"):
                     entry["reason"] = str(health.get("error") or entry.get("reason") or "")[:200]
             models.append(entry)
-        return {"models": models, "active": chosen, "default": options[0].key}
+        return {"models": models, "active": chosen, "default": default.key}
 
     async def get(self, *, force: bool = False, model: str = "") -> Route:
         wanted = (model or "").strip()
@@ -255,6 +273,11 @@ class RouteResolver:
                 await note(f"{option.label} inference")
             return Route(url=option.base_url, api_key=option.api_key, model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key)
+        if getattr(self._live, "colab_live", False):
+            option = self.find("")
+            if option and option.base_url:
+                return Route(url=option.base_url, api_key=option.api_key, model=option.model,
+                             status="ONLINE", provider=option.provider, label=option.label, key=option.key)
         now = time.monotonic()
         if not force and self._cached and (now - self._cached[0]) < self._ttl:
             return self._cached[1]

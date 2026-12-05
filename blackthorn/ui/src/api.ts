@@ -102,6 +102,18 @@ export const api = {
       request<{ account: import('./colab').ColabAccount }>(`/api/colab/connect/${encodeURIComponent(id)}/code`, { method: 'POST', ...json({ code }), timeoutMs: 150000 })
         .then((r) => r.account),
     remove: (id: string) => request<{ ok: boolean }>(`/api/colab/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', timeoutMs: 45000 }),
+    activate: (id: string, gpu = 'T4') =>
+      request<{ account: import('./colab').ColabAccount }>(`/api/colab/accounts/${encodeURIComponent(id)}/activate`, { method: 'POST', ...json({ gpu }), timeoutMs: 600000 })
+        .then((r) => r.account),
+    serve: (id: string, hfToken = '') =>
+      request<{ account: import('./colab').ColabAccount }>(`/api/colab/accounts/${encodeURIComponent(id)}/serve`, { method: 'POST', ...json({ hf_token: hfToken }), timeoutMs: 60000 })
+        .then((r) => r.account),
+    register: (id: string, url: string, model = '') =>
+      request<{ account: import('./colab').ColabAccount }>(`/api/colab/accounts/${encodeURIComponent(id)}/register`, { method: 'POST', ...json({ url, model }), timeoutMs: 45000 })
+        .then((r) => r.account),
+    stop: (id: string) =>
+      request<{ account: import('./colab').ColabAccount }>(`/api/colab/accounts/${encodeURIComponent(id)}/stop`, { method: 'POST', timeoutMs: 120000 })
+        .then((r) => r.account),
   },
   prompt: {
     get: () => request<{ prompt: string }>('/api/system-prompt').then((r) => r.prompt),
