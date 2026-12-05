@@ -155,7 +155,7 @@ cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", "8000",
 # prompt processing drops to ~0.25 tok/s. This public IQ2_M file is 10.62 GB, so every layer
 # fits and the card answers at interactive speed. Keep the context at 4096: 8192 needs more
 # VRAM than the card has after weights and CUDA buffers.
-cmd += ["--parallel", "1", "-t", "4",
+cmd += ["--parallel", "1", "-t", "4", "-dev", "CUDA0", "--fit", "off",
         "--chat-template-kwargs", '{"enable_thinking": false}']
 log("starting", " ".join(cmd))
 server_proc = subprocess.Popen(cmd, stdout=LOG, stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -230,9 +230,11 @@ if not url:
 if not url:
     raise SystemExit("no tunnel URL")
 
+offload = [line.strip() for line in (ROOT / "serve.log").read_text(errors="replace").splitlines()
+           if "offload" in line.lower()][-8:]
 status = {"url": url, "model": MODEL_ID, "gpu": gpu, "vram_gb": vram, "ngl": ngl,
           "ctx": ctx, "pid": server_proc.pid, "started": int(time.time()),
-          "devices": devices.stdout.strip()[:500]}
+          "devices": devices.stdout.strip()[:500], "offload": offload}
 (ROOT / "status.json").write_text(json.dumps(status))
 log("BLACKTHORN_URL=" + url)
 log("BLACKTHORN_STATUS=" + json.dumps(status))
