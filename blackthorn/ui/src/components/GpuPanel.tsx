@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { ColabAccount, ColabView } from '../colab'
 import type { KaggleView } from '../kaggle'
 import { Popover } from './Menu'
 
@@ -88,6 +89,108 @@ function Rotation({ kaggle }: { kaggle: KaggleView }) {
   )
 }
 
+function ColabSection({ colab }: { colab: ColabView }) {
+  const [label, setLabel] = useState('')
+  const [code, setCode] = useState('')
+  const [notice, setNotice] = useState('')
+  const pending = colab.pending
+  const start = async () => {
+    setNotice('')
+    const account = await colab.connect(label)
+    if (account) {
+      setCode('')
+      setNotice('Authorization URL ready. Open it, approve Colab, then paste the code below.')
+    }
+  }
+  const finish = async () => {
+    if (!pending) return
+    const account = await colab.submitCode(pending.id, code)
+    if (account) {
+      setCode('')
+      setNotice(`Connected ${account.email || account.label}. The token is saved on the server.`)
+    }
+  }
+  const statusTone = (a: ColabAccount) => a.status === 'connected' ? 'ok' : a.status === 'authorizing' ? 'warn' : 'bad'
+  return (
+    <section className="cs-colab" data-testid="colab-section">
+      <div className="cs-colab-head">
+        <div>
+          <div className="cs-kv-label">Google Colab</div>
+          <div className="muted small">Official Colab CLI · OAuth token stored server-side</div>
+        </div>
+        <span className="cs-pill tone-info" data-testid="colab-count">{colab.summary?.connected ?? 0} connected</span>
+      </div>
+
+      <p className="muted small">
+        Only one Colab GPU runtime will be active at a time. Add as many accounts as you need; the active one rotates only when a new runtime is activated.
+      </p>
+
+      <div className="cs-colab-add">
+        <label className="cs-field">
+          <span>Account label</span>
+          <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. personal Colab" disabled={colab.busy} data-testid="colab-label" />
+        </label>
+        <button type="button" className="btn" onClick={() => void start()} disabled={colab.busy} data-testid="colab-connect">
+          {colab.busy && !pending ? 'Starting…' : 'Connect Colab'}
+        </button>
+      </div>
+
+      {!colab.summary?.cli_installed && (
+        <p className="muted small" data-testid="colab-cli-missing">The official Colab CLI is not installed on this host yet.</p>
+      )}
+      {colab.error && <p className="muted small" data-testid="colab-error">{colab.error}</p>}
+      {notice && <p className="muted small" data-testid="colab-notice">{notice}</p>}
+
+      {pending?.oauth_url && (
+        <form className="cs-colab-oauth" onSubmit={(e) => { e.preventDefault(); void finish() }} data-testid="colab-oauth">
+          <div className="cs-kv-label">Step 1 — open Google authorization</div>
+          <a href={pending.oauth_url} target="_blank" rel="noreferrer" className="cs-colab-link" data-testid="colab-oauth-url">
+            Open Google authorization
+          </a>
+          <div className="cs-kv-label">Step 2 — paste the authorization code</div>
+          <input
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            placeholder="Paste the code Google shows"
+            autoComplete="one-time-code"
+            spellCheck={false}
+            disabled={colab.busy}
+            data-testid="colab-code"
+          />
+          <button type="submit" className="btn" disabled={colab.busy || !code.trim()} data-testid="colab-finish">
+            {colab.busy ? 'Connecting…' : 'Finish connection'}
+          </button>
+        </form>
+      )}
+
+      {colab.accounts.length > 0 && (
+        <ul className="cs-colab-list" data-testid="colab-accounts">
+          {colab.accounts.map((a) => (
+            <li key={a.id} className="cs-colab-account" data-testid={`colab-account-${a.id}`}>
+              <div className="cs-colab-identity">
+                <strong>{a.email || a.label}</strong>
+                <span className="muted small">{a.email ? a.label : 'Google Colab'} · {a.runtime?.state?.replace('_', ' ') || 'not started'}</span>
+              </div>
+              <span className={`cs-pill tone-${statusTone(a)}`}>{a.status}</span>
+              {a.active && <span className="cs-pill tone-ok">active</span>}
+              <button type="button" className="btn ghost small" onClick={() => void colab.remove(a.id)} disabled={colab.busy} data-testid={`colab-remove-${a.id}`}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {colab.accounts.length === 0 && !pending && (
+        <p className="muted small" data-testid="colab-empty">No Colab accounts connected yet. Click Connect Colab to authorize one.</p>
+      )}
+      {colab.accounts.some((a) => a.status === 'connected') && !colab.summary?.active && (
+        <p className="muted small" data-testid="colab-no-active">No Colab runtime is active yet. The account is connected; runtime activation is the next step.</p>
+      )}
+    </section>
+  )
+}
+
 /**
  * The GPU controller: the one place the Kaggle GPU is switched on and off.
  *
@@ -96,8 +199,9 @@ function Rotation({ kaggle }: { kaggle: KaggleView }) {
  * publishes no usage API, so the weekly allowance is a labelled setting the operator can correct
  * to the figure in their account; the bar plots measured hours against it.
  */
-export function GpuPanel({ kaggle, open, onToggle, onClose }: {
+export function GpuPanel({ kaggle, colab, open, onToggle, onClose }: {
   kaggle: KaggleView
+  colab?: ColabView
   open: boolean
   onToggle: () => void
   onClose: () => void
@@ -183,6 +287,7 @@ export function GpuPanel({ kaggle, open, onToggle, onClose }: {
           </div>
 
           <Rotation kaggle={kaggle} />
+          {colab && <ColabSection colab={colab} />}
 
           <div className="cs-grid">
             <div><div className="cs-kv-label">Latency</div><div className="cs-kv-value" data-testid="gpu-latency">{health?.latency_ms != null ? `${health.latency_ms} ms` : '—'}</div></div>

@@ -93,6 +93,16 @@ export const api = {
     recover: () => request<{ ok: boolean; status?: string; error?: string }>('/api/kaggle/recover', { method: 'POST', timeoutMs: 900000 }),
     test: () => request<import('./kaggle').KaggleTest>('/api/kaggle/test', { method: 'POST', ...json({}), timeoutMs: 180000 }),
   },
+  colab: {
+    accounts: () => request<import('./colab').ColabSummary>('/api/colab/accounts', { timeoutMs: 45000 }),
+    connect: (label: string) =>
+      request<{ account: import('./colab').ColabAccount }>('/api/colab/connect', { method: 'POST', ...json({ label }), timeoutMs: 90000 })
+        .then((r) => r.account),
+    submitCode: (id: string, code: string) =>
+      request<{ account: import('./colab').ColabAccount }>(`/api/colab/connect/${encodeURIComponent(id)}/code`, { method: 'POST', ...json({ code }), timeoutMs: 150000 })
+        .then((r) => r.account),
+    remove: (id: string) => request<{ ok: boolean }>(`/api/colab/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', timeoutMs: 45000 }),
+  },
   prompt: {
     get: () => request<{ prompt: string }>('/api/system-prompt').then((r) => r.prompt),
     put: (prompt: string) => request<{ ok: boolean }>('/api/system-prompt', { method: 'PUT', ...json({ prompt }) }),

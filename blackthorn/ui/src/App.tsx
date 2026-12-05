@@ -9,6 +9,7 @@ import { SettingsDialog } from './components/Settings'
 import { Toasts, type Toast } from './components/Toasts'
 import { useComputer } from './computer'
 import { useModels } from './models'
+import { useColab } from './colab'
 import { useKaggle } from './kaggle'
 import { attachRun, startRun, type Outcome, type RunHandle } from './sse'
 import { initialState, reducer } from './state'
@@ -67,6 +68,7 @@ export default function App() {
   const models = useModels(state.chat.sessionId, state.chat.run !== null)
   const [modelOpen, setModelOpen] = useState(false)
   const kaggle = useKaggle()
+  const colab = useColab()
   const [gpuOpen, setGpuOpen] = useState(false)
   // The model for the very next message: the conversation's own when it has one, else the last pick.
   const chosenModel = useRef<string>('')
@@ -362,7 +364,7 @@ export default function App() {
           onCloseComputer={() => setComputerOpen(false)}
           models={models} modelOpen={modelOpen} onToggleModels={() => setModelOpen((v) => !v)}
           onChooseModel={onChooseModel} onCloseModels={() => setModelOpen(false)}
-          kaggle={kaggle} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
+          kaggle={kaggle} colab={colab} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
           onCloseGpu={() => setGpuOpen(false)} />
         <Chat chat={chat} onRegenerate={() => void regenerate()} onRetryLoad={() => chat.sessionId && void openSession(chat.sessionId, false)} />
         <Composer busy={chat.run !== null} stopping={chat.run?.stopping ?? false} onSend={send} onStop={() => void stop()}

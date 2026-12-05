@@ -727,3 +727,25 @@ body { letter-spacing: -0.01em; }
 }
 
 @keyframes bt-sheet { from { transform: translateY(14px); opacity: 0 } to { transform: none; opacity: 1 } }
+
+/* ---------------------------------------------------------------- Colab accounts */
+.cs-colab { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); }
+.cs-colab-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.cs-colab-add { display: flex; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.cs-colab-add .cs-field { flex: 1; }
+.cs-colab-add input, .cs-colab-oauth input {
+  width: 100%; height: 36px; border-radius: 9px; border: 1px solid var(--line);
+  background: var(--card-2); color: var(--text); padding: 0 10px; font-size: 13px;
+}
+.cs-colab-oauth { display: grid; gap: 7px; margin-top: 12px; padding: 11px; border: 1px dashed var(--line); border-radius: 11px; background: var(--card-2); }
+.cs-colab-link { color: var(--accent, #8ab4f8); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.cs-colab-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 7px; }
+.cs-colab-account { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2); }
+.cs-colab-identity { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.cs-colab-identity strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-colab-identity .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-colab-account .btn.small { height: 30px; padding: 0 9px; font-size: 12px; }
+@media (max-width: 720px) {
+  .cs-colab-add { flex-direction: column; align-items: stretch; }
+  .cs-colab-account { flex-wrap: wrap; }
+}

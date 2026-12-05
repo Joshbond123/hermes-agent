@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from . import prompts
 from .agent import AgentRun, Deps
+from .colab_accounts import ColabError
 from .route import RouteError, RouteResolver
 from .runs import Run, RunManager
 from .store import ChatStore, NotFound
@@ -45,6 +46,7 @@ class Services:
     lab: Any = None             # dedicated malware/ransomware execution lab (own provider account)
     capabilities: Any = None    # drive-hosted skills/tools restored onto every machine
     gpu: Any = None             # the Kaggle GPU that serves the local Qwen model
+    colab: Any = None           # connected Google Colab accounts and their OAuth flows
     keepalive: Any = None       # the loop that keeps the free-tier host awake while runs work
     _prompt_cache: tuple = field(default=(0.0, ""))
     _memory_cache: tuple = field(default=(0.0, ()))
@@ -731,6 +733,62 @@ async def kaggle_status(request: Request):
 async def gpu_status(request: Request):
     """Backwards-compatible alias for the panel that used to manage the GPU kernel."""
     return await _kaggle(request).panel()
+
+
+class ColabConnectBody(BaseModel):
+    label: str = ""
+
+
+class ColabCodeBody(BaseModel):
+    code: str = ""
+
+
+def _colab(request: Request) -> Any:
+    manager = getattr(svc(request), "colab", None)
+    if manager is None:
+        raise _err(503, "colab_unavailable", "Colab account management is not configured.")
+    return manager
+
+
+@router.get("/api/colab/accounts")
+async def colab_accounts(request: Request):
+    """Connected Colab accounts. OAuth tokens never leave the server."""
+    try:
+        return await _colab(request).summary()
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+
+
+@router.post("/api/colab/connect")
+async def colab_connect(request: Request, body: ColabConnectBody):
+    """Start the official CLI's OAuth flow and return the URL to show the user."""
+    try:
+        account = await _colab(request).connect(body.label)
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "colab_connect_failed", f"{type(exc).__name__}: {exc}") from exc
+    return {"account": account}
+
+
+@router.post("/api/colab/connect/{account_id}/code")
+async def colab_submit_code(request: Request, account_id: str, body: ColabCodeBody):
+    """Exchange the pasted Google authorization code for a durable Colab token."""
+    try:
+        account = await _colab(request).submit_code(account_id, body.code)
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "colab_code_failed", f"{type(exc).__name__}: {exc}") from exc
+    return {"account": account}
+
+
+@router.delete("/api/colab/accounts/{account_id}")
+async def colab_remove(request: Request, account_id: str):
+    try:
+        return await _colab(request).remove(account_id)
+    except ColabError as exc:
+        raise _err(404, exc.code, exc.message) from exc
 
 
 @router.get("/api/gpu/usage")

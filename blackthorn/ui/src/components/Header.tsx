@@ -1,3 +1,4 @@
+import type { ColabView } from '../colab'
 import type { ComputerView } from '../computer'
 import type { KaggleView } from '../kaggle'
 import type { ModelsView } from '../models'
@@ -8,7 +9,7 @@ import { ModelPicker } from './ModelPicker'
 
 export function Header({ title, sidebarOpen, onToggleSidebar, onNew, computer, computerOpen, onToggleComputer, onCloseComputer,
   models, modelOpen, onToggleModels, onChooseModel, onCloseModels,
-  kaggle, gpuOpen, onToggleGpu, onCloseGpu }: {
+  kaggle, colab, gpuOpen, onToggleGpu, onCloseGpu }: {
   title: string
   sidebarOpen: boolean
   onToggleSidebar: () => void
@@ -23,6 +24,7 @@ export function Header({ title, sidebarOpen, onToggleSidebar, onNew, computer, c
   onChooseModel: (id: string) => void
   onCloseModels: () => void
   kaggle: KaggleView
+  colab?: ColabView
   gpuOpen: boolean
   onToggleGpu: () => void
   onCloseGpu: () => void
@@ -33,7 +35,7 @@ export function Header({ title, sidebarOpen, onToggleSidebar, onNew, computer, c
       <h1 className="title" data-testid="chat-title" title={title}>{title || 'New chat'}</h1>
       <div className="header-actions">
         <ModelPicker models={models} open={modelOpen} onToggle={onToggleModels} onChoose={onChooseModel} onClose={onCloseModels} />
-        <GpuPanel kaggle={kaggle} open={gpuOpen} onToggle={onToggleGpu} onClose={onCloseGpu} />
+        <GpuPanel kaggle={kaggle} colab={colab} open={gpuOpen} onToggle={onToggleGpu} onClose={onCloseGpu} />
         <div className="rel">
           <ComputerButton computer={computer} open={computerOpen} onToggle={onToggleComputer} />
           {computerOpen && <ComputerPanel computer={computer} onClose={onCloseComputer} />}
