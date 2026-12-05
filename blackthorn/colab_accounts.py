@@ -348,6 +348,16 @@ class ColabAccounts:
             code, text = await self._run(
                 account_id, ["exec", "-s", session, "-f", str(SERVE_SCRIPT), "--timeout", "1800",
                              "--env", f"HF_TOKEN={hf_token}"], timeout=2400)
+            if "not found" in text.lower() and "session" in text.lower():
+                # The Colab CLI keeps its session map under HOME, which a redeploy can lose while
+                # the runtime itself is still alive. Recreate the mapping, then run the script.
+                row = await self._row(account_id)
+                gpu = str((row.get("runtime") or {}).get("gpu") or "T4")
+                row = await self.activate(account_id, gpu if gpu.startswith("T4") else "T4")
+                session = str((row.get("runtime") or {}).get("session") or session)
+                code, text = await self._run(
+                    account_id, ["exec", "-s", session, "-f", str(SERVE_SCRIPT), "--timeout", "1800",
+                                 "--env", f"HF_TOKEN={hf_token}"], timeout=2400)
             match = re.search(r"BLACKTHORN_URL=(https://\S+)", text)
             if not match:
                 raise ColabError("serve_failed", text.strip()[-1600:] or "The Colab model did not publish a URL.")

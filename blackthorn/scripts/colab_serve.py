@@ -93,7 +93,10 @@ log("model", gguf, gguf.stat().st_size)
 bin_dir = ROOT / "llama"
 bin_dir.mkdir(exist_ok=True)
 server = next(iter(bin_dir.glob("**/llama-server")), None)
-if server is None:
+# An existing llama-server is not enough: it may be a CPU-only extraction, or its CUDA runtime
+# may be missing. Re-fetch when either CUDA library is absent, otherwise -ngl is a no-op.
+needs_cuda = not any(bin_dir.glob("**/libggml-cuda.so")) or not any(bin_dir.glob("**/libcudart.so.12"))
+if server is None or needs_cuda:
     releases = json.loads(urllib.request.urlopen(
         "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=8", timeout=60).read())
     for release in releases:
@@ -132,6 +135,14 @@ for path, _dirs, files in os.walk(bin_dir):
 libs.append(str(server.parent))
 env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(libs)) + (
     ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+
+# Fail loudly instead of silently running a 27B model on the CPU. llama.cpp loads its CUDA
+# backend dynamically; a missing libcudart/libcublas makes --list-devices empty and `-ngl 99`
+# has no effect. The model is unusable at that speed, so this is a startup error, not a warning.
+devices = subprocess.run([str(server), "--list-devices"], capture_output=True, text=True, env=env)
+log("devices", devices.stdout.strip(), devices.stderr.strip())
+if "CUDA" not in devices.stdout:
+    raise SystemExit(f"llama.cpp has no CUDA device: {devices.stdout.strip()} {devices.stderr.strip()}")
 
 ngl = 99
 ctx = 4096
@@ -217,7 +228,8 @@ if not url:
     raise SystemExit("no tunnel URL")
 
 status = {"url": url, "model": MODEL_ID, "gpu": gpu, "vram_gb": vram, "ngl": ngl,
-          "ctx": ctx, "pid": server_proc.pid, "started": int(time.time())}
+          "ctx": ctx, "pid": server_proc.pid, "started": int(time.time()),
+          "devices": devices.stdout.strip()[:500]}
 (ROOT / "status.json").write_text(json.dumps(status))
 log("BLACKTHORN_URL=" + url)
 log("BLACKTHORN_STATUS=" + json.dumps(status))
