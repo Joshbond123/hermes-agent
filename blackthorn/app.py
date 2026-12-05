@@ -174,12 +174,14 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             runs=runs, slot="backup")
     from .gpu_pool import GpuPool
     pool = GpuPool(kaggle, backup)
+    from .colab_accounts import ColabAccounts
+    colab = ColabAccounts(store)
     # The catalogue resolves the hosted model against the endpoint's live address and health.
     resolver._live = pool
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,
                     tavily=TavilyKeys(store), computer=computer, runs=runs,
                     power=power, static_dir=static_dir or STATIC_DIR,
-                    lab=lab, capabilities=capabilities, gpu=pool)
+                    lab=lab, capabilities=capabilities, gpu=pool, colab=colab)
 
 
 
