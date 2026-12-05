@@ -416,6 +416,21 @@ class KaggleDirectEndpoint:
                 return {"ok": True, "restarted": True, "state": state}
         return {"ok": False, "error": "the kernel was re-run but the endpoint did not answer in time"}
 
+    async def _kernel_active(self) -> tuple[bool, str]:
+        """Whether Kaggle already has a run for this kernel that has not finished.
+
+        A queued kernel is progress, not a failure. Pushing another version while Kaggle reports
+        QUEUED/RUNNING creates a second batch session, hits the per-account session cap, and can
+        leave the original run stuck behind the duplicate. The health loop must wait for Kaggle's
+        own state instead of treating "no tunnel yet" as "start another one".
+        """
+        try:
+            state = await self.kernel_state()
+        except Exception:  # noqa: BLE001 - an unreadable state must not block recovery
+            return False, ""
+        status = str(state.get("status") or "").upper()
+        return status in {"QUEUED", "RUNNING", "STARTING"}, status
+
     async def ensure(self) -> Dict[str, Any]:
         """Probe; recover if the endpoint is down. Never raises."""
         async with self._lock:
@@ -431,6 +446,11 @@ class KaggleDirectEndpoint:
             if time.time() < self._quota_blocked_until:
                 return {**state, "recovery": {"ok": False, "quota": True,
                                               "error": self._quota_message or "weekly GPU quota reached"}}
+            active, kernel_status = await self._kernel_active()
+            if active:
+                return {**state, "recovery": {"ok": False, "waiting": True,
+                                              "error": f"Kaggle reports the kernel is {kernel_status.lower()}; "
+                                                       "waiting instead of starting another run"}}
             log.warning("kaggle endpoint %s is %s; attempting recovery", self.url, state.get("status"))
             recovered = await self.restart()
             if recovered.get("ok"):

@@ -102,6 +102,26 @@ async def test_a_switched_off_gpu_is_not_restarted_by_the_health_loop(monkeypatc
     assert state["recovery"]["ok"] is False
 
 
+async def test_a_queued_kernel_is_not_pushed_again(monkeypatch):
+    """Kaggle's queue is progress; a second push would consume the account's session slot."""
+    ep = make_endpoint(serving=False)
+    calls = []
+
+    async def fake_kernel_state():
+        return {"known": True, "status": "QUEUED", "failure": ""}
+
+    async def fake_restart(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(ep, "kernel_state", fake_kernel_state)
+    monkeypatch.setattr(ep, "restart", fake_restart)
+    state = await ep.ensure()
+    assert calls == [], "a queued run must be allowed to start before another is pushed"
+    assert state["recovery"]["waiting"] is True
+    assert "queued" in state["recovery"]["error"].lower()
+
+
 async def test_a_busy_gpu_refuses_a_stop_unless_it_is_forced():
     ep = make_endpoint(runs_active=1)
     with pytest.raises(KaggleEndpointError):
