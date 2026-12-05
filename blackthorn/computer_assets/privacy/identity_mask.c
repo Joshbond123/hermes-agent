@@ -47,7 +47,7 @@ static int sensitive_env(const char *entry) {
     int i;
     for (i = 0; prefixes[i] != NULL; i++) {
         size_t n = strlen(prefixes[i]);
-        if (strncmp(entry, prefixes[i], n) == 0 && (entry[n] == '=' || entry[n] == '\0')) return 1;
+        if (strncmp(entry, prefixes[i], n) == 0) return 1;
     }
     return 0;
 }
