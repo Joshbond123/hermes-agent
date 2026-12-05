@@ -232,9 +232,11 @@ class ColabAccounts:
         if code != 0:
             return ""
         for line in text.splitlines():
-            match = re.search(r"^\[\?\]\s+([^\s|]+)", line.strip())
+            match = re.search(r"^\[([^\]]+)\]\s+([^\s|]+)", line.strip())
             if match:
-                return match.group(1)
+                # The bracketed value is the session id accepted by ``exec``; the long value is
+                # the runtime name and is not a valid ``-s`` argument.
+                return match.group(1) if match.group(1) != "?" else match.group(2)
         return ""
 
     async def activate(self, account_id: str, gpu: str = "T4") -> Dict[str, Any]:
