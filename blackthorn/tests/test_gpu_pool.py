@@ -109,6 +109,14 @@ async def test_ensure_falls_back_to_backup_when_primary_cannot_start():
     assert pool.active_name == "backup"
 
 
+async def test_backup_inherits_the_primary_kernel_source():
+    p, b = FakeGpu("primary", ok=False), FakeGpu("backup", ok=True)
+    p._source = "the notebook source"
+    pool = GpuPool(p, b)
+    await pool.ensure()
+    assert b._source == "the notebook source"
+
+
 async def test_start_prefers_primary_and_does_not_touch_backup():
     p, b = FakeGpu("primary"), FakeGpu("backup")
     pool = GpuPool(p, b)
