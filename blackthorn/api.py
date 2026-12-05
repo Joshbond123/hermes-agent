@@ -768,6 +768,17 @@ async def gpu_start(request: Request):
     return {**result, "panel": await gpu.panel()}
 
 
+@router.post("/api/gpu/reset")
+async def gpu_reset(request: Request):
+    """Delete a kernel stuck in Kaggle's queue; the next start pushes a clean version."""
+    gpu = _kaggle(request)
+    try:
+        result = await gpu.reset()
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, getattr(exc, "code", "gpu_reset_failed"),
+                   getattr(exc, "message", f"{type(exc).__name__}: {exc}")) from exc
+    return {**result, "panel": await gpu.panel()}
+
 @router.post("/api/gpu/stop")
 async def gpu_stop(request: Request, force: bool = False):
     """Turn the GPU off. A kernel that is working is not stopped unless ``force`` says so."""
