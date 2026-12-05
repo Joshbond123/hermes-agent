@@ -422,6 +422,30 @@ class KaggleDirectEndpoint:
                 return {"ok": True, "restarted": True, "state": state}
         return {"ok": False, "error": "the kernel was re-run but the endpoint did not answer in time"}
 
+    async def reset(self) -> Dict[str, Any]:
+        """Delete a stuck kernel and keep its source, so the next start creates a clean run.
+
+        Kaggle's batch queue has no cancel call. A queued run can outlive its kernel version and
+        hold the account's GPU session; deleting the kernel is the only lever the API exposes.
+        The source is read before the delete so the replacement can be pushed without a pull.
+        """
+        if not (self.username and self.kaggle_key):
+            return {"ok": False, "error": "no Kaggle credentials configured"}
+        if not getattr(self, "_source", ""):
+            found = await self.discover(force=True)
+            if not found.get("ok"):
+                return {"ok": False, "error": f"cannot read the kernel source: {found.get('error')}"}
+        user, _, slug = self.kernel.partition("/")
+        try:
+            resp = await self.http.delete(f"{KAGGLE_API}/kernels/delete/{user}/{slug}", timeout=60.0,
+                                          headers={"Authorization": f"Bearer {self.kaggle_key}"})
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        if resp.status_code not in (200, 204):
+            return {"ok": False, "error": f"kernels/delete HTTP {resp.status_code}"}
+        self._last_restart = 0.0
+        return {"ok": True, "deleted": self.kernel, "source_kept": True}
+
     async def _kernel_active(self) -> tuple[bool, str]:
         """Whether Kaggle already has a run for this kernel that has not finished.
 

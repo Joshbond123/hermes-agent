@@ -155,6 +155,19 @@ class GpuPool:
         if source:
             self.backup._source = source
 
+    async def reset(self) -> Dict[str, Any]:
+        """Delete the active stuck kernel; the next start pushes a clean version."""
+        result = await self.primary.reset()
+        if result.get("ok"):
+            self._switch("primary", "kernel reset")
+            return result
+        if self.backup is not None:
+            spare = await self.backup.reset()
+            if spare.get("ok"):
+                self._switch("backup", "primary kernel reset failed")
+                return spare
+        return result
+
     async def stop(self, *, reason: str = "switched off by the operator", force: bool = False) -> Dict[str, Any]:
         return await self.active.stop(reason=reason, force=force)
 
