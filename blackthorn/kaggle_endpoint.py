@@ -381,6 +381,7 @@ class KaggleDirectEndpoint:
             return {"ok": False, "error": "a restart was requested moments ago; not repeating it yet"}
         if time.time() < self._quota_blocked_until:
             return {"ok": False, "quota": True, "error": self._quota_message or "weekly GPU quota reached"}
+        await self.kernel_control_key()
         active, kernel_status = await self._kernel_active()
         if active:
             return {"ok": False, "waiting": True,
@@ -451,6 +452,9 @@ class KaggleDirectEndpoint:
             if time.time() < self._quota_blocked_until:
                 return {**state, "recovery": {"ok": False, "quota": True,
                                               "error": self._quota_message or "weekly GPU quota reached"}}
+            # The kernel authenticates its register/heartbeat with this key. Load it even while
+            # waiting for a queued run, otherwise the first registration is rejected as unauthorised.
+            await self.kernel_control_key()
             active, kernel_status = await self._kernel_active()
             if active:
                 return {**state, "recovery": {"ok": False, "waiting": True,

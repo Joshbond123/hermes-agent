@@ -120,6 +120,7 @@ async def test_a_queued_kernel_is_not_pushed_again(monkeypatch):
     assert calls == [], "a queued run must be allowed to start before another is pushed"
     assert state["recovery"]["waiting"] is True
     assert "queued" in state["recovery"]["error"].lower()
+    assert ep.kernel_token, "the control key must be loaded even while the kernel is queued"
 
 
 async def test_a_manual_restart_also_waits_for_a_queued_kernel(monkeypatch):
