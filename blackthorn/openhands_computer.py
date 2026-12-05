@@ -868,6 +868,19 @@ class OpenHandsComputer:
         self.note_activity(f"tool:{path}")
         self._inflight += 1
         try:
+            # A cached "ready" is not a live proof. Probe the sockets and the kernel rule before
+            # every tool call; a dead tunnel closes the gate before the command can run.
+            if self._state == "ON" and self._shell is not None and self._privacy_ready and self.privacy is not None:
+                try:
+                    probe = await self.privacy.probe(self._shell)
+                except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
+                    probe = {"ok": False, "detail": type(exc).__name__}
+                if not probe.get("ok"):
+                    self._privacy_ready = False
+                    self._privacy_reason = str(probe.get("detail") or "privacy probe failed")
+                    self._privacy_checked_at = time.time()
+                    self._state, self._error = "BLOCKED", self._privacy_reason
+                    log.warning("privacy probe closed the gate: %s", self._privacy_reason)
             if self._state != "ON" or self._shell is None or not self._privacy_ready:
                 # A closed gate is not a reason to fail permanently: try to recover once (re-apply
                 # and re-verify), and only then refuse the call.
