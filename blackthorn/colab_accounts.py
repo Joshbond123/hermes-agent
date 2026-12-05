@@ -226,6 +226,17 @@ class ColabAccounts:
         text = out.decode("utf-8", "replace")
         return int(proc.returncode or 0), text
 
+    async def _session_name(self, account_id: str) -> str:
+        """The CLI ignores ``-s`` when it creates a runtime, so read the name it actually chose."""
+        code, text = await self._run(account_id, ["sessions"], timeout=60)
+        if code != 0:
+            return ""
+        for line in text.splitlines():
+            match = re.search(r"^\[\?\]\s+([^\s|]+)", line.strip())
+            if match:
+                return match.group(1)
+        return ""
+
     async def activate(self, account_id: str, gpu: str = "T4") -> Dict[str, Any]:
         """Start a GPU runtime for one account, keeping only one active runtime."""
         async with self._lock:
@@ -250,6 +261,12 @@ class ColabAccounts:
             runtime.update({"state": "error", "detail": text.strip()[-1200:]})
             await self._save()
             raise ColabError("colab_activate_failed", text.strip()[-1200:] or "The Colab runtime could not be created.")
+        actual = await self._session_name(account_id)
+        if not actual:
+            runtime.update({"state": "error", "detail": "the runtime was created but its session name could not be read"})
+            await self._save()
+            raise ColabError("colab_session_unknown", "The Colab runtime started but its session name is unknown.")
+        session = actual
         runtime.update({"state": "running", "gpu": gpu, "session": session, "detail": "runtime ready"})
         row["active"] = True
         await self._save()
@@ -279,15 +296,18 @@ class ColabAccounts:
                  or os.environ.get("HF_API_KEY") or "").strip()
         if not token:
             raise ColabError("hf_token_missing", "Set HF_TOKEN on the server before starting the Colab model.")
-        runtime.update({"state": "starting_model", "detail": "downloading model and starting llama.cpp"})
+        session = str(runtime.get("session") or "").strip() or await self._session_name(account_id)
+        if not session:
+            raise ColabError("colab_session_unknown", "Start the Colab GPU runtime before starting the model.")
+        runtime.update({"state": "starting_model", "session": session,
+                        "detail": "downloading model and starting llama.cpp"})
         row["active"] = True
         await self._save()
-        asyncio.create_task(self._serve_task(account_id, token))
+        asyncio.create_task(self._serve_task(account_id, token, session))
         return self._public(row)
 
-    async def _serve_task(self, account_id: str, hf_token: str) -> None:
+    async def _serve_task(self, account_id: str, hf_token: str, session: str) -> None:
         try:
-            session = f"blackthorn-{account_id}"
             code, text = await self._run(
                 account_id, ["exec", "-s", session, "-f", str(SERVE_SCRIPT), "--timeout", "1800",
                              "--env", f"HF_TOKEN={hf_token}"], timeout=2400)
