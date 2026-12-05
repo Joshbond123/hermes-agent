@@ -743,6 +743,19 @@ class ColabCodeBody(BaseModel):
     code: str = ""
 
 
+class ColabActivateBody(BaseModel):
+    gpu: str = "T4"
+
+
+class ColabServeBody(BaseModel):
+    hf_token: str = ""
+
+
+class ColabRegisterBody(BaseModel):
+    url: str
+    model: str = ""
+
+
 def _colab(request: Request) -> Any:
     manager = getattr(svc(request), "colab", None)
     if manager is None:
@@ -787,6 +800,45 @@ async def colab_submit_code(request: Request, account_id: str, body: ColabCodeBo
 async def colab_remove(request: Request, account_id: str):
     try:
         return await _colab(request).remove(account_id)
+    except ColabError as exc:
+        raise _err(404, exc.code, exc.message) from exc
+
+
+@router.post("/api/colab/accounts/{account_id}/activate")
+async def colab_activate(request: Request, account_id: str, body: ColabActivateBody):
+    """Create a GPU runtime for one account and stop any other active runtime."""
+    try:
+        return {"account": await _colab(request).activate(account_id, body.gpu)}
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "colab_activate_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
+@router.post("/api/colab/accounts/{account_id}/serve")
+async def colab_serve(request: Request, account_id: str, body: ColabServeBody):
+    """Start llama.cpp in the background; the account's runtime status carries the URL."""
+    try:
+        return {"account": await _colab(request).serve(account_id, body.hf_token)}
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "colab_serve_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
+@router.post("/api/colab/accounts/{account_id}/register")
+async def colab_register(request: Request, account_id: str, body: ColabRegisterBody):
+    """Attach an already-running OpenAI-compatible endpoint to an account."""
+    try:
+        return {"account": await _colab(request).register(account_id, body.url, body.model)}
+    except ColabError as exc:
+        raise _err(409, exc.code, exc.message) from exc
+
+
+@router.post("/api/colab/accounts/{account_id}/stop")
+async def colab_stop(request: Request, account_id: str):
+    try:
+        return {"account": await _colab(request).stop(account_id)}
     except ColabError as exc:
         raise _err(404, exc.code, exc.message) from exc
 

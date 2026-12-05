@@ -176,6 +176,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     pool = GpuPool(kaggle, backup)
     from .colab_accounts import ColabAccounts
     colab = ColabAccounts(store)
+    pool.colab = colab
     # The catalogue resolves the hosted model against the endpoint's live address and health.
     resolver._live = pool
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,

@@ -31,6 +31,7 @@ SETTING = "colab_accounts"
 URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\?[^\s]+")
 KEYRING_SERVICE = "google-colab-cli"
 KEYRING_USER = "oauth_token"
+SERVE_SCRIPT = Path(__file__).with_name("scripts") / "colab_serve.py"
 
 
 class ColabError(Exception):
@@ -183,6 +184,191 @@ class ColabAccounts:
         except Exception as exc:  # noqa: BLE001 - the email is a label, not authorization
             log.debug("colab userinfo unavailable: %s", type(exc).__name__)
             return ""
+
+    # ------------------------------------------------------------------ runtime control
+    async def _row(self, account_id: str) -> Dict[str, Any]:
+        for row in await self._load():
+            if row.get("id") == account_id:
+                return row
+        raise ColabError("account_not_found", "That Colab account is no longer connected.")
+
+    async def _ensure(self, row: Dict[str, Any]) -> Path:
+        token = str(row.get("token") or "")
+        if not token:
+            raise ColabError("not_authorized", "This Colab account has no saved OAuth token; connect it again.")
+        home = self._home(row["id"])
+        home.mkdir(parents=True, exist_ok=True)
+        await self._keyring(home, token=token)
+        return home
+
+    async def _run(self, account_id: str, args: List[str], *, timeout: float = 180.0,
+                   extra_env: Optional[Dict[str, str]] = None) -> tuple[int, str]:
+        binary = self._binary()
+        if not binary:
+            raise ColabError("colab_cli_missing", "The official Colab CLI is not installed on this host.")
+        row = await self._row(account_id)
+        home = await self._ensure(row)
+        env = self._env(home)
+        if extra_env:
+            env.update(extra_env)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env=env)
+        except OSError as exc:
+            raise ColabError("colab_launch_failed", str(exc)) from exc
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise ColabError("colab_timeout", f"The Colab CLI did not finish within {int(timeout)}s.") from exc
+        text = out.decode("utf-8", "replace")
+        return int(proc.returncode or 0), text
+
+    async def activate(self, account_id: str, gpu: str = "T4") -> Dict[str, Any]:
+        """Start a GPU runtime for one account, keeping only one active runtime."""
+        async with self._lock:
+            row = await self._row(account_id)
+            rows = await self._load()
+            for other in rows:
+                if other.get("id") != account_id and other.get("active"):
+                    session = str((other.get("runtime") or {}).get("session") or "")
+                    if session:
+                        try:
+                            await self._run(other["id"], ["stop", "-s", session], timeout=90)
+                        except ColabError:
+                            pass
+                    other["active"] = False
+                    other.setdefault("runtime", {})["state"] = "not_started"
+            session = f"blackthorn-{account_id}"
+            runtime = row.setdefault("runtime", {})
+            runtime.update({"state": "starting", "gpu": gpu, "session": session, "detail": "requesting runtime"})
+            await self._save()
+        code, text = await self._run(account_id, ["new", "--gpu", gpu, "-s", session], timeout=600)
+        if code != 0:
+            runtime.update({"state": "error", "detail": text.strip()[-1200:]})
+            await self._save()
+            raise ColabError("colab_activate_failed", text.strip()[-1200:] or "The Colab runtime could not be created.")
+        runtime.update({"state": "running", "gpu": gpu, "session": session, "detail": "runtime ready"})
+        row["active"] = True
+        await self._save()
+        return self._public(row)
+
+    async def stop(self, account_id: str) -> Dict[str, Any]:
+        row = await self._row(account_id)
+        session = str((row.get("runtime") or {}).get("session") or f"blackthorn-{account_id}")
+        try:
+            await self._run(account_id, ["stop", "-s", session], timeout=120)
+        except ColabError:
+            pass
+        row.setdefault("runtime", {}).update({"state": "not_started", "detail": "stopped by the operator"})
+        row["active"] = False
+        await self._save()
+        return self._public(row)
+
+    async def serve(self, account_id: str, hf_token: str = "") -> Dict[str, Any]:
+        """Start the model server in the background; progress is visible through ``summary``."""
+        row = await self._row(account_id)
+        runtime = row.setdefault("runtime", {})
+        if runtime.get("state") == "serving" and runtime.get("base_url"):
+            return self._public(row)
+        if runtime.get("state") == "starting_model":
+            return self._public(row)
+        token = (hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
+                 or os.environ.get("HF_API_KEY") or "").strip()
+        if not token:
+            raise ColabError("hf_token_missing", "Set HF_TOKEN on the server before starting the Colab model.")
+        runtime.update({"state": "starting_model", "detail": "downloading model and starting llama.cpp"})
+        row["active"] = True
+        await self._save()
+        asyncio.create_task(self._serve_task(account_id, token))
+        return self._public(row)
+
+    async def _serve_task(self, account_id: str, hf_token: str) -> None:
+        try:
+            session = f"blackthorn-{account_id}"
+            code, text = await self._run(
+                account_id, ["exec", "-s", session, "-f", str(SERVE_SCRIPT), "--timeout", "1800",
+                             "--env", f"HF_TOKEN={hf_token}"], timeout=2400)
+            match = re.search(r"BLACKTHORN_URL=(https://\S+)", text)
+            if not match:
+                raise ColabError("serve_failed", text.strip()[-1600:] or "The Colab model did not publish a URL.")
+            url = match.group(1).strip()
+            status = re.search(r"BLACKTHORN_STATUS=(\{.*\})", text)
+            gpu = ""
+            if status:
+                try:
+                    gpu = str(json.loads(status.group(1)).get("gpu") or "")
+                except ValueError:
+                    pass
+            row = await self._row(account_id)
+            row.setdefault("runtime", {}).update({
+                "state": "serving", "base_url": url, "gpu": gpu,
+                "model": "orcarouter/Qwen3.8-27B-Uncensored",
+                "detail": "llama.cpp on Colab; OpenAI-compatible endpoint",
+            })
+            row["active"] = True
+            await self._save()
+            log.info("Colab model serving for %s at %s", account_id, url)
+        except Exception as exc:  # noqa: BLE001 - surface the reason in the panel
+            try:
+                row = await self._row(account_id)
+                row.setdefault("runtime", {}).update({
+                    "state": "error", "detail": f"{type(exc).__name__}: {str(exc)[-1200:]}",
+                })
+                await self._save()
+            except Exception:  # noqa: BLE001
+                pass
+            log.warning("Colab model start failed for %s: %s", account_id, exc)
+
+    async def register(self, account_id: str, url: str, model: str = "") -> Dict[str, Any]:
+        """Register an already-running OpenAI-compatible endpoint (used by recovery/manual paths)."""
+        clean = url.strip().rstrip("/")
+        if not clean.startswith("https://"):
+            raise ColabError("bad_url", "The Colab endpoint must be an https URL.")
+        row = await self._row(account_id)
+        row.setdefault("runtime", {}).update({
+            "state": "serving", "base_url": clean,
+            "model": model.strip() or "orcarouter/Qwen3.8-27B-Uncensored",
+            "detail": "endpoint registered manually",
+        })
+        row["active"] = True
+        await self._save()
+        return self._public(row)
+
+    @property
+    def live_endpoints(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for row in self._accounts or []:
+            runtime = row.get("runtime") or {}
+            if row.get("active") and runtime.get("state") == "serving" and runtime.get("base_url"):
+                out[str(runtime.get("model") or "orcarouter/Qwen3.8-27B-Uncensored")] = str(runtime["base_url"])
+        return out
+
+    @property
+    def colab_live(self) -> bool:
+        return bool(self.live_endpoints)
+
+    @property
+    def url(self) -> str:
+        endpoints = self.live_endpoints
+        return next(iter(endpoints.values()), "")
+
+    @property
+    def model(self) -> str:
+        return next(iter(self.live_endpoints), "")
+
+    @property
+    def key(self) -> str:
+        return "sk-local"
+
+    async def summary(self) -> Dict[str, Any]:
+        rows = await self.list()
+        return {"accounts": rows, "connected": sum(1 for r in rows if r.get("status") == "connected"),
+                "authorizing": sum(1 for r in rows if r.get("status") == "authorizing"),
+                "active": next((r["id"] for r in rows if r.get("active")), None),
+                "cli_installed": bool(self._binary())}
 
     # ------------------------------------------------------------------ OAuth flow
     async def connect(self, label: str = "") -> Dict[str, Any]:

@@ -25,6 +25,7 @@ class GpuPool:
         self._active = "primary"
         self._last_switch = 0.0
         self._history: list = []
+        self.colab = None
 
     # ------------------------------------------------------------------ selection
     @property
@@ -53,15 +54,31 @@ class GpuPool:
     # ------------------------------------------------------------------ pass-through
     # These mirror ``KaggleDirectEndpoint`` so callers do not need to know a pool exists.
     @property
+    def colab_live(self) -> bool:
+        return bool(getattr(self.colab, "colab_live", False))
+
+    @property
+    def live_endpoints(self) -> Dict[str, str]:
+        endpoints = dict(getattr(self.active, "live_endpoints", {}) or {})
+        endpoints.update(getattr(self.colab, "live_endpoints", {}) or {})
+        return endpoints
+
+    @property
     def key(self) -> str:
+        if self.colab_live:
+            return "sk-local"
         return getattr(self.active, "key", "")
 
     @property
     def model(self) -> str:
+        if self.colab_live:
+            return getattr(self.colab, "model", "")
         return getattr(self.active, "model", "")
 
     @property
     def url(self) -> str:
+        if self.colab_live:
+            return getattr(self.colab, "url", "")
         return getattr(self.active, "url", "")
 
     @property
@@ -70,6 +87,8 @@ class GpuPool:
 
     @property
     def label(self) -> str:
+        if self.colab_live:
+            return "Qwen3.8 27B (Colab GPU)"
         return getattr(self.active, "label", "")
 
     def busy_reason(self) -> str:
