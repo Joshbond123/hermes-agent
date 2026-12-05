@@ -226,6 +226,14 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                 log.warning("marked %s unfinished response(s) from a previous process as interrupted", swept)
         except Exception as exc:  # the UI reports storage trouble per request; the process must still come up
             log.error("storage not ready at startup: %s", exc)
+        if bt.colab is not None:
+            # The route resolver reads Colab's live endpoint synchronously. Load it before the
+            # first model-catalogue request so a persisted serving runtime is never reported as
+            # "no endpoint URL is configured" after a deploy or process restart.
+            try:
+                await bt.colab.hydrate()
+            except Exception as exc:  # noqa: BLE001 - a bad saved row must not stop the app
+                log.warning("Colab endpoint hydration failed: %s", type(exc).__name__)
         from .version import check_manifest
         integrity = check_manifest()
         if integrity.get("drift"):
