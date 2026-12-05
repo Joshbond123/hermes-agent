@@ -118,7 +118,9 @@ names_state() {
   # The bind mount can be denied on a hardened runtime. The preloaded shim is the layer every
   # agent command actually uses, so verify that view; an unshimmed reader is not the command path.
   if [ -r "$SHIM_SO" ]; then
-    host="$(LD_PRELOAD="$SHIM_SO" cat /proc/sys/kernel/hostname 2>/dev/null)"
+    local want
+    want="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+    host="$(BT_UNAME_NODENAME="$want" LD_PRELOAD="$SHIM_SO" cat /proc/sys/kernel/hostname 2>/dev/null)"
   fi
   [ -n "$host" ] || host="$(cat /proc/sys/kernel/hostname 2>/dev/null)"
   echo "proc_hostname=$host domain=$(cat /proc/sys/kernel/domainname 2>/dev/null)"
