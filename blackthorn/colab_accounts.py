@@ -371,18 +371,22 @@ class ColabAccounts:
                     pass
             row = await self._row(account_id)
             detail = "llama.cpp on Colab; OpenAI-compatible endpoint"
+            log_tail = []
             if status:
                 try:
                     parsed = json.loads(status.group(1))
                     offload = [str(x) for x in (parsed.get("offload") or []) if x]
+                    log_tail = [str(x) for x in (parsed.get("log_tail") or [])][-20:]
                     if offload:
                         detail += " · " + " | ".join(offload[-2:])
+                    else:
+                        detail += " · no GPU offload reported"
                 except ValueError:
                     pass
             row.setdefault("runtime", {}).update({
                 "state": "serving", "base_url": url, "gpu": gpu,
                 "model": "orcarouter/Qwen3.8-27B-Uncensored",
-                "detail": detail[:1200],
+                "detail": detail[:1200], "log_tail": log_tail,
             })
             row["active"] = True
             await self._save()

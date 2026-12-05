@@ -149,7 +149,8 @@ if "CUDA" not in devices.stdout:
 
 ngl = 99
 ctx = 4096
-cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", "8000",
+PORT = 8010
+cmd = [str(server), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(PORT),
        "-ngl", str(ngl), "-c", str(ctx), "--jinja", "--metrics", "--alias", MODEL_ID]
 # A 16 GB T4 cannot hold Q4_K_M (16.8 GB): llama.cpp silently leaves layers on the CPU and
 # prompt processing drops to ~0.25 tok/s. This public IQ2_M file is 10.62 GB, so every layer
@@ -165,7 +166,7 @@ while time.time() < deadline:
     if server_proc.poll() is not None:
         raise SystemExit(f"llama-server exited {server_proc.returncode}; see {ROOT / 'serve.log'}")
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=5) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=5) as response:
             if response.status == 200:
                 break
     except Exception:
@@ -208,7 +209,7 @@ try:
         )
         cloudflared.chmod(0o755)
     tunnel = subprocess.Popen(
-        [str(cloudflared), "tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate"],
+        [str(cloudflared), "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
     )
     (ROOT / "tunnel.pid").write_text(str(tunnel.pid))
@@ -222,7 +223,7 @@ if not url:
     ssh = subprocess.Popen(
         ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
          "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes",
-         "-R", "80:localhost:8000", "nokey@localhost.run"],
+         "-R", f"80:localhost:{PORT}", "nokey@localhost.run"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
     )
     (ROOT / "tunnel.pid").write_text(str(ssh.pid))
@@ -230,11 +231,12 @@ if not url:
 if not url:
     raise SystemExit("no tunnel URL")
 
-offload = [line.strip() for line in (ROOT / "serve.log").read_text(errors="replace").splitlines()
-           if "offload" in line.lower()][-8:]
+log_lines = (ROOT / "serve.log").read_text(errors="replace").splitlines()
+offload = [line.strip() for line in log_lines if "offload" in line.lower()][-8:]
 status = {"url": url, "model": MODEL_ID, "gpu": gpu, "vram_gb": vram, "ngl": ngl,
           "ctx": ctx, "pid": server_proc.pid, "started": int(time.time()),
-          "devices": devices.stdout.strip()[:500], "offload": offload}
+          "devices": devices.stdout.strip()[:500], "offload": offload,
+          "log_tail": log_lines[-30:]}
 (ROOT / "status.json").write_text(json.dumps(status))
 log("BLACKTHORN_URL=" + url)
 log("BLACKTHORN_STATUS=" + json.dumps(status))
