@@ -77,6 +77,22 @@ async def test_a_running_task_is_never_stopped_and_restarts_the_clock():
     assert time.time() - float(power["last_activity"]) < 5
 
 
+async def test_register_clears_a_stale_idle_stop():
+    ep = make_endpoint(serving=False)
+    await ep._save_power(stop_requested=True, stop_reason="idle 44 min",
+                         stop_requested_at=time.time() - 60)
+    await ep.register()
+    assert (await ep._power())["stop_requested"] is False
+
+
+async def test_register_preserves_a_manual_stop():
+    ep = make_endpoint(serving=False)
+    await ep._save_power(stop_requested=True, stop_reason="switched off by the operator",
+                         stop_requested_at=time.time() - 60)
+    await ep.register()
+    assert (await ep._power())["stop_requested"] is True
+
+
 async def test_the_switch_turns_the_gpu_back_on_and_the_kernel_is_told():
     ep = make_endpoint(serving=False)
     await ep.stop()
