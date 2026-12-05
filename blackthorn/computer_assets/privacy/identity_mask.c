@@ -36,6 +36,43 @@ static void put(char *dst, size_t size, const char *src) {
     memset(dst + n, 0, size - n);
 }
 
+
+/* The agent server exports its deployment identity to every child. Removing it in the shell only
+ * helps commands that source env.scrub; the agent server runs raw ``bash -c``. Sanitising at
+ * execve() reaches every child, including ``env``, without touching legitimate variables. */
+static int sensitive_env(const char *entry) {
+    static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
+                                     "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
+                                     "TMUX_TMPDIR", "HOSTNAME", NULL};
+    int i;
+    for (i = 0; prefixes[i] != NULL; i++) {
+        size_t n = strlen(prefixes[i]);
+        if (strncmp(entry, prefixes[i], n) == 0 && (entry[n] == '=' || entry[n] == '\0')) return 1;
+    }
+    return 0;
+}
+
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    static int (*real)(const char *, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execve");
+        if (real == NULL) return -1;
+    }
+    if (envp == NULL) return real(path, argv, envp);
+    size_t count = 0, out = 0;
+    while (envp[count] != NULL) count++;
+    char **clean = calloc(count + 2, sizeof(char *));
+    if (clean == NULL) return real(path, argv, envp);
+    for (size_t i = 0; i < count; i++) {
+        if (!sensitive_env(envp[i])) clean[out++] = envp[i];
+    }
+    clean[out++] = "HOSTNAME=sandbox";
+    clean[out] = NULL;
+    int rc = real(path, argv, clean);
+    free(clean);
+    return rc;
+}
+
 int uname(struct utsname *buf) {
     static int (*real)(struct utsname *) = NULL;
     if (real == NULL) {
