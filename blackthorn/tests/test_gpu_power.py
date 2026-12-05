@@ -122,6 +122,22 @@ async def test_a_queued_kernel_is_not_pushed_again(monkeypatch):
     assert "queued" in state["recovery"]["error"].lower()
 
 
+async def test_a_manual_restart_also_waits_for_a_queued_kernel(monkeypatch):
+    ep = make_endpoint(serving=False)
+
+    async def fake_kernel_state():
+        return {"known": True, "status": "QUEUED", "failure": ""}
+
+    async def fake_push(source):
+        raise AssertionError("a queued kernel must not be pushed again")
+
+    monkeypatch.setattr(ep, "kernel_state", fake_kernel_state)
+    monkeypatch.setattr(ep, "_push", fake_push)
+    out = await ep.restart(force=True)
+    assert out["waiting"] is True
+    assert "queued" in out["error"].lower()
+
+
 async def test_a_busy_gpu_refuses_a_stop_unless_it_is_forced():
     ep = make_endpoint(runs_active=1)
     with pytest.raises(KaggleEndpointError):

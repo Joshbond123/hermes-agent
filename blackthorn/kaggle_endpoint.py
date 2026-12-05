@@ -381,6 +381,11 @@ class KaggleDirectEndpoint:
             return {"ok": False, "error": "a restart was requested moments ago; not repeating it yet"}
         if time.time() < self._quota_blocked_until:
             return {"ok": False, "quota": True, "error": self._quota_message or "weekly GPU quota reached"}
+        active, kernel_status = await self._kernel_active()
+        if active:
+            return {"ok": False, "waiting": True,
+                    "error": f"Kaggle reports the kernel is {kernel_status.lower()}; "
+                             "not pushing another run"}
         if not getattr(self, "_source", ""):
             found = await self.discover()
             if not found.get("ok"):
