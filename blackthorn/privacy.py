@@ -191,7 +191,7 @@ class PrivacyManager:
         if not res["ok"]:
             state["error"] = (res.get("error") or res.get("output") or "")[:300]
         elif not state["ready"]:
-            if verification.get("passed") and not verification.get("same_profile"):
+            if verification.get("passed") and verification.get("same_profile") is False:
                 state["error"] = ("the privacy proof belongs to a different profile; "
                                   "the layer must be re-applied")
             elif not verification.get("ok"):

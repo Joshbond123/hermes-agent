@@ -75,6 +75,32 @@ static int is_cgroup(const char *path) {
     return strncmp(path, "/proc/", 6) == 0;
 }
 
+static int is_hostname(const char *path) {
+    return path != NULL && strcmp(path, "/proc/sys/kernel/hostname") == 0;
+}
+
+static const char *generic_hostname(void) {
+    static char path[96];
+    static int ready = 0;
+    const char *node;
+    if (ready) return path;
+    node = getenv("BT_UNAME_NODENAME");
+    if (node == NULL || node[0] == '\0') node = "sandbox";
+    snprintf(path, sizeof(path), "/tmp/.bt-hostname-%ld", (long)getpid());
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, node, strlen(node));
+        (void)ignored;
+        ignored = write(fd, "\n", 1);
+        (void)ignored;
+        close(fd);
+        ready = 1;
+        return path;
+    }
+    ready = 0;
+    return NULL;
+}
+
 static const char *generic_cgroup(void) {
     static char path[64];
     static int ready = 0;
@@ -93,8 +119,13 @@ static const char *generic_cgroup(void) {
 }
 
 static const char *redirect(const char *path) {
+    const char *fake;
+    if (is_hostname(path)) {
+        fake = generic_hostname();
+        return fake != NULL ? fake : path;
+    }
     if (!is_cgroup(path)) return path;
-    const char *fake = generic_cgroup();
+    fake = generic_cgroup();
     return fake != NULL ? fake : path;
 }
 

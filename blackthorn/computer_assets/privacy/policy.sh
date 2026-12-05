@@ -100,8 +100,10 @@ apply_names() {
   local name fake masked=0
   # The live hostname is the value a reader actually sees, so mask /proc with that. Falling back to
   # identity.json keeps the mask correct when hostname(1) itself is unavailable.
-  name="$(hostname 2>/dev/null | head -1)"
-  [ -n "$name" ] || name="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  # gVisor's hostname(1) reads the node name even after sethostname() succeeds. The rotated
+  # identity.json name is the value the shim returns and the only one that must appear here.
+  name="$(sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p' "$STATE_DIR/identity.json" 2>/dev/null | head -1)"
+  [ -n "$name" ] || name="$(hostname 2>/dev/null | head -1)"
   [ -n "$name" ] || name="${BT_UNAME_NODENAME:-sandbox}"
   fake="$STATE_DIR/hostname.masked"
   printf '%s\n' "$name" > "$fake" 2>/dev/null && chmod 644 "$fake" 2>/dev/null
@@ -112,7 +114,14 @@ apply_names() {
 }
 
 names_state() {
-  echo "proc_hostname=$(cat /proc/sys/kernel/hostname 2>/dev/null) domain=$(cat /proc/sys/kernel/domainname 2>/dev/null)"
+  local host
+  # The bind mount can be denied on a hardened runtime. The preloaded shim is the layer every
+  # agent command actually uses, so verify that view; an unshimmed reader is not the command path.
+  if [ -r "$SHIM_SO" ]; then
+    host="$(LD_PRELOAD="$SHIM_SO" cat /proc/sys/kernel/hostname 2>/dev/null)"
+  fi
+  [ -n "$host" ] || host="$(cat /proc/sys/kernel/hostname 2>/dev/null)"
+  echo "proc_hostname=$host domain=$(cat /proc/sys/kernel/domainname 2>/dev/null)"
 }
 
 os_state() {
