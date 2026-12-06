@@ -360,9 +360,8 @@ export BLACKTHORN_PRIVACY_MODE=$MODE
 # the kernel, but any command that prints its environment, attaches a crash report or hands env to
 # a child would carry the sandbox's name, its build and its cluster. A child shell is the right
 # place to drop them: the agent server process itself keeps what it needs.
-unset RUNTIME_ID RUNTIME_URL AI_AGENT SESSION_API_KEY OPENHANDS_BUILD_GIT_SHA OPENHANDS_BUILD_GIT_REF \\
-      OH_LLM_API_KEY_REFRESH_URL OH_LLM_API_KEY_REFRESH_HEADERS OH_LLM_API_KEY_REFRESH_BASE_URLS \\
-      OH_TELEMETRY_POSTHOG_API_KEY OH_TELEMETRY_POSTHOG_HOST OH_TELEMETRY_EXPORTER \\
+unset RUNTIME_ID RUNTIME_URL AI_AGENT OPENHANDS_BUILD_GIT_SHA OPENHANDS_BUILD_GIT_REF \\
+      OH_TELEMETRY_POSTHOG_HOST OH_TELEMETRY_EXPORTER \\
       OH_TELEMETRY_DEPLOYMENT_KIND OH_TELEMETRY_CONSENT \\
       KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT KUBERNETES_PORT KUBERNETES_PORT_443_TCP \\
       KUBERNETES_PORT_443_TCP_ADDR KUBERNETES_PORT_443_TCP_PORT KUBERNETES_PORT_443_TCP_PROTO \\
@@ -729,9 +728,14 @@ start_watch() {
 
 watch() {
   while true; do
-    wp_running || start_wp || true
+    # A live PID is not a live tunnel: WireGuard can stop completing handshakes while the
+    # process keeps its socket. Ask the tunnel to carry a request before deciding it is healthy.
+    if ! wp_running || ! tunnel_ok; then
+      start_wp || true
+    fi
     # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
-    pgrep -x tor >/dev/null 2>&1 || start_tor || true
+    # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
+    tor_running || start_tor || true
     if [ "$MODE" = "vpn+tor" ]; then
       port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
@@ -804,7 +808,7 @@ probe() {
   # DNS must answer through the layer. A closed DNSPort silently breaks every installer, and the
   # kill switch means there is no host resolver to fall back to.
   getent ahostsv4 example.com >/dev/null 2>&1 || { echo "system DNS does not resolve"; ok=1; }
-  pgrep -x tor >/dev/null 2>&1 || { echo "tor is not running"; ok=1; }
+  tor_running || { echo "tor is not running"; ok=1; }
   kill_active || { echo "kill switch absent"; ok=1; }
   [ "$ok" = 0 ] && echo "healthy"
   return "$ok"

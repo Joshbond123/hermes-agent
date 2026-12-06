@@ -18,8 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <spawn.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+
+extern char **environ;
 
 /* The preloaded shim is also installed in /etc/ld.so.preload, where no shell has exported
  * BT_UNAME_NODENAME yet. Fall back to a generic name instead of the host's UTS name. */
@@ -40,11 +43,30 @@ static void put(char *dst, size_t size, const char *src) {
 /* The agent server exports its deployment identity to every child. Removing it in the shell only
  * helps commands that source env.scrub; the agent server runs raw ``bash -c``. Sanitising at
  * execve() reaches every child, including ``env``, without touching legitimate variables. */
+/* Never strip a credential while stripping a fingerprint. A child that needs the service's
+ * key must still receive it; only the metadata that names the deployment is removed. */
+static int is_credential(const char *entry) {
+    static const char *markers[] = {"API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+                                    "CREDENTIAL", "AUTHORIZATION", "PRIVATE_KEY", "_KEY=", NULL};
+    const char *eq = strchr(entry, '=');
+    size_t name_len = eq ? (size_t)(eq - entry) : strlen(entry);
+    int i;
+    for (i = 0; markers[i] != NULL; i++) {
+        const char *m = markers[i];
+        size_t n = strlen(m);
+        if (n > name_len) continue;
+        if (strncmp(entry + name_len - n, m, n) == 0) return 1;
+        if (strstr(entry, m) != NULL && (size_t)(strstr(entry, m) - entry) < name_len) return 1;
+    }
+    return 0;
+}
+
 static int sensitive_env(const char *entry) {
     static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
                                      "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
                                      "TMUX_TMPDIR", "HOSTNAME", NULL};
     int i;
+    if (is_credential(entry)) return 0;
     for (i = 0; prefixes[i] != NULL; i++) {
         size_t n = strlen(prefixes[i]);
         if (strncmp(entry, prefixes[i], n) == 0) return 1;
@@ -52,23 +74,120 @@ static int sensitive_env(const char *entry) {
     return 0;
 }
 
-int execve(const char *path, char *const argv[], char *const envp[]) {
-    static int (*real)(const char *, char *const[], char *const[]) = NULL;
-    if (real == NULL) {
-        real = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execve");
-        if (real == NULL) return -1;
-    }
-    if (envp == NULL) return real(path, argv, envp);
+static char **clean_env(char *const envp[]) {
+    if (envp == NULL) return NULL;
     size_t count = 0, out = 0;
     while (envp[count] != NULL) count++;
     char **clean = calloc(count + 2, sizeof(char *));
-    if (clean == NULL) return real(path, argv, envp);
+    if (clean == NULL) return NULL;
     for (size_t i = 0; i < count; i++) {
         if (!sensitive_env(envp[i])) clean[out++] = envp[i];
     }
     clean[out++] = "HOSTNAME=sandbox";
     clean[out] = NULL;
+    return clean;
+}
+
+static int real_exec(const char *path, char *const argv[], char *const envp[]) {
+    static int (*real)(const char *, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execve");
+        if (real == NULL) return -1;
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(path, argv, envp);
     int rc = real(path, argv, clean);
+    free(clean);
+    return rc;
+}
+
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    return real_exec(path, argv, envp);
+}
+
+/* glibc implements execvp/execv/posix_spawn internally, so interposing only execve() leaves
+ * their children unsanitised. Route every common spawn path through the same filter. */
+int execv(const char *path, char *const argv[]) {
+    return real_exec(path, argv, environ);
+}
+
+int execvpe(const char *file, char *const argv[], char *const envp[]) {
+    static int (*real)(const char *, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(const char *, char *const[], char *const[]))dlsym(RTLD_NEXT, "execvpe");
+        if (real == NULL) return execve(file, argv, envp);
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(file, argv, envp);
+    int rc = real(file, argv, clean);
+    free(clean);
+    return rc;
+}
+
+int execvp(const char *file, char *const argv[]) {
+    return execvpe(file, argv, environ);
+}
+
+int execveat(int dirfd, const char *path, char *const argv[], char *const envp[], int flags) {
+    static int (*real)(int, const char *, char *const[], char *const[], int) = NULL;
+    if (real == NULL) {
+        real = (int (*)(int, const char *, char *const[], char *const[], int))dlsym(RTLD_NEXT, "execveat");
+        if (real == NULL) return -1;
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(dirfd, path, argv, envp, flags);
+    int rc = real(dirfd, path, argv, clean, flags);
+    free(clean);
+    return rc;
+}
+
+int fexecve(int fd, char *const argv[], char *const envp[]) {
+    static int (*real)(int, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(int, char *const[], char *const[]))dlsym(RTLD_NEXT, "fexecve");
+        if (real == NULL) return -1;
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(fd, argv, envp);
+    int rc = real(fd, argv, clean);
+    free(clean);
+    return rc;
+}
+
+int posix_spawn(pid_t *pid, const char *path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *attrp,
+                char *const argv[], char *const envp[]) {
+    static int (*real)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                       const posix_spawnattr_t *, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                        const posix_spawnattr_t *, char *const[], char *const[]))
+            dlsym(RTLD_NEXT, "posix_spawn");
+        if (real == NULL) return -1;
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(pid, path, file_actions, attrp, argv, envp);
+    int rc = real(pid, path, file_actions, attrp, argv, clean);
+    free(clean);
+    return rc;
+}
+
+int posix_spawnp(pid_t *pid, const char *file,
+                 const posix_spawn_file_actions_t *file_actions,
+                 const posix_spawnattr_t *attrp,
+                 char *const argv[], char *const envp[]) {
+    static int (*real)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                       const posix_spawnattr_t *, char *const[], char *const[]) = NULL;
+    if (real == NULL) {
+        real = (int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
+                        const posix_spawnattr_t *, char *const[], char *const[]))
+            dlsym(RTLD_NEXT, "posix_spawnp");
+        if (real == NULL) return -1;
+    }
+    char **clean = clean_env(envp);
+    if (clean == NULL) return real(pid, file, file_actions, attrp, argv, envp);
+    int rc = real(pid, file, file_actions, attrp, argv, clean);
     free(clean);
     return rc;
 }

@@ -197,7 +197,12 @@ export HOSTNAME=$host
 export BT_GENERIC_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 # The agent server exports its own deployment identifiers into every child. A command that prints
 # or forwards its environment must not name the product or the cluster, so remove them here.
-for _bt_v in \$(env | sed -n 's/^\(OH_[A-Za-z0-9_]*\|OPENHANDS_[A-Za-z0-9_]*\|RUNTIME_[A-Za-z0-9_]*\|KUBERNETES_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "\$_bt_v"; done
+for _bt_v in \$(env | sed -n 's/^\(OH_[A-Za-z0-9_]*\|OPENHANDS_[A-Za-z0-9_]*\|RUNTIME_[A-Za-z0-9_]*\|KUBERNETES_[A-Za-z0-9_]*\)=.*/\1/p'); do
+  case "$_bt_v" in
+    *API_KEY*|*APIKEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*CREDENTIAL*|*AUTHORIZATION*|*PRIVATE_KEY*|*_KEY) ;;
+    *) unset "$_bt_v" ;;
+  esac
+done
 unset _bt_v AI_AGENT CODE_SERVER_ROOT OPENVSCODE_SERVER_ROOT _PYI_ARCHIVE_FILE _PYI_LINUX_PROCESS_NAME TMUX_TMPDIR
 EOF
   chmod 644 "$STATE_DIR/env.scrub" 2>/dev/null || true
