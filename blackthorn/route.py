@@ -174,6 +174,8 @@ def context_tokens(default: int = DEFAULT_CONTEXT_TOKENS) -> int:
 # fails. Nothing here is invented: each option maps to a real endpoint configured by environment.
 # ==================================================================================================
 NVIDIA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b"
+NVIDIA_FALLBACK_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_FALLBACK_LABEL = "Nemotron 3.5 Super 120B"
 QWEN_MODEL_ID = "orcarouter/Qwen3.8-27B-Uncensored"
 QWEN_LABEL = "Qwen3.8 27B Uncensored"
 
@@ -263,13 +265,29 @@ def _inferway_keys() -> Tuple[str, ...]:
     return tuple(keys)
 
 
+def fallback_model(primary: str = "") -> str:
+    """The fast NVIDIA model used when the configured primary never starts.
+
+    NVIDIA's 550B Ultra endpoint can accept a connection and then never send a token. The fallback
+    is a different hosted model, so the task continues instead of burning six first-byte timeouts.
+    ``BLACKTHORN_FALLBACK_MODEL=""`` disables it.
+    """
+    primary = (primary or _env_or("BLACKTHORN_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL).strip()
+    raw = os.environ.get("BLACKTHORN_FALLBACK_MODEL")
+    configured = NVIDIA_FALLBACK_MODEL_ID if raw is None else raw.strip()
+    if configured and configured != primary:
+        return configured
+    return ""
+
+
 def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
     """Every model this deployment knows about, in the order the picker shows them."""
+    primary = _env_or("BLACKTHORN_MODEL", default_model) or default_model
     nvidia = ModelOption(
-        key=_env_or("BLACKTHORN_MODEL", default_model) or default_model,
-        label="Nemotron 3 Ultra",
+        key=primary,
+        label=_env_or("BLACKTHORN_MODEL_LABEL") or ("Nemotron 3 Ultra" if primary == DEFAULT_MODEL else primary),
         provider="nvidia",
-        model=_env_or("BLACKTHORN_MODEL", default_model) or default_model,
+        model=primary,
         base_url=(_env_or("NVIDIA_BASE_URL", DEFAULT_BASE_URL) or DEFAULT_BASE_URL).rstrip("/"),
         api_key=_env_or("NVIDIA_API_KEY"),
         detail="NVIDIA hosted API · long context · tool calling",
@@ -304,7 +322,20 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
         api_key=qwen_key if qwen_url else "",
         detail="Q6_K · served by llama.cpp on the Kaggle GPU · tool calling",
     )
-    return [nvidia, qwen, inferway]
+    options = [nvidia]
+    alt = fallback_model(primary)
+    if alt:
+        options.append(ModelOption(
+            key=alt,
+            label=NVIDIA_FALLBACK_LABEL,
+            provider="nvidia",
+            model=alt,
+            base_url=nvidia.base_url,
+            api_key=nvidia.api_key,
+            detail="NVIDIA hosted API · automatic fallback when the primary model stalls",
+        ))
+    options.extend([qwen, inferway])
+    return options
 
 
 class RouteResolver:
@@ -527,8 +558,10 @@ class RouteResolver:
         if not key:
             raise RouteError("model_unconfigured",
                              "No NVIDIA API key is configured on the server, so the model cannot answer.")
-        route = Route(url=self.base_url(), api_key=key, model=self.model_id(), status="ONLINE",
-                      provider="nvidia", label="Nemotron 3 Ultra", key=self.model_id(),
+        model_id = self.model_id()
+        label = _env("BLACKTHORN_MODEL_LABEL") or ("Nemotron 3 Ultra" if model_id == DEFAULT_MODEL else model_id)
+        route = Route(url=self.base_url(), api_key=key, model=model_id, status="ONLINE",
+                      provider="nvidia", label=label, key=model_id,
                       api_keys=(key,), key_ring=ApiKeyRing((key,)))
         self._cached = (now, route)
         return route

@@ -92,6 +92,21 @@ def test_identity_scrub_writes_a_literal_loop_not_an_expanded_one():
 
 
 @pytest.mark.skipif(gcc is None, reason="no compiler on this machine")
+def test_the_identity_layer_randomizes_the_mac_by_default():
+    source = (ASSET_DIR / "identity.sh").read_text()
+    assert 'BT_MAC_RANDOMIZE:-1' in source
+    assert "set_mac_random eth0" in source
+    # The gVisor default must not be accepted as an already-randomized address.
+    assert '1:02:*' not in source
+
+
+def test_privacy_verification_requires_a_randomized_mac():
+    from blackthorn import privacy
+    source = Path(privacy.__file__).read_text()
+    assert "MAC was not randomized" in source
+    assert "mac_state" in source
+
+
 def test_the_shim_removes_deployment_metadata_but_keeps_user_credentials(tmp_path):
     so = tmp_path / "identity_mask.so"
     build = subprocess.run([gcc, "-shared", "-fPIC", "-O2", "-o", str(so), str(SHIM), "-ldl"],

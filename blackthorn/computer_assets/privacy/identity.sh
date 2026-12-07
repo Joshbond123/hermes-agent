@@ -20,7 +20,7 @@ RUNTIME_ID="$BOOT_ID-$(stat -c %Y /proc/1 2>/dev/null || echo 0)"
 HOSTNAME_PREFIX="${BT_HOSTNAME_PREFIX:-sandbox}"
 # Measured on 2026-11-30: setting a new link address on eth0 stops egress for at least 60 s and
 # does not recover (gVisor keeps its own ARP/neighbour state). Off by default, opt-in per boot.
-MAC_RANDOMIZE="${BT_MAC_RANDOMIZE:-0}"
+MAC_RANDOMIZE="${BT_MAC_RANDOMIZE:-1}"
 
 as_root() {
   if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi
@@ -143,11 +143,16 @@ apply() {
   live_mac="$(cat /sys/class/net/eth0/address 2>/dev/null)"
   [ -n "$live_mac" ] || live_mac="$(ip -o link show eth0 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
   old_mac="$(json_get "$previous" mac)"
-  case "$MAC_RANDOMIZE:$(cat /sys/class/net/eth0/address 2>/dev/null)" in
-    0:*) mac_state="skipped: a link-address change breaks egress on this runtime (set BT_MAC_RANDOMIZE=1 to try)" ;;
-    1:02:*) mac_state="already-random" ;;
+  case "$MAC_RANDOMIZE" in
+    0) mac_state="skipped: BT_MAC_RANDOMIZE=0" ;;
     *)
-      if [ -f "$STATE_DIR/proxy.env" ]; then
+      # Keep a randomized address that this boot already installed; otherwise install a fresh
+      # locally-administered random address and prove the tunnel still answers. The gVisor default
+      # 02:00:00:00:00:01 is deliberately not accepted as "already random".
+      if [ -n "$old_mac" ] && [ "$old_mac" = "$live_mac" ] && case "$(json_get "$previous" mac_state)" in 02:*) true ;; *) false ;; esac; then
+        MAC_APPLIED="$live_mac"
+        mac_state="kept: randomized for this boot"
+      elif [ -f "$STATE_DIR/proxy.env" ]; then
         ensure_ip || true
         set_mac_random eth0
         case "$?" in
@@ -155,7 +160,8 @@ apply() {
             if tunnel_ok; then
               mac_state="$MAC_APPLIED"
             else
-              as_root ip link set dev eth0 address "$old_mac" 2>/dev/null
+              [ -n "$old_mac" ] && as_root ip link set dev eth0 address "$old_mac" 2>/dev/null
+              MAC_APPLIED=""
               mac_state="reverted: the tunnel stopped answering"
               refused="$refused mac"
             fi
