@@ -62,11 +62,25 @@ CLAIM_NOTE = ("[server] This turn executed NO tool successfully, yet the reply s
               "tool results show, or state plainly that it was not done and why. Never describe an action you "
               "did not perform.")
 
+PLAN_NOTE = ("[server] This is a multi-step task. Before executing it, call todo_list with a short plan of "
+             "2-8 concrete, verifiable steps in the order you will do them. Then work the plan one item at a "
+             "time and mark an item completed only after its tool result succeeds.")
+
+COMPLETION_EVIDENCE_NOTE = ("[server] The task list says the work is complete, but no successful action tool "
+                            "result in this session supports that claim. Mark the unsupported items pending, run "
+                            "the missing verification step now, or state plainly which items are unverified. Do "
+                            "not report completion from memory or from the plan alone.")
+
+FAILURE_NOTE = ("[server] That step failed. Reassess the plan before trying again: read the error above, update "
+                "the affected todo_list item, and use different arguments, a different tool, or a smaller "
+                "sub-step. Do not repeat the identical call unchanged; if it cannot work, say exactly why.")
+
 RESUME_NOTE = ("[server] The earliest part of this turn was compacted to fit the model's context window. "
                "Keep working from the tool results above until the user's request is genuinely complete, then "
                "report only what the recorded results show.")
 NOTE_PREFIXES = (FINALIZE_NOTE[:40], LENGTH_CONTINUE_NOTE[:40], CONTINUE_NOTE[:40], GATE_NOTE[:40], RESUME_NOTE[:40],
-                 STRATEGY_NOTE[:40], PLAN_ONLY_NOTE[:40], CLAIM_NOTE[:40], EVIDENCE_NOTE[:40],
+                 STRATEGY_NOTE[:40], PLAN_ONLY_NOTE[:40], CLAIM_NOTE[:40], EVIDENCE_NOTE[:40], PLAN_NOTE[:40],
+                 COMPLETION_EVIDENCE_NOTE[:40], FAILURE_NOTE[:40],
                  prompts.COMPACT_HEADER[:40])
 GATE_STEPS = 6                      # extra steps a run may spend on the completion gate
 # Strikes: an identical *completed* call repeated this many times is a genuine stall. Infrastructure
@@ -185,6 +199,9 @@ class AgentRun:
         self._repeat_total_cap = max(4, int(deps.settings.max_repeat_calls) * 4)
         self._nudges = 0
         self._exec_nudges = 0            # plan-only / unevidenced-claim corrections (bounded)
+        self._plan_nudged = False        # one request for a structured plan on a complex first step
+        self._completion_nudges = 0      # completion claims that no successful action supports
+        self._failure_notes = 0          # failed tool batches that asked for a changed plan
         self._evidence_rounds = 0        # one figure-check pass before a numeric answer is sent
         self._evidence_parts: List[str] = []   # every successful tool output of this run
         self.strategy_rounds = 0         # times the loop was broken by forcing a strategy change
@@ -472,6 +489,69 @@ class AgentRun:
     CLAIM_LANGUAGE = re.compile(
         r"\b(i (?:have )?(?:successfully )?(?:installed|created|written|built|deployed|ran|executed|tested|"
         r"cloned|downloaded|configured|set up|completed|finished the|verified))\b", re.I)
+
+    ACTION_LANGUAGE = re.compile(
+        r"\b(?:create|build|write|edit|install|deploy|run|execute|test|fix|debug|investigate|configure|"
+        r"set up|download|clone|scan|analy[sz]e|research|compare|migrate|implement|add|remove|delete|"
+        r"check|verify|find|list|read|open|upload|publish|commit|push|merge|restart|start|stop)\b", re.I)
+
+    def _is_action_request(self) -> bool:
+        """Whether the request asks for work, rather than a question or ordinary conversation."""
+        text = (self.user_message or "").strip()
+        if len(text) < 24:
+            return False
+        actions = self.ACTION_LANGUAGE.findall(text)
+        if not actions:
+            return False
+        # "What is X?" / "Why does X..." are questions even if they contain an action word.
+        question_only = text.endswith("?") and len(actions) == 1 and not re.search(
+            r"\b(?:please|then|and|after|before|using|with)\b", text, re.I)
+        return not question_only
+
+    def _needs_plan(self) -> bool:
+        """A long request with several actions benefits from an explicit, verifiable plan."""
+        if self.board is not None and self.board.items:
+            return False
+        text = (self.user_message or "").strip()
+        actions = self.ACTION_LANGUAGE.findall(text)
+        multi = (len(text) >= 120 and len(set(a.lower() for a in actions)) >= 2) or bool(
+            re.search(r"\b(?:plan|step[- ]by[- ]step|multi[- ]step|roadmap|then|after that)\b", text, re.I))
+        return multi and len(actions) >= 2
+
+    def _action_evidence(self) -> int:
+        """Successful calls that actually produced observable output, excluding plan bookkeeping."""
+        state_only = {"todo_list", "skill_load", "skill_read", "skill_search", "tool_search"}
+        entries = list(self.ledger) + list(self._prior_steps())
+        return sum(1 for entry in entries if isinstance(entry, dict) and entry.get("ok")
+                   and str(entry.get("n") or "") not in state_only
+                   and bool(str(entry.get("o") or "").strip()))
+
+    def _completion_note(self) -> Optional[str]:
+        """Do not let a plan marked complete stand without an action result behind it.
+
+        This is deliberately narrower than the plan gate: a task with no tools at all (a pure
+        question) is never forced to run one, and an item can still be completed after a real
+        read/exec result. It catches the specific failure where the model marks its own plan done
+        and writes a completion message without ever executing the steps.
+        """
+        if self._completion_nudges >= 2 or not self._is_action_request():
+            return None
+        if self._action_evidence() > 0:
+            return None
+        if self.board is not None and self.board.pending():
+            return None                    # the continuation gate already handles open items
+        if self.board is not None and self.board.items and not self.board.pending():
+            pass                           # a declared plan marked complete still needs evidence
+        elif self.board is None or not self.board.items:
+            # No plan was declared. A short "Done." after an action request is exactly the
+            # fabricated-completion case this gate exists to catch.
+            if self.tool_calls_total > 0:
+                return None
+        self._completion_nudges += 1
+        self.run.emit("notice", level="warn",
+                      text="The plan was marked complete without a successful action result; asking for the "
+                           "missing verification instead of accepting the claim.")
+        return COMPLETION_EVIDENCE_NOTE
 
     def _execution_note(self, result: StepResult) -> Optional[str]:
         """Catch a reply that describes work instead of doing it, or claims work that never ran.
@@ -918,6 +998,19 @@ class AgentRun:
                 self._messages.append({"role": "user", "content": self._finalize_note()})
             result = await self._model_step(self._messages, None if force_final else self._tools_for_step(self.steps))
             if result.calls and not force_final:
+                # Structured planning comes before action on a genuinely multi-step request. The
+                # model's first attempt is not executed: no tool has run yet, so asking it to write
+                # the plan costs one round trip and prevents a long, unverifiable chain.
+                if self._needs_plan() and not self._plan_nudged and not any(
+                        c.get("name") == "todo_list" for c in result.calls):
+                    self._plan_nudged = True
+                    if result.text.strip():
+                        self._messages.append({"role": "assistant", "content": result.text})
+                    self._messages.append({"role": "user", "content": PLAN_NOTE})
+                    self.steps += 1
+                    self.run.emit("notice", level="info",
+                                  text="This is a multi-step task; asking for a short verifiable plan before any action runs.")
+                    continue
                 await self._run_tools(result, self._messages)
                 continue
             if not result.text.strip() and empty_retries < 1:
@@ -953,6 +1046,15 @@ class AgentRun:
                 if result.text.strip():
                     self._messages.append({"role": "assistant", "content": result.text})
                 self._messages.append({"role": "user", "content": exec_note})
+                self.steps += 1
+                continue
+            # A plan that marks itself complete without a single successful action result is not a
+            # finished task. Bounded, and never applied to a pure question.
+            completion_note = self._completion_note()
+            if completion_note is not None and self.steps < s.max_steps + GATE_STEPS:
+                if result.text.strip():
+                    self._messages.append({"role": "assistant", "content": result.text})
+                self._messages.append({"role": "user", "content": completion_note})
                 self.steps += 1
                 continue
             # Last gate: an answer that quotes figures from a run that produced results is checked
@@ -1473,3 +1575,11 @@ class AgentRun:
         # Flush now: the ledger + parts must be durable before the model's next step, so a restart or a
         # crash resumes from results that really happened instead of an empty turn.
         await self._flush_now()
+        results = [result for _part, result, _duration in finished.values()]
+        if results and all(not result.ok for result in results) and self._failure_notes < 2:
+            # A failed batch is a plan event, not a reason to repeat it. Give the model one explicit
+            # instruction to reassess before it decides what to do next.
+            self._failure_notes += 1
+            messages.append({"role": "user", "content": FAILURE_NOTE})
+            self.run.emit("notice", level="warn",
+                          text="The step failed; asking the agent to reassess the plan instead of repeating it.")
