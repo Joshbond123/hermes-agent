@@ -131,6 +131,8 @@ apply() {
   fi
 
   if [ "$(hostname)" = "$host" ]; then host_ok=true; else set_hostname "$host" && host_ok=true || refused="$refused hostname"; fi
+  # A generic home path in the environment, while ~ still resolves to the real account directory.
+  if [ ! -e /home/user ]; then as_root ln -s /home/openhands /home/user 2>/dev/null || true; fi
   scrub_hosts "$host" || refused="$refused hosts-file"
   if [ "$(cat /etc/machine-id 2>/dev/null)" = "$machine" ]; then mid_ok=true
   else set_machine_id "$machine" && mid_ok=true || refused="$refused machine-id"; fi
@@ -194,6 +196,9 @@ EOF
   # A separate file from identity.env, which policy.sh owns for the uname shim's LD_PRELOAD.
   cat > "$STATE_DIR/env.scrub" <<EOF
 export HOSTNAME=$host
+export HOME=/home/user
+export USER=user
+export LOGNAME=user
 export BT_GENERIC_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 # The agent server exports its own deployment identifiers into every child. A command that prints
 # or forwards its environment must not name the product or the cluster, so remove them here.

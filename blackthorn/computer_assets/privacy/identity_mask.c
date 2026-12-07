@@ -46,7 +46,7 @@ static void put(char *dst, size_t size, const char *src) {
 static int sensitive_env(const char *entry) {
     static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
                                      "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
-                                     "TMUX_TMPDIR", "HOSTNAME", NULL};
+                                     "TMUX_TMPDIR", "HOSTNAME", "HOME=", "USER=", "LOGNAME=", NULL};
     int i;
     /* Deployment metadata is removed even when its name looks like a credential: the agent
      * server's refresh headers and telemetry key are product fingerprints, and no child command
@@ -62,7 +62,7 @@ static int sensitive_env(const char *entry) {
 static int is_sensitive_entry(const char *entry) {
     static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
                                      "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
-                                     "TMUX_TMPDIR", "HOSTNAME", NULL};
+                                     "TMUX_TMPDIR", "HOSTNAME", "HOME=", "USER=", "LOGNAME=", NULL};
     int i;
     for (i = 0; prefixes[i] != NULL; i++) {
         size_t n = strlen(prefixes[i]);
@@ -91,18 +91,26 @@ __attribute__((constructor)) static void scrub_process_env(void) {
         *dst = NULL;
     }
     setenv("HOSTNAME", node, 1);
+    /* The account path is a product name too. /home/user is a symlink to the real home, so
+     * programs that expand ~ still find their files while the environment says nothing. */
+    setenv("HOME", "/home/user", 1);
+    setenv("USER", "user", 1);
+    setenv("LOGNAME", "user", 1);
 }
 
 static char **clean_env(char *const envp[]) {
     if (envp == NULL) return NULL;
     size_t count = 0, out = 0;
     while (envp[count] != NULL) count++;
-    char **clean = calloc(count + 2, sizeof(char *));
+    char **clean = calloc(count + 5, sizeof(char *));
     if (clean == NULL) return NULL;
     for (size_t i = 0; i < count; i++) {
         if (!sensitive_env(envp[i])) clean[out++] = envp[i];
     }
     clean[out++] = "HOSTNAME=sandbox";
+    clean[out++] = "HOME=/home/user";
+    clean[out++] = "USER=user";
+    clean[out++] = "LOGNAME=user";
     clean[out] = NULL;
     return clean;
 }
