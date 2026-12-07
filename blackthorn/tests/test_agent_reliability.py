@@ -79,3 +79,84 @@ async def test_a_failed_step_asks_for_a_plan_change_instead_of_repeating_it(stac
     second = stack.backend.requests[1]["messages"]
     assert any(m.get("role") == "user" and "reassess the plan" in str(m.get("content")).lower()
                for m in second)
+
+
+# --------------------------------------------------------------------------- identical repeats: answer from the record
+#
+# Production loops (12-05/12-07: 14 of 28 tool turns) all had the same shape: the model re-issued a
+# call that had already succeeded, the server executed it a second time, then reported the third as
+# "ERROR: duplicate call suppressed" plus "That step failed ... before trying again". The model was
+# being told a successful step had failed and to try again - by the server - and it did.
+
+async def test_an_identical_repeat_is_answered_from_its_recorded_result_not_as_a_failure(stack):
+    stack.backend.exec_output = "sandbox-96c17cef\n"
+    same = lambda i: [sh("hostname", cid=f"h{i}"), finish("tool_calls")]  # noqa: E731
+    stack.backend.queue(same(1), same(2), same(3), same(4),
+                        [*say("The hostname is sandbox-96c17cef."), finish("stop")])
+    out = await stack.stream({"message": "run hostname and report the output"})
+    assert out.end["status"] == "stop"
+    executed = [c for c in stack.backend.computer_calls if c["name"] == "exec"]
+    assert len(executed) == 2, "the identical call runs only as often as max_repeat_calls, never more"
+    # What the model was told on the third call: the recorded result, with a plain note - not an error.
+    third = stack.backend.requests[3]["messages"]      # the request after the third call
+    tool_msgs = [m for m in third if m["role"] == "tool"]
+    last = tool_msgs[-1]["content"]
+    assert last.startswith("[server] Not re-run"), last
+    assert "sandbox-96c17cef" in last, "the repeat is answered with the result already obtained"
+    assert not last.startswith("ERROR:")
+    # No "That step failed ... try again" anywhere: nothing failed, and that note invited the repeat.
+    for req in stack.backend.requests:
+        for m in req["messages"]:
+            if m.get("role") == "user":
+                assert "reassess the plan" not in str(m.get("content", "")).lower()
+    assert not any("step failed" in n["text"].lower() for n in out.of("notice"))
+    # The repeat still counts as a stall (strike) and is announced, so a genuine loop is still caught.
+    assert any("repeated identical tool calls" in n["text"].lower() for n in out.of("notice"))
+    replayed = [e for e in out.of("tool.end") if "duplicate" in (e.get("error") or "")]
+    assert replayed and all("not re-run" in e["error"] for e in replayed)
+    assert all(e.get("output") == "sandbox-96c17cef" for e in replayed), "the UI shows the recorded output"
+    assert "sandbox-96c17cef" in out.text
+
+
+async def test_a_repeat_storm_ends_tool_use_with_the_recorded_result_in_the_final_note(stack):
+    stack.backend.exec_output = "sandbox-96c17cef\n"
+    same = lambda i: [sh("hostname", cid=f"h{i}"), finish("tool_calls")]  # noqa: E731
+    stack.backend.queue(same(1), same(2), same(3), same(4), same(5), same(6), same(7),
+                        [*say("The hostname is sandbox-96c17cef."), finish("stop")])
+    out = await stack.stream({"message": "run hostname and report the output"})
+    assert out.end["status"] == "stop"
+    executed = [c for c in stack.backend.computer_calls if c["name"] == "exec"]
+    assert len(executed) == 2, "a stalled call is never re-executed, not even after the strategy round"
+    assert out.end["steps"] <= 10
+    assert any("change approach" in n["text"].lower() for n in out.of("notice"))
+    assert any("stopped using tools (repeated identical tool calls)" in n["text"].lower()
+               for n in out.of("notice"))
+    # The forced final answer is written with the stalled call's result in front of the model, so
+    # the answer reports the output instead of the command (a live loop answered with the command).
+    final = stack.backend.requests[-1]
+    assert "tools" not in final
+    tail = str(final["messages"][-1].get("content") or "")
+    assert "Tool use is finished" in tail
+    assert "sandbox-96c17cef" in tail and "was not run again" in tail
+    assert "sandbox-96c17cef" in out.text
+
+
+async def test_a_different_call_after_a_replayed_duplicate_still_runs(stack):
+    stack.backend.exec_output = "root\n"
+    stack.backend.queue(
+        [sh("ls", cid="a1"), finish("tool_calls")],
+        [sh("ls", cid="a2"), finish("tool_calls")],
+        [sh("ls", cid="a3"), finish("tool_calls")],            # replayed from the record
+        [sh("whoami", cid="a4"), finish("tool_calls")],        # a different call runs normally
+        [*say("Listed the directory; the user is root."), finish("stop")],
+    )
+    out = await stack.stream({"message": "run ls, then whoami, and report both"})
+    assert out.end["status"] == "stop"
+    executed = [c["body"].get("command") for c in stack.backend.computer_calls if c["name"] == "exec"]
+    assert executed == ["ls", "ls", "whoami"]
+    ends = out.of("tool.end")
+    assert [e["status"] for e in ends] == ["ok", "ok", "error", "ok"]
+    assert "duplicate" in (ends[2].get("error") or "")
+    assert ends[3]["status"] == "ok" and out.end["status"] == "stop"
+    fourth = stack.backend.requests[4]["messages"]      # the request after the fourth call
+    assert [m for m in fourth if m["role"] == "tool"][-1]["content"].rstrip().endswith("root")
