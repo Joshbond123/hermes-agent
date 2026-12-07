@@ -660,7 +660,10 @@ class OpenHandsComputer:
         except Exception as exc:  # noqa: BLE001 - any gate failure is a closed gate
             result = {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}", "state": {}}
         self._privacy_ready = bool(result.get("ok"))
-        self._privacy_reason = str(result.get("reason") or ("verified" if self._privacy_ready else "not verified"))
+        reason = str(result.get("reason") or ("verified" if self._privacy_ready else "not verified")).strip()
+        if not self._privacy_ready and reason.lower() == "verified":
+            reason = "privacy verification failed"
+        self._privacy_reason = reason
         self._privacy_state = result.get("state") or {}
         self._privacy_checked_at = time.time()
         if self._privacy_ready:
@@ -1179,7 +1182,10 @@ class OpenHandsComputer:
             self._privacy_checked_at = time.time()
             return
         self._privacy_ready = False
-        self._privacy_reason = str(result.get("reason") or "privacy probe failed")
+        reason = str(result.get("reason") or "privacy probe failed").strip()
+        if reason.lower() == "verified":
+            reason = "privacy verification failed"
+        self._privacy_reason = reason
         self._privacy_checked_at = time.time()
         self._state, self._error = "BLOCKED", self._privacy_reason
 
@@ -1197,6 +1203,8 @@ class OpenHandsComputer:
         state["privacy_required"] = self._privacy_required
         state["privacy_ready"] = bool(self._privacy_ready)
         state["blocked"] = self._privacy_required and not self._privacy_ready
+        if not self._privacy_ready and not state.get("error"):
+            state["error"] = self._privacy_reason
         return state
 
     async def privacy_verify(self) -> Dict[str, Any]:
