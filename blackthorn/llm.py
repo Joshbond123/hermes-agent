@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import time
 from contextlib import AsyncExitStack
-from typing import Any, AsyncIterator, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
 from .route import Route
+
+log = logging.getLogger("blackthorn.llm")
 
 DEAD_TUNNEL_CODES = {404, 410, 502, 503, 504, 521, 522, 523, 524, 530}
 
@@ -262,6 +266,56 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
                       connect_timeout: float = 20.0, temperature: Optional[float] = None,
                       max_tokens: Optional[int] = None,
                       extra: Optional[Dict[str, Any]] = None) -> AsyncIterator[Dict[str, Any]]:
+    """One model request, with round-robin key rotation and credential failover.
+
+    Every call to this function consumes the next key in the route's ring, whether or not the
+    previous request succeeded. That is what makes rotation per-request rather than a reaction to
+    a failure. A rejected key (401/403) or a throttled one (429) is retried on the next key before
+    the run sees an error; once every key has been tried, the last real provider error is raised.
+    """
+    ring = getattr(route, "key_ring", None)
+    keys: Tuple[str, ...] = tuple(getattr(route, "api_keys", ()) or ())
+    if ring is None and keys:
+        from .route import ApiKeyRing
+        ring = ApiKeyRing(keys)
+    attempts = max(1, len(ring) if ring is not None else len(keys) or 1)
+    emitted = False
+    last: Optional[LLMError] = None
+    for attempt in range(attempts):
+        if ring is not None:
+            key, key_ident = await ring.next()
+        else:
+            key, key_ident = route.api_key, getattr(route, "key_id", "")
+        log.info("model request provider=%s model=%s key_id=%s attempt=%d/%d",
+                 route.provider, route.model, key_ident or "default", attempt + 1, attempts)
+        one = replace(route, api_key=key or route.api_key, key_id=key_ident)
+        try:
+            async for event in _stream_once(one, messages, client=client, tools=tools,
+                                            idle_timeout=idle_timeout, first_byte_timeout=first_byte_timeout,
+                                            connect_timeout=connect_timeout, temperature=temperature,
+                                            max_tokens=max_tokens, extra=extra):
+                emitted = True
+                yield event
+            return
+        except LLMError as exc:
+            last = exc
+            # A provider that rejects or throttles this key is exactly what a key ring is for.
+            # Retrying is safe only before any token was accepted: replaying after output would
+            # duplicate visible text and tool calls.
+            if emitted or attempt + 1 >= attempts or exc.status not in (401, 403, 429):
+                raise
+            log.warning("model key %s failed with HTTP %s; rotating to the next key",
+                        key_ident or "default", exc.status)
+    if last is not None:
+        raise last
+
+
+async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: httpx.AsyncClient,
+                       tools: Optional[List[Dict[str, Any]]] = None, idle_timeout: float = 150.0,
+                       first_byte_timeout: float = 45.0,
+                       connect_timeout: float = 20.0, temperature: Optional[float] = None,
+                       max_tokens: Optional[int] = None,
+                       extra: Optional[Dict[str, Any]] = None) -> AsyncIterator[Dict[str, Any]]:
     """Yield normalised events: content | reasoning | tool | finish | usage.
 
     * ``content``   {"v": text}                       visible answer text
