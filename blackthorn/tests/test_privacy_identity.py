@@ -48,6 +48,7 @@ def test_policy_applies_and_measures_the_shim():
     assert "apply_shim >/dev/null" in source, "apply must actually run it"
     assert '"uname_shim"' in source, "the state file must report it"
     assert "chmod 644 /etc/ld.so.preload" in source, "the loader runs as the user; a root-only file is ignored"
+    assert "/home/user" in source, "the generic home alias must be created on policy apply"
 
 
 @pytest.mark.skipif(gcc is None, reason="no compiler on this machine")
@@ -105,6 +106,8 @@ def test_the_shim_removes_deployment_metadata_but_keeps_user_credentials(tmp_pat
     assert "OPENHANDS_RUNTIME" not in out
     assert "HOSTNAME=sandbox" in out
     assert "GITHUB_TOKEN=user-token" in out
+    assert "HOME=/home/user" in out
+    assert "USER=user" in out
 
 
 @pytest.mark.asyncio

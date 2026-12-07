@@ -316,6 +316,7 @@ apply() {
   apply_dmi >/dev/null
   apply_os >/dev/null
   apply_names >/dev/null
+  [ -e /home/user ] || as_root ln -s /home/openhands /home/user 2>/dev/null || true
   apply_shim >/dev/null
   apply_disk >/dev/null
   apply_stack >/dev/null
