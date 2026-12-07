@@ -660,7 +660,7 @@ class OpenHandsComputer:
         except Exception as exc:  # noqa: BLE001 - any gate failure is a closed gate
             result = {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}", "state": {}}
         self._privacy_ready = bool(result.get("ok"))
-        reason = str(result.get("reason") or ("verified" if self._privacy_ready else "not verified")).strip()
+        reason = str(result.get("reason") or ("verified" if self._privacy_ready else "not verified")).strip().splitlines()[0][:300]
         if not self._privacy_ready and reason.lower() == "verified":
             reason = "privacy verification failed"
         self._privacy_reason = reason
@@ -1080,6 +1080,8 @@ class OpenHandsComputer:
 
     async def status(self) -> Dict[str, Any]:
         await self._refresh_privacy_probe()
+        if self._privacy_required and not self._privacy_ready and self._state in ("ON", "BLOCKED"):
+            self._state, self._error = "BLOCKED", self._privacy_reason
         return {"state": self._state, "name": self._sandbox_id, "sandbox": self._sandbox_id,
                 "error": self._error, "agent_using": self.agent_using(), "runs_active": self._runs,
                 "agent_connected": self.agent_connected(),
@@ -1094,7 +1096,7 @@ class OpenHandsComputer:
                 "privacy_verified": bool(self._privacy_ready),
                 "privacy_reason": self._privacy_reason,
                 "privacy_checked_at": int(self._privacy_checked_at),
-                "blocked": self._state == "BLOCKED",
+                "blocked": self._state == "BLOCKED" or (self._privacy_required and not self._privacy_ready),
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
                                "last": (self.checkpoint.last if self.checkpoint else {})}}
 
@@ -1164,9 +1166,9 @@ class OpenHandsComputer:
         re-applies a dead layer. That is the difference between "the process remembers ready" and
         "this boot has a passing leak probe".
         """
-        if not self._privacy_ready or self._shell is None or self.privacy is None:
+        if self._shell is None or self.privacy is None:
             return
-        if time.time() - self._privacy_checked_at < 10:
+        if self._privacy_ready and time.time() - self._privacy_checked_at < 10:
             return
         try:
             if hasattr(self.privacy, "enforce"):
@@ -1178,11 +1180,14 @@ class OpenHandsComputer:
             result = {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}", "state": {}}
         if result.get("ok"):
             self._privacy_state = result.get("state") or self._privacy_state
+            self._privacy_ready = True
             self._privacy_reason = str(result.get("reason") or "verified")
             self._privacy_checked_at = time.time()
+            if self._state == "BLOCKED":
+                self._state, self._error = "ON", ""
             return
         self._privacy_ready = False
-        reason = str(result.get("reason") or "privacy probe failed").strip()
+        reason = str(result.get("reason") or "privacy probe failed").strip().splitlines()[0][:300]
         if reason.lower() == "verified":
             reason = "privacy verification failed"
         self._privacy_reason = reason
