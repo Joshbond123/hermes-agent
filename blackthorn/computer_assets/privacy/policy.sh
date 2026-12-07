@@ -175,7 +175,14 @@ apply_shim() {
   # The agent server runs commands without sourcing identity.env. Loading the same shim for every
   # dynamically linked process closes the raw /proc and uname view, not just the wrapped tools.
   if as_root sh -c "printf '%s\n' '$SHIM_SO' > /etc/ld.so.preload" 2>/dev/null; then
-    echo "shim=ready global=yes"
+    # The dynamic loader runs as the user. A root-only mode leaves every child unshimmed even
+    # though the file exists; make it readable, then verify that a child can actually load it.
+    as_root chmod 644 /etc/ld.so.preload 2>/dev/null || true
+    if [ -r /etc/ld.so.preload ]; then
+      echo "shim=ready global=yes"
+    else
+      echo "shim=ready global=no"
+    fi
   else
     echo "shim=ready global=no"
   fi
