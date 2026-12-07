@@ -299,10 +299,10 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
             return
         except LLMError as exc:
             last = exc
-            # A provider that rejects or throttles this key is exactly what a key ring is for.
-            # Retrying is safe only before any token was accepted: replaying after output would
-            # duplicate visible text and tool calls.
-            if emitted or attempt + 1 >= attempts or exc.status not in (401, 403, 429):
+            # A provider that rejects, throttles or reports an unfunded wallet for this key is exactly
+            # what a key ring is for. Retrying is safe only before any token was accepted:
+            # replaying after output would duplicate visible text and tool calls.
+            if emitted or attempt + 1 >= attempts or exc.status not in (401, 402, 403, 429):
                 raise
             log.warning("model key %s failed with HTTP %s; rotating to the next key",
                         key_ident or "default", exc.status)
