@@ -192,6 +192,24 @@ def test_key_lists_are_read_from_json_or_a_separated_string(monkeypatch):
     assert parse_key_list('["a", "b", "a"]') == ("a", "b")
     assert parse_key_list("a, b;c\nd") == ("a", "b", "c", "d")
     assert parse_key_list("[not json") == ("[not json",)
+    assert parse_key_list("[]") == (), "an empty JSON list is no keys, not a list holding the text []"
+    assert parse_key_list('["", "  "]') == ()
+
+
+async def test_removing_the_last_saved_key_falls_back_to_the_environment_keys(monkeypatch):
+    monkeypatch.setenv("INFERWAY_API_KEY_1", "inferway_live_env_one")
+    store = _Store()
+    resolver = RouteResolver(store)
+    store.raw = '["inferway_live_saved_one"]'
+    route = await resolver.refresh_inferway_keys(force=True)
+    assert route == ("inferway_live_saved_one",)
+    assert (await resolver.get(model=INFERWAY_MODEL)).api_keys == ("inferway_live_saved_one", "inferway_live_env_one")
+    store.raw = "[]"                                   # what Settings writes when the last key is removed
+    assert await resolver.refresh_inferway_keys(force=True) == ()
+    route = await resolver.get(model=INFERWAY_MODEL)
+    assert route.api_keys == ("inferway_live_env_one",), "the stored empty list must not become a phantom key"
+    assert route.key_ring.ids() == [key_id("inferway_live_env_one")]
+    assert route.api_key == "inferway_live_env_one"
 
 
 async def test_keys_added_in_settings_are_used_ahead_of_the_environment(monkeypatch):
