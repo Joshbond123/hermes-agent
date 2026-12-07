@@ -613,8 +613,11 @@ verify() {
   fi
   # WebRTC: only a browser can read a candidate, so the probe runs only when one is installed.
   # A candidate that names a private or loopback address is a leak; an empty list is a pass; a
-  # browser that cannot start is reported, not hidden.
-  if command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 \
+  # browser that cannot start is reported, not hidden. This CPU lacks SSE3, which upstream
+  # Chromium refuses to run on: no page can create a peer connection, so there is no WebRTC path.
+  if ! grep -qw sse3 /proc/cpuinfo 2>/dev/null; then
+    webrtc="not_applicable: this CPU lacks SSE3, so the installed browser cannot start"
+  elif command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 \
      || command -v google-chrome >/dev/null 2>&1 || command -v firefox >/dev/null 2>&1; then
     ice="$(timeout 100 bash "$STATE_DIR/browser.sh" --probe 2>/dev/null | tr -d '\n')"
     if [ -z "$ice" ]; then
@@ -637,7 +640,7 @@ verify() {
   if [ "$MODE" = "vpn+tor" ]; then
     { [ "$tor_ok" = true ] && [ -n "$tor" ]; } || passed=false
   fi
-  case "$webrtc" in LEAK*) passed=false ;; esac
+  case "$webrtc" in LEAK*|not_verified*) passed=false ;; esac
   cat > "$STATE_DIR/verify.json.tmp" <<EOF
 {"passed":$passed,"at":$now,"boot_id":"$boot","profile_sha":"$(profile_sha)","mode":"$MODE",
  "direct_egress":"$([ -z "$direct" ] && echo blocked || echo "$direct")",

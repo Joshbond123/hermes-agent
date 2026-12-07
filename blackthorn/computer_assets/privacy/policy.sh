@@ -262,9 +262,17 @@ apply_mac() {
   ifc="$(ip -o link show 2>/dev/null | awk -F': ' '$2 !~ /^lo/ {print $2; exit}' | cut -d@ -f1)"
   [ -n "$ifc" ] || { echo "absent: no interface"; return 0; }
   mac="$(cat "/sys/class/net/$ifc/address" 2>/dev/null)"
-  case "$mac" in 02:*) echo "neutral: $mac"; return 0;; esac
-  if as_root ip link set dev "$ifc" address 02:00:00:00:00:01 2>/dev/null; then
-    echo "set: 02:00:00:00:00:01 on $ifc"
+  [ -n "$mac" ] || mac="$(ip -o link show "$ifc" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
+  case "$mac" in
+    02:*) echo "neutral: $mac"; return 0 ;;
+    "") echo "unknown: MAC is not readable here; the identity layer owns it"; return 0 ;;
+  esac
+  # A vendor OUI is an infrastructure identifier. Never replace it with a fixed gVisor default;
+  # install a fresh locally administered address instead.
+  local neutral
+  neutral="02:$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n' | sed 's/../&:/g; s/:$//')"
+  if as_root ip link set dev "$ifc" address "$neutral" 2>/dev/null; then
+    echo "set: $neutral on $ifc"
   else
     echo "refused: no NET_ADMIN on $ifc"
   fi
