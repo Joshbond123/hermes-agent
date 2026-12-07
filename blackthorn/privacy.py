@@ -459,6 +459,17 @@ class PrivacyManager:
             drift = policy_state.get("drift") or policy_state.get("error") or "policy verify failed"
             data["ok"] = False
             data["error"] = f"security policy drift: {drift}"
+        # A randomized MAC is part of the identity gate. A skipped/reverted change, or the gVisor
+        # default address, means the machine still presents the host's stable link identity.
+        identity = await self._read_json(shell, "identity.json")
+        mac = str((identity or {}).get("mac") or "").lower()
+        mac_state = str((identity or {}).get("mac_state") or "").lower()
+        randomized = mac.startswith("02:") and mac != "02:00:00:00:00:01" and (
+            mac_state.startswith("02:") or mac_state.startswith("kept: randomized"))
+        data["identity"] = {"mac": mac, "mac_state": mac_state, "randomized": randomized}
+        if data["ok"] and not randomized:
+            data["ok"] = False
+            data["error"] = "the network interface MAC was not randomized for this boot"
         return data
 
     async def set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:

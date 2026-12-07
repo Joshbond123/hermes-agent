@@ -21,7 +21,7 @@ import httpx
 
 from . import prompts, recovery
 from .llm import ContextOverflow, LLMError, backoff_delay, server_context, stream_chat
-from .route import RouteError, RouteResolver
+from .route import DEFAULT_MODEL, RouteError, RouteResolver, fallback_model
 from .runs import Run
 from .tools import ToolContext, ToolRegistry, ToolResult, loads_args, redact
 
@@ -187,9 +187,11 @@ class AgentRun:
         self.previous_attempt = previous_attempt            # ledger of a discarded regenerate attempt
         self.resume_hint = resume_hint
         self.model = model
-        # The model this conversation asked for. It is fixed for the life of the run: switching the
-        # session's model mid-run must never silently swap the model executing the task.
+        # The model this conversation asked for. Switching the session's model mid-run must never
+        # silently swap the model; the one exception is the explicit stalled-primary fallback below,
+        # which emits a visible notice before it changes this field.
         self.requested_model = model
+        self._fallback_used = False
         self.parts: List[Dict[str, Any]] = []
         self.ledger: List[Dict[str, Any]] = []              # what ran in THIS turn, in completion order
         self._epoch = 0                                     # bumped by a successful write
@@ -1227,6 +1229,20 @@ class AgentRun:
                                      RESUME_NOTE + "\nReal user request (restated): " + self.user_message[:1400]})
                     self.run.emit("internal.compaction", stage="qwen_query_retry")
                     continue
+                # NVIDIA's 550B Ultra can accept the connection and never send a token. Do not
+                # spend six first-byte timeouts on it: switch once to the configured fast model,
+                # visibly, before any text was accepted.
+                if (not self._fallback_used and _text_len() == before and route.model == DEFAULT_MODEL
+                        and exc.code == "model_stalled"):
+                    alt = fallback_model(route.model)
+                    if alt:
+                        self._fallback_used = True
+                        self.requested_model = alt
+                        self.run.emit("notice", level="info", text=(
+                            f"{route.label or 'Nemotron 3 Ultra'} did not start within the first-byte limit; "
+                            f"continuing with {alt.split('/')[-1]} (attempt {attempt} of 6)."))
+                        self.deps.resolver.invalidate()
+                        continue
                 # Transport faults (edge timeout 524, dropped tunnel, stalled stream) are not
                 # the model failing: recover instead of killing a long run mid-task. A dead endpoint
                 # still fails fast (retryable=False on auth/protocol errors).

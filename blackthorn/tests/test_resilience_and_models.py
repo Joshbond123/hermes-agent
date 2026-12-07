@@ -211,6 +211,18 @@ async def test_switching_the_model_keeps_the_conversation_and_marks_it_explicit(
     assert refusal.json()["detail"]["code"] == "model_unknown"
 
 
+def test_the_stalled_nemotron_primary_has_a_listed_fast_fallback(monkeypatch):
+    from blackthorn.route import (DEFAULT_MODEL, NVIDIA_FALLBACK_MODEL_ID, fallback_model,
+                                  model_options)
+
+    monkeypatch.delenv("BLACKTHORN_FALLBACK_MODEL", raising=False)
+    assert fallback_model(DEFAULT_MODEL) == NVIDIA_FALLBACK_MODEL_ID
+    models = {o.model for o in model_options()}
+    assert NVIDIA_FALLBACK_MODEL_ID in models
+    monkeypatch.setenv("BLACKTHORN_FALLBACK_MODEL", "")
+    assert fallback_model(DEFAULT_MODEL) == "", "an empty setting must disable the fallback"
+
+
 def test_an_unconfigured_model_is_listed_with_its_reason_instead_of_being_offered():
     from blackthorn.route import model_options
 
