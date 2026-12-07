@@ -44,7 +44,7 @@ add_hosts_entry() {
 scrub_hosts() {
   local keep="$1" tmp="$STATE_DIR/hosts.new"
   awk -v keep="$keep" '
-    /^[[:space:]]*#/ { print; next }
+    /^[[:space:]]*#/ { if ($0 ~ /(Kubernetes|kube|gke)/) next; print; next }
     /(runtime-|openhands|gke-|sysbox|hermes)/ { next }
     { print }
   ' /etc/hosts > "$tmp" 2>/dev/null || return 1
