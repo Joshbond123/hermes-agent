@@ -191,6 +191,7 @@ def parse_key_list(raw: str) -> Tuple[str, ...]:
     if not text:
         return ()
     items: List[str] = []
+    parsed_as_list = False
     if text.startswith("["):
         try:
             loaded = json.loads(text)
@@ -198,7 +199,8 @@ def parse_key_list(raw: str) -> Tuple[str, ...]:
             loaded = None
         if isinstance(loaded, list):
             items = [str(x) for x in loaded]
-    if not items:
+            parsed_as_list = True
+    if not parsed_as_list:  # "[]" is a JSON list with no keys in it, not a list containing "[]"
         items = text.replace(";", ",").replace("\n", ",").split(",")
     keys: List[str] = []
     for key in items:

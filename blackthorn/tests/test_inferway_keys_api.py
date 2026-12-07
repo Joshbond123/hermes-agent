@@ -64,6 +64,12 @@ async def test_keys_added_in_settings_drive_the_inferway_route_and_are_never_ret
         route = await stack.services.resolver.get(model=INFERWAY_MODEL)
         assert route.api_keys == ("inferway_live_envkey_00000001",), "the environment key is untouched"
         assert json.loads(await stack.services.store.get_setting(INFERWAY_KEYS_SETTING)) == []
+        # The list endpoint re-reads the stored value: an empty list must stay empty, not turn into
+        # a phantom key made of the text "[]".
+        emptied = (await c.get(f"{stack.url}/api/inferway/keys")).json()
+        assert [k["source"] for k in emptied["keys"]] == ["environment"]
+        assert emptied["active"] == key_id("inferway_live_envkey_00000001")
+        assert (await stack.services.resolver.get(model=INFERWAY_MODEL)).api_keys == ("inferway_live_envkey_00000001",)
 
 
 async def test_a_key_added_in_settings_is_the_one_requests_are_sent_with(stack, monkeypatch):
