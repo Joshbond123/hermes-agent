@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field, replace
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger("blackthorn.route")
 
@@ -35,13 +36,27 @@ def key_id(key: str) -> str:
     return "key-" + hashlib.sha256(str(key or "").encode()).hexdigest()[:10]
 
 
-class ApiKeyRing:
-    """Round-robin keys for one provider, consumed by each outbound model request.
+_now = time.monotonic
 
-    The counter is guarded by an asyncio lock, so two concurrent runs cannot both read the same
-    index. The ring never exposes a key in its repr or in ``ids()``; callers get the secret only
-    from ``next()`` and are expected to pass it straight to the Authorization header.
+
+class ApiKeyRing:
+    """One key in use per provider, moved to the next key only when that key fails or is throttled.
+
+    The index is *sticky*: every request is sent with the key currently in use (``current()``), and
+    only ``advance()`` - called after the provider rejected the key (401/402/403) or throttled it
+    (429) - moves to the next one, where the ring then stays. Rotating on every request (the old
+    round-robin) sent every other request through a dead key and paused the run each time.
+
+    A key that was throttled is benched for the wait the provider asked for (60s when it said
+    nothing); one that was rejected is benched for longer, since a wallet can be topped up. A
+    benched key is skipped until its bench expires. The ring never exposes a key in its repr or in
+    ``ids()``; callers get the secret only from ``current()``/``advance()`` and pass it straight to
+    the Authorization header. Both are guarded by one asyncio lock, so two concurrent runs cannot
+    race the index.
     """
+
+    THROTTLE_BENCH_S = 60.0
+    REJECT_BENCH_S = 600.0
 
     def __init__(self, keys: Tuple[str, ...] = ()) -> None:
         cleaned: List[str] = []
@@ -51,6 +66,7 @@ class ApiKeyRing:
                 cleaned.append(key)
         self._keys = tuple(cleaned)
         self._index = 0
+        self._benched_until: Dict[int, float] = {}
         self._lock = asyncio.Lock()
 
     def __bool__(self) -> bool:
@@ -59,20 +75,54 @@ class ApiKeyRing:
     def __len__(self) -> int:
         return len(self._keys)
 
+    def keys(self) -> Tuple[str, ...]:
+        return self._keys
+
     def ids(self) -> List[str]:
         return [key_id(k) for k in self._keys]
 
-    def next_index(self) -> int:
-        return self._index
+    def current_id(self) -> str:
+        """Public id of the key in use ('' for an empty ring); never the key itself."""
+        return key_id(self._keys[self._index]) if self._keys else ""
 
-    async def next(self) -> Tuple[str, str]:
-        """The next key and its public identifier; each call advances the ring once."""
+    def _eligible(self, start: int) -> int:
+        """The first key from ``start`` on (wrapping) whose bench has expired.
+
+        When every key is benched, the one that recovers first is used: the request goes out with
+        it and the provider's answer decides, instead of the ring refusing to pick.
+        """
+        now = _now()
+        for offset in range(len(self._keys)):
+            index = (start + offset) % len(self._keys)
+            until = self._benched_until.get(index)
+            if until is None or until <= now:
+                self._benched_until.pop(index, None)
+                return index
+        return min(self._benched_until, key=self._benched_until.get) % len(self._keys)
+
+    async def current(self) -> Tuple[str, str]:
+        """The key in use and its public identifier. Does not advance the ring."""
         if not self._keys:
             return "", ""
         async with self._lock:
-            key = self._keys[self._index % len(self._keys)]
-            self._index += 1
-            return key, key_id(key)
+            self._index = self._eligible(self._index)
+            return self._keys[self._index], key_id(self._keys[self._index])
+
+    async def advance(self, *, status: Optional[int] = None, retry_after: Optional[float] = None) -> Tuple[str, str]:
+        """The key in use failed or was throttled: bench it, move to the next key and return it."""
+        if not self._keys:
+            return "", ""
+        async with self._lock:
+            if status == 429:
+                bench = max(1.0, float(retry_after or self.THROTTLE_BENCH_S))
+            elif status is not None:
+                bench = self.REJECT_BENCH_S
+            else:
+                bench = 0.0
+            if bench > 0:
+                self._benched_until[self._index] = _now() + bench
+            self._index = self._eligible(self._index + 1)
+            return self._keys[self._index], key_id(self._keys[self._index])
 
 
 @dataclass(frozen=True)
@@ -126,6 +176,36 @@ def context_tokens(default: int = DEFAULT_CONTEXT_TOKENS) -> int:
 NVIDIA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b"
 QWEN_MODEL_ID = "orcarouter/Qwen3.8-27B-Uncensored"
 QWEN_LABEL = "Qwen3.8 27B Uncensored"
+
+
+INFERWAY_KEYS_SETTING = "inferway_api_keys"   # state_meta: keys added in Settings, newest first
+
+
+def parse_key_list(raw: str) -> Tuple[str, ...]:
+    """Keys as stored in the settings: a JSON list, or a comma/semicolon/newline separated string.
+
+    Both spellings are accepted so a value written by hand (or by an older deployment) still loads;
+    blanks and duplicates are dropped, order is kept.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+    items: List[str] = []
+    if text.startswith("["):
+        try:
+            loaded = json.loads(text)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, list):
+            items = [str(x) for x in loaded]
+    if not items:
+        items = text.replace(";", ",").replace("\n", ",").split(",")
+    keys: List[str] = []
+    for key in items:
+        key = key.strip().strip('"').strip("'")
+        if key and key not in keys:
+            keys.append(key)
+    return tuple(keys)
 
 
 @dataclass(frozen=True)
@@ -237,6 +317,11 @@ class RouteResolver:
         self._default_model = default_model
         self._cached: Optional[tuple[float, Route]] = None
         self._rings: Dict[str, ApiKeyRing] = {}
+        # Inferway keys the owner added in Settings (stored in the database, newest first). They
+        # are read through the store asynchronously; the cache keeps the synchronous catalogue
+        # honest between reads.
+        self._stored_inferway: Tuple[str, ...] = ()
+        self._stored_inferway_at = 0.0
         # ``live`` is the Kaggle GPU. While its kernel is serving, the model it hosts has a real
         # endpoint even though no environment variable could have known it, so the catalogue is
         # resolved against that live address instead of the static configuration.
@@ -248,13 +333,58 @@ class RouteResolver:
         return option.provider == "llamacpp" or option.key == QWEN_MODEL_ID
 
     def _ring(self, option: ModelOption) -> ApiKeyRing:
-        """One stable ring per catalogue entry, so rotation survives across requests."""
-        keys = option.api_keys or ((option.api_key,) if option.api_key else ())
+        """One stable ring per catalogue entry, so the key in use survives across requests.
+
+        The ring is rebuilt only when the key set itself changes (a key added or removed in
+        Settings, or the environment edited), never on length alone: the key *in use* must not
+        reset just because a request came in.
+        """
+        keys = tuple(option.api_keys or ((option.api_key,) if option.api_key else ()))
         ring = self._rings.get(option.key)
-        if ring is None or len(ring) != len(keys):
-            ring = ApiKeyRing(tuple(keys))
+        if ring is None or ring.keys() != keys:
+            ring = ApiKeyRing(keys)
             self._rings[option.key] = ring
         return ring
+
+    def active_key_id(self, key: str) -> str:
+        """Public id of the key a catalogue entry is currently using ('' when it has none)."""
+        option = self.find(key)
+        return self._ring(option).current_id() if option is not None else ""
+
+    # -- Inferway keys from Settings -----------------------------------------------------
+    async def refresh_inferway_keys(self, *, force: bool = False, max_age: float = 15.0) -> Tuple[str, ...]:
+        """The Inferway keys saved in Settings, read through the store (briefly cached, never raises)."""
+        now = time.monotonic()
+        if not force and (self._store is None or now - self._stored_inferway_at < max_age):
+            return self._stored_inferway
+        self._stored_inferway_at = now
+        try:
+            raw = await self._store.get_setting(INFERWAY_KEYS_SETTING)
+        except Exception:  # noqa: BLE001 - a storage fault must not break model routing
+            return self._stored_inferway
+        self.set_inferway_keys(parse_key_list(raw))
+        return self._stored_inferway
+
+    def set_inferway_keys(self, keys: Tuple[str, ...]) -> None:
+        """Adopt the stored keys now; the Settings endpoints call this right after a save."""
+        keys = tuple(keys)
+        if keys != self._stored_inferway:
+            self._stored_inferway = keys
+            self._rings.pop(INFERWAY_MODEL, None)    # a different key set means a different ring
+
+    def inferway_keys(self) -> Tuple[str, ...]:
+        """Every Inferway key the deployment has: the ones added in Settings first, then the environment's."""
+        option = next((o for o in model_options(self._default_model) if o.key == INFERWAY_MODEL), None)
+        env = tuple(option.api_keys or ((option.api_key,) if option.api_key else ())) if option else ()
+        merged = list(self._stored_inferway)
+        merged += [k for k in env if k not in merged]
+        return tuple(merged)
+
+    def _with_inferway_keys(self, option: ModelOption) -> ModelOption:
+        merged = self.inferway_keys()
+        if not merged or (option.api_keys or (option.api_key,)) == merged:
+            return option
+        return replace(option, api_keys=merged, api_key=merged[0])
 
     # -- provider facts -------------------------------------------------------
     @property
@@ -272,8 +402,9 @@ class RouteResolver:
 
     def invalidate(self) -> None:
         self._cached = None
-        # Keys can be rotated in the environment between requests; rebuild rings on the next read.
-        self._rings.clear()
+        # Rings are not cleared here: the key in use is sticky by design, and ``_ring`` rebuilds a
+        # ring on its own whenever the key set really changes (environment or Settings edit).
+        self._stored_inferway_at = 0.0
 
     def describe(self) -> dict:
         """Non-secret description used by the health endpoint and the UI."""
@@ -282,6 +413,8 @@ class RouteResolver:
 
     def options(self) -> List[ModelOption]:
         options = model_options(self._default_model)
+        if self._stored_inferway:
+            options = [self._with_inferway_keys(o) if o.key == INFERWAY_MODEL else o for o in options]
         live = dict(getattr(self._live, "live_endpoints", {}) or {})
         if not live:
             return options
@@ -353,6 +486,7 @@ class RouteResolver:
         return {"models": models, "active": chosen, "default": default.key}
 
     async def get(self, *, force: bool = False, model: str = "") -> Route:
+        await self.refresh_inferway_keys()
         wanted = (model or "").strip()
         if wanted:
             option = self.find(wanted)

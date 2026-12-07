@@ -753,3 +753,11 @@ body { letter-spacing: -0.01em; }
 .cs-colab-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; width: 100%; }
 .cs-colab-actions .btn.small { height: 30px; padding: 0 9px; font-size: 12px; }
 .cs-colab-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; }
+
+/* Settings: Inferway API keys */
+.key-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.key-row { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); }
+.key-row .key-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.key-row .ok-text { white-space: nowrap; }
+.key-add { display: flex; align-items: flex-end; gap: 10px; }
+.key-add .field { flex: 1; }

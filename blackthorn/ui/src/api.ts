@@ -119,5 +119,10 @@ export const api = {
     get: () => request<{ prompt: string }>('/api/system-prompt').then((r) => r.prompt),
     put: (prompt: string) => request<{ ok: boolean }>('/api/system-prompt', { method: 'PUT', ...json({ prompt }) }),
   },
+  inferway: {
+    keys: () => request<import('./types').InferwayKeys>('/api/inferway/keys'),
+    add: (key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/inferway/keys', { method: 'POST', ...json({ key }) }),
+    remove: (id: string) => request<{ ok: boolean; total: number }>(`/api/inferway/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
   version: () => request<VersionInfo>('/api/version'),
 }
