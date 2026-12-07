@@ -11,6 +11,12 @@ no pings, so free instance hours are not spent on an empty page.
 The edge Worker covers the same window from outside. This process publishes the deadline to
 Cloudflare KV and the Worker's cron pings only while that deadline is in the future, which keeps
 working when this process cannot.
+
+Idle mode (opt-in, BLACKTHORN_KEEPALIVE_IDLE_INTERVAL_SECONDS): with no run active the loop still
+pings, on a slower cadence, so the site opens at once for a visitor arriving after a quiet spell
+instead of waiting out a cold start. It costs the free instance hours the default saves: a service
+kept awake all month uses up to 744 of the plan's 750 hours, so it is only worth it for an account
+whose free hours are not shared with other services.
 """
 
 from __future__ import annotations
@@ -29,10 +35,13 @@ DEFAULT_GRACE_S = 900.0
 DEFAULT_TICK_S = 30.0
 # KV free tier allows 1000 writes a day; publishing at most every five minutes stays well inside it.
 DEFAULT_PUBLISH_S = 300.0
+# Idle pings are off unless asked for; ten minutes is well inside Render's fifteen-minute window.
+DEFAULT_IDLE_INTERVAL_S = 0.0
+RECOMMENDED_IDLE_INTERVAL_S = 600.0
 
 
 class KeepAlive:
-    """Ping our own public URL while runs are active or recently active."""
+    """Ping our own public URL while runs are active or recently active; in idle mode, while nothing is."""
 
     def __init__(
         self,
@@ -43,6 +52,7 @@ class KeepAlive:
         grace: float = DEFAULT_GRACE_S,
         tick: float = DEFAULT_TICK_S,
         publish_interval: float = DEFAULT_PUBLISH_S,
+        idle_interval: float = DEFAULT_IDLE_INTERVAL_S,
         publisher: Optional[Callable[[float], Awaitable[None]]] = None,
         client: Optional[httpx.AsyncClient] = None,
     ):
@@ -51,6 +61,7 @@ class KeepAlive:
         self.interval = max(60.0, float(interval))
         self.grace = max(0.0, float(grace))
         self.tick = max(5.0, float(tick))
+        self.idle_interval = max(0.0, float(idle_interval))
         self.publish_interval = max(60.0, float(publish_interval))
         self.publisher = publisher
         self._client = client
@@ -77,6 +88,7 @@ class KeepAlive:
             "public_url": self.public_url,
             "interval_s": self.interval,
             "grace_s": self.grace,
+            "idle_interval_s": self.idle_interval,
             "pings": self._pings,
             "failures": self._failures,
             "last_ping": self._last_ping,
@@ -90,10 +102,12 @@ class KeepAlive:
     async def step(self) -> Dict[str, Any]:
         now = time.time()
         st = self.state()
-        if not st["awake"]:
+        if not st["awake"] and not self.idle_interval:
             return st
-        if self.public_url and (now - self._last_attempt) >= self.interval:
-            await self._ping(now)
+        # Active or in grace: the run cadence. Otherwise (idle mode only): the slower idle cadence.
+        interval = self.interval if st["awake"] else self.idle_interval
+        if self.public_url and (now - self._last_attempt) >= interval:
+            await self._ping(now, interval)
         if self.publisher is not None:
             if st["awake_until"] > self._published and (now - self._published_at) >= self.publish_interval:
                 try:
@@ -104,7 +118,8 @@ class KeepAlive:
                     self._last_error = f"publish: {type(exc).__name__}"
         return self.state()
 
-    async def _ping(self, now: float) -> None:
+    async def _ping(self, now: float, interval: Optional[float] = None) -> None:
+        interval = self.interval if interval is None else max(60.0, float(interval))
         self._last_attempt = now
         if self._client is None:
             # trust_env=False: a proxy variable in the host's environment must not turn the ping
@@ -124,7 +139,7 @@ class KeepAlive:
             self._last_error = type(exc).__name__
             # Retry in 30s rather than a full interval: one dropped packet must not cost the
             # 15-minute window.
-            self._last_attempt = time.time() - self.interval + 30.0
+            self._last_attempt = time.time() - interval + 30.0
 
     # ---- loop ----------------------------------------------------------------------------
     async def run(self) -> None:
@@ -212,5 +227,6 @@ def from_env(runs: Any) -> KeepAlive:
         interval=_f("BLACKTHORN_KEEPALIVE_INTERVAL_SECONDS", DEFAULT_INTERVAL_S),
         grace=_f("BLACKTHORN_KEEPALIVE_GRACE_SECONDS", DEFAULT_GRACE_S),
         tick=_f("BLACKTHORN_KEEPALIVE_TICK_SECONDS", DEFAULT_TICK_S),
+        idle_interval=_f("BLACKTHORN_KEEPALIVE_IDLE_INTERVAL_SECONDS", DEFAULT_IDLE_INTERVAL_S),
         publisher=publisher,
     )
