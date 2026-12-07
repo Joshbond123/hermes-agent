@@ -221,6 +221,10 @@ class AgentRun:
         self.malformed = 0
         self.seen: Dict[Tuple[str, str, int], int] = {}
         self.seen_total: Dict[Tuple[str, str], int] = {}   # lifetime cap per (tool, args), all epochs
+        # The last completed result of each (tool, args): what an identical repeat is answered with.
+        # Re-running a call whose result is already known executes nothing new, so the repeat is
+        # answered from this record instead of being reported to the model as a failed step.
+        self._recorded: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # Infrastructure recovery bookkeeping (see blackthorn/recovery.py). Calls that failed because
         # the provider VM expired are retried with backoff and never count as model repetition.
         self.infra_failures = 0
@@ -651,12 +655,25 @@ class AgentRun:
             lines.append(f"- {tool}({args}) -> {out[:300]}")
         return EVIDENCE_NOTE + ("\nTool results from this run:\n" + "\n".join(lines) if lines else "")
 
-    def _finalize_note(self) -> str:
+    def _finalize_note(self, stalled: bool = False) -> str:
+        note = FINALIZE_NOTE
+        recorded = self._recorded.get(self._stalled_key) if (stalled and self._stalled_key) else None
+        if recorded is not None:
+            # Tool use is ending because the model kept asking for a call that had already
+            # answered. Put that answer in front of it one last time, so the final response
+            # reports the result rather than the command (a live loop ended with the command
+            # itself as the "answer" although six correct results sat in the conversation).
+            result = str(recorded.get("content") or "").strip()
+            if len(result) > 1500:
+                result = result[:1500] + "\n[… clipped to fit …]"
+            note += (f"\nThe call you kept repeating, {self._stalled_key[0]} {self._stalled_key[1][:200]}, "
+                     f"was not run again. Its last recorded result was:\n{result}\n"
+                     "Answer from this result. Do not describe the command in place of its output.")
         pending = self.board.pending() if self.board is not None else []
         if not pending:
-            return FINALIZE_NOTE
+            return note
         listing = "\n".join(f"- {i['id']}: {prompts.one_line(i.get('content') or '', 80)}" for i in pending[:8])
-        return (FINALIZE_NOTE + f"\nThese items are still open: \n{listing}\n"
+        return (note + f"\nThese items are still open: \n{listing}\n"
                 "Say plainly which of them are not done and why. Do not imply they were completed.")
 
     def _maybe_flush(self) -> None:
@@ -994,7 +1011,8 @@ class AgentRun:
                     continue
                 force_final = True
                 self.run.emit("notice", level="warn", text=f"Stopped using tools ({reason}); writing the answer from what was gathered.")
-                self._messages.append({"role": "user", "content": self._finalize_note()})
+                self._messages.append({"role": "user", "content": self._finalize_note(
+                    stalled=self.strikes >= MAX_STRIKES and bool(self._stalled_key))})
             result = await self._model_step(self._messages, None if force_final else self._tools_for_step(self.steps))
             if result.calls and not force_final:
                 # Structured planning comes before action on a genuinely multi-step request. The
@@ -1330,6 +1348,36 @@ class AgentRun:
         return StepResult(text="".join(text_chunks), calls=calls, finish=finish)
 
     # ------------------------------------------------------------------ tools
+    @staticmethod
+    def _replay_duplicate(name: str, args_json: str, attempts: int, signature: str,
+                          recorded: Dict[str, Any]) -> ToolResult:
+        """Answer an identical repeat from the record instead of running it - or failing it.
+
+        The model asked for a call that already completed with these exact arguments and nothing
+        has changed since. The honest answer to that request is the result already obtained, so that
+        is what the tool message carries, with a server note saying plainly that it was not run
+        again and why. ``ok`` is False on purpose: nothing was executed, the repeat still counts as
+        a strike against a stalled approach (``recovery.classify`` reads the ``duplicate call`` error
+        prefix), and the UI shows it as not run. What the model must never be told is that the
+        *step* failed - it succeeded, and its result is right here.
+        """
+        note = (f"[server] Not re-run: this exact call ({name} {args_json[:200]}) already completed "
+                f"{attempts} time(s) in this turn and nothing has changed since, so running it again would "
+                "only return what you already have. Its recorded result is repeated below. Use it: vary "
+                "the arguments, use a different tool, or finish the task from this result. Do not call "
+                "it again unchanged.\n\n")
+        data = {"kind": "duplicate", "signature": signature, "replayed": True, "attempts": attempts}
+        for field in ("output", "exit_code"):
+            if recorded.get(field) is not None:
+                data[field] = recorded[field]
+        return ToolResult(
+            ok=False, content=note + str(recorded.get("content") or ""),
+            summary=redact(f"not re-run: identical call already completed {attempts} time(s); "
+                           f"recorded result repeated")[:240],
+            error=f"duplicate call not re-run: {name} was already run with these exact arguments "
+                  f"{attempts} times and its recorded result was repeated",
+            data=data, truncated=bool(recorded.get("truncated")))
+
     async def _run_tools(self, step: StepResult, messages: List[Dict[str, Any]]) -> None:
         s = self.deps.settings
         wire_calls = []
@@ -1392,6 +1440,15 @@ class AgentRun:
                         self.run.emit("notice", level="info",
                                       text="Repeated identical tool calls were suppressed; the agent is being asked "
                                            "to change approach instead of stopping.")
+                    recorded = self._recorded.get(key[:2])
+                    if recorded is not None:
+                        # The call already completed and its result is known. Answering the repeat
+                        # with that result is both true and useless to repeat: the model gets the
+                        # evidence it asked for, and nothing new can come of asking again. Reporting
+                        # it as an error (the old behaviour) told the model a step that had succeeded
+                        # had *failed* - and "read the error, then try again" is exactly what made a
+                        # persistence-primed model call the same tool over and over.
+                        return self._replay_duplicate(name, key[1], max(count, total), signature, recorded)
                     return ToolResult.failure(
                         f"duplicate call suppressed: {name} was already run with these exact arguments "
                         f"{max(count, total)} times",
@@ -1410,6 +1467,16 @@ class AgentRun:
                         self.seen_total[key[:2]] = self.seen_total.get(key[:2], 0) + 1
                         if verdict != "ok":
                             self.seen_infra.pop(signature, None)
+                        if result.ok:
+                            # Keep the answer to this exact call: an identical repeat (same arguments,
+                            # nothing changed since) is answered from it rather than executed or
+                            # reported as a failure.
+                            data = result.data or {}
+                            self._recorded[key[:2]] = {
+                                "content": result.content, "summary": result.summary,
+                                "output": data.get("output"), "exit_code": data.get("exit_code"),
+                                "truncated": bool(result.truncated),
+                            }
                     return result
                 # ---- infrastructure failure: the tool never ran. Recover and retry.
                 async with seen_lock:
@@ -1525,11 +1592,15 @@ class AgentRun:
                 observed = str((result.data or {}).get("output") or result.content or "")
                 if observed and sum(len(x) for x in self._evidence_parts) < 60000:
                     self._evidence_parts.append(redact(observed)[:6000])
+            replayed = (not result.ok and str((result.data or {}).get("kind") or "") == "duplicate"
+                        and result.data.get("replayed"))
             self.ledger.append({
                 "n": part["name"], "a": redact(preview)[:400], "ok": bool(result.ok),
-                "s": "ok" if result.ok else "error",
-                "e": redact(str(result.error or ""))[:300],
-                "o": redact(str((result.data or {}).get("output") or result.content or ""))[:400] if result.ok else "",
+                "s": "skipped" if replayed else ("ok" if result.ok else "error"),
+                "e": (redact(f"not re-run: identical call already completed {result.data.get('attempts')} time(s); "
+                             "its recorded result was repeated")[:300] if replayed else redact(str(result.error or ""))[:300]),
+                "o": (redact(str((result.data or {}).get("output") or ""))[:400]
+                      if (result.ok or replayed) else ""),
             })
             # Progress, not the tool's category, decides whether a repeat is meaningful.
             #
@@ -1581,7 +1652,15 @@ class AgentRun:
         # crash resumes from results that really happened instead of an empty turn.
         await self._flush_now()
         results = [result for _part, result, _duration in finished.values()]
-        if results and all(not result.ok for result in results) and self._failure_notes < 2:
+        def _genuine_failure(result: ToolResult) -> bool:
+            # A replayed duplicate is not a failed step: the call succeeded earlier and its result
+            # was just repeated. Adding "That step failed … before trying again" on top of it (the
+            # old behaviour) described a success as a failure and invited the very repeat it was
+            # meant to stop.
+            return not result.ok and not (str((result.data or {}).get("kind") or "") == "duplicate"
+                                          and result.data.get("replayed"))
+
+        if results and all(_genuine_failure(result) for result in results) and self._failure_notes < 2:
             # A failed batch is a plan event, not a reason to repeat it. Give the model one explicit
             # instruction to reassess before it decides what to do next.
             self._failure_notes += 1

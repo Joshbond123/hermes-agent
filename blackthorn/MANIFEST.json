@@ -4,7 +4,7 @@
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "1eee3a034b96fe73d72c7acf0dff851aa8744bb8b9ac1ed9602e33d2ff97672e",
   "blackthorn/__init__.py": "eef6506f5cb8c4d7430b1009c9f0c8843081d27f550435111ec3d0ce3720370c",
-  "blackthorn/agent.py": "c82c3f49c0455bd9ddab2fe3d39e0509fc1f06f5dae63074b9a9a07a59d0b274",
+  "blackthorn/agent.py": "2575514891929e4db436a90893f960270c71264ddf5afc3ebe80749898774c57",
   "blackthorn/api.py": "cdbdf99ceff147af22cd06ee81dcd598fbe5c4977ff695158501e643840db8d2",
   "blackthorn/app.py": "5d47ec9de110962fee25d20d803e00c3a8eb2c56792f144bddf7b6fd7ec15ed0",
   "blackthorn/auth.py": "2c4bdc7ecc547f0916e16bdbe5425a4727c699732f504e1170e3c0266620b43e",

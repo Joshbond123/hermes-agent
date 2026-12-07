@@ -201,8 +201,12 @@ async def test_genuine_repeat_of_a_successful_call_still_strikes():
 
     assert agent.strikes >= 1, "the third identical successful call is a real stall"
     last = [m for m in messages if m.get("role") == "tool"][-1]["content"]
-    assert "duplicate call suppressed" in last
-    assert "Change strategy" in last
+    # The repeat is answered from the record, not reported as a failure: the result is repeated
+    # to the model with a plain note, and the note asks for a changed approach.
+    assert not last.startswith("ERROR:"), last
+    assert "Not re-run" in last and "already completed 2 time(s)" in last
+    assert last.rstrip().endswith("437"), "the recorded result is what answers the repeat"
+    assert "vary the arguments" in last
 
 
 @pytest.mark.asyncio
