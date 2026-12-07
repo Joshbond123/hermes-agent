@@ -684,14 +684,14 @@ class OpenHandsComputer:
         self.note_activity("ensure_running")
         async with self._lock:
             if self._state == "ON" and self._shell is not None:
+                # Never hand back an attached machine on the strength of a remembered flag. A
+                # redeploy keeps the sandbox but loses the process; the persisted "ready" may
+                # describe a previous boot, so re-run the gate before any use.
+                await self._ensure_privacy_gate()
                 if not self._privacy_ready:
-                    # The gate was closed while the machine stayed attached: do not hand it back
-                    # until it passes again.
-                    await self._ensure_privacy_gate()
-                    if not self._privacy_ready:
-                        self._state, self._error = "BLOCKED", self._privacy_reason
-                        raise OpenHandsError("privacy_blocked",
-                                             f"The computer is blocked until privacy is verified: {self._privacy_reason}")
+                    self._state, self._error = "BLOCKED", self._privacy_reason
+                    raise OpenHandsError("privacy_blocked",
+                                         f"The computer is blocked until privacy is verified: {self._privacy_reason}")
                 # An attach that was already up (a redeploy, a resumed pod) still owes the browser
                 # its warm-up: the marker check is one cheap command and skips it when warm.
                 await self.provision_browser()
@@ -1154,18 +1154,34 @@ class OpenHandsComputer:
                 self._state, self._error = "BLOCKED", self._privacy_reason
 
     async def _refresh_privacy_probe(self) -> None:
-        """A status read must not repeat a cached "ready" after the tunnel has gone away."""
+        """A status read must not repeat a cached "ready" after the tunnel has gone away.
+
+        A liveness probe only proves the sockets exist; it does not prove the *verification* is
+        fresh for this boot. Enforce the full gate instead, which re-verifies an expired proof and
+        re-applies a dead layer. That is the difference between "the process remembers ready" and
+        "this boot has a passing leak probe".
+        """
         if not self._privacy_ready or self._shell is None or self.privacy is None:
             return
+        if time.time() - self._privacy_checked_at < 10:
+            return
         try:
-            probe = await self.privacy.probe(self._shell)
-        except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
-            probe = {"ok": False, "detail": type(exc).__name__}
-        if not probe.get("ok"):
-            self._privacy_ready = False
-            self._privacy_reason = str(probe.get("detail") or "privacy probe failed")
+            if hasattr(self.privacy, "enforce"):
+                result = await self.privacy.enforce(self._shell)
+            else:
+                result = {"ok": bool((await self.privacy.status(self._shell) or {}).get("ready")),
+                          "reason": "verified", "state": {}}
+        except Exception as exc:  # noqa: BLE001 - an unreadable gate is a closed gate
+            result = {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}", "state": {}}
+        if result.get("ok"):
+            self._privacy_state = result.get("state") or self._privacy_state
+            self._privacy_reason = str(result.get("reason") or "verified")
             self._privacy_checked_at = time.time()
-            self._state, self._error = "BLOCKED", self._privacy_reason
+            return
+        self._privacy_ready = False
+        self._privacy_reason = str(result.get("reason") or "privacy probe failed")
+        self._privacy_checked_at = time.time()
+        self._state, self._error = "BLOCKED", self._privacy_reason
 
     async def privacy_status(self) -> Dict[str, Any]:
         """What the privacy layer reports for this computer right now."""

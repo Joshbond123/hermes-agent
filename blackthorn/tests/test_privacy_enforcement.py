@@ -230,6 +230,18 @@ def test_ensure_running_becomes_ready_only_after_the_gate_passes():
     assert c._state == "ON"
 
 
+def test_status_rechecks_a_remembered_ready_with_the_full_gate():
+    gate = _Gate(False)
+    c = _computer(gate)
+    c._state, c._shell, c._privacy_ready, c._privacy_checked_at = "ON", Shell(), True, 0.0
+    c._inflight, c._runs, c._last_activity = 0, 0, time.time()
+    c.idle_stop_s, c.workspace, c._last_reason = 300, "/workspace", ""
+    out = asyncio.run(c.status())
+    assert gate.calls == 1
+    assert out["privacy_verified"] is False
+    assert out["state"] == "BLOCKED"
+
+
 def test_call_refuses_work_while_the_gate_is_closed():
     gate = _Gate(False)
     c = _computer(gate)

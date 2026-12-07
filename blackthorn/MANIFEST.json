@@ -38,7 +38,7 @@
   "blackthorn/llm.py": "d9cc1af03c2c3e9ce56d309da8ab85e8c295356fa5ab9e13a54809acdd0091fe",
   "blackthorn/malware_analyzer.py": "83187436a3a5fa9a6537120bc4e8c35213367e7b4245d909b38d04161c7e3fb4",
   "blackthorn/malware_lab.py": "34a8e41848033dcef01045bb5987fce76f85bedfbf7f157ed4574694db2c52ca",
-  "blackthorn/openhands_computer.py": "b4e8d210644586f057081639908e18e6d65d0ef628aec3d2aa194e464d65989b",
+  "blackthorn/openhands_computer.py": "5510ae1610c55d5ef6b430a5f7af150dfbfa2a27b2416cfe2b7f60c457e21be5",
   "blackthorn/privacy.py": "9a5afe3fae8190cadab550523c46437b8fa60aaa45308aecb7d58eaa9a241424",
   "blackthorn/prompts.py": "80448032119dc4056035de2e804cb17f674dd5db80c06567585d685d7a37b08d",
   "blackthorn/recovery.py": "a48158ac504e79325ed2f2337cafabfc3bc78c6553ce3d545fb4e023c315510e",
