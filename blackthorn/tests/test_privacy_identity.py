@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -77,3 +78,22 @@ def test_uname_and_cgroup_are_masked_for_real(tmp_path):
         capture_output=True, text=True, env=env)
     assert probe.returncode == 0, probe.stderr
     assert probe.stdout.splitlines() == ["6.8.0-generic", "0::/"]
+
+
+@pytest.mark.asyncio
+async def test_enforce_probes_before_trusting_a_ready_status(monkeypatch):
+    """A status file records the last apply; a killed tunnel must still close the gate."""
+    manager = PrivacyManager()
+    monkeypatch.setattr(manager, "status", AsyncMock(return_value={
+        "applied": True, "ok": True, "verified": True, "ready": True, "error": None}))
+    monkeypatch.setattr(manager, "probe", AsyncMock(return_value={
+        "ok": False, "detail": "wireproxy socket closed"}))
+    monkeypatch.setattr(manager, "ensure", AsyncMock(return_value={
+        "ok": False, "applied": False, "verified": False, "ready": False,
+        "error": "the tunnel is still down"}))
+
+    result = await manager.enforce(object())
+
+    assert result["ok"] is False
+    manager.probe.assert_awaited_once()
+    manager.ensure.assert_awaited_once()

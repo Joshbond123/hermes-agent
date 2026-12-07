@@ -213,7 +213,15 @@ class PrivacyManager:
             state = await self.status(shell)
         except Exception as exc:  # noqa: BLE001 - an unreadable state is a closed gate
             return {"ok": False, "reason": f"privacy status unreadable: {type(exc).__name__}", "state": {}}
-        if state.get("ready"):
+        # A status file records the last apply; it cannot prove the tunnel is still carrying
+        # traffic. Probe before trusting it, so a killed or hung tunnel closes the gate now
+        # instead of waiting for the next watchdog tick.
+        probe = await self.probe(shell)
+        if not probe.get("ok"):
+            state["ready"] = False
+            state["error"] = f"privacy probe failed: {probe.get('detail') or 'no detail'}"
+            reason = state["error"]
+        elif state.get("ready"):
             # A status file can say ready after a later policy change; check the live policy before
             # honouring it, and fall through to recovery when it has drifted.
             try:
