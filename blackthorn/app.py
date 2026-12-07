@@ -368,7 +368,11 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
         keepalive_task = None
         if keepalive.public_url:
             keepalive_task = asyncio.create_task(keepalive.run())
-            log.info("keep-alive: pinging %s every %ss while runs are active", keepalive.public_url, int(keepalive.interval))
+            if keepalive.idle_interval:
+                log.info("keep-alive: pinging %s every %ss while runs are active and every %ss while idle",
+                         keepalive.public_url, int(keepalive.interval), int(keepalive.idle_interval))
+            else:
+                log.info("keep-alive: pinging %s every %ss while runs are active", keepalive.public_url, int(keepalive.interval))
         else:
             log.warning("keep-alive: no BLACKTHORN_PUBLIC_URL/RENDER_EXTERNAL_URL; a long run can be stopped by the host")
         try:
