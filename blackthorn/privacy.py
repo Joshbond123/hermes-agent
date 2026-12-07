@@ -18,6 +18,7 @@ What is actually protected, and what is not, is written down in ``PRIVACY.md``. 
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -170,10 +171,19 @@ class PrivacyManager:
         # Applying is not proving. Run the leak probes and require a passing verdict for *this*
         # boot before the layer may be reported as ready; a failed probe leaves the computer blocked.
         verification: Dict[str, Any] = {}
-        try:
-            verification = await self.verify(shell)
-        except Exception as exc:  # noqa: BLE001 - a failed probe is a failed gate, not a crash
-            verification = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        # A freshly applied tunnel can need a few seconds before its resolver and exit path answer.
+        # Retry the probe, but only a later passing probe makes the gate ready; a persistent failure
+        # still leaves the computer blocked.
+        for attempt in range(3):
+            try:
+                verification = await self.verify(shell)
+            except Exception as exc:  # noqa: BLE001 - a failed probe is a failed gate, not a crash
+                verification = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            verification["attempts"] = attempt + 1
+            if verification.get("ok"):
+                break
+            if attempt < 2:
+                await asyncio.sleep(8 * (attempt + 1))
         try:
             state = await self.status(shell)
         except Exception as exc:  # noqa: BLE001 - the apply result is the truth, not the report
