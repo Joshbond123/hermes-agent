@@ -47,6 +47,7 @@ def test_policy_applies_and_measures_the_shim():
     assert "shim_state()" in source
     assert "apply_shim >/dev/null" in source, "apply must actually run it"
     assert '"uname_shim"' in source, "the state file must report it"
+    assert "chmod 644 /etc/ld.so.preload" in source, "the loader runs as the user; a root-only file is ignored"
 
 
 @pytest.mark.skipif(gcc is None, reason="no compiler on this machine")
