@@ -88,7 +88,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         proton_address=_env("PROTON_WG_ADDRESS", "PROTON_ADDRESS") or "10.2.0.2/32",
         proton_dns=_env("PROTON_WG_DNS", "PROTON_DNS") or "10.2.0.1",
         exclude_nodes=(os.environ.get("BLACKTHORN_PRIVACY_EXCLUDE_NODES") or "{us}").strip(),
-        verify_ttl=int(float(os.environ.get("BLACKTHORN_PRIVACY_VERIFY_TTL_SECONDS") or 1800)))
+        verify_ttl=int(float(os.environ.get("BLACKTHORN_PRIVACY_VERIFY_TTL_SECONDS") or 600)))
     checkpoint = None
     drive_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or "").strip()
     drive_repo = (os.environ.get("COMPUTER_DRIVE_REPO") or "").strip()

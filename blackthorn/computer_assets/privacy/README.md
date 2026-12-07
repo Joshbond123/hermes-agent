@@ -39,6 +39,17 @@ agent / curl / browser
                                             └─ Proton endpoint → Tor network → internet
 ```
 
+### Why the order is Proton-first, not Tor-first
+
+The requested chain "Tor first, then Proton" would require the Proton tunnel itself to run over a
+Tor circuit. WireGuard is UDP, and Tor carries TCP streams; `wireproxy` terminates WireGuard over
+UDP and cannot tunnel its handshake through a SOCKS proxy. The OpenVPN transport can run over TCP,
+but the supplied account has WireGuard credentials only and no OpenVPN profile/CA. Shipping an
+unverified OpenVPN-over-Tor chain would either fail closed (no network) or silently fall back to a
+direct connection, so it is not offered as a mode. The default `vpn` path is the closest valid
+alternative: Proton is the traffic exit, and Tor is still used for DNS. `vpn+tor` is available when
+a Tor exit is acceptable; it is explicitly Tor-final, not Proton-final.
+
 The kill switch is `nft` table `inet blackthorn`, output policy `drop`, allowing loopback, replies
 to connections the machine did not open (the OpenHands control plane), and UDP to the WireGuard
 endpoint only. If the tunnel dies, egress stops rather than falling back to the host network.

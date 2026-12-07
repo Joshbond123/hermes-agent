@@ -81,6 +81,21 @@ async def test_a_throttled_key_fails_over_to_the_next_key():
     assert seen == [keys[0], keys[1]]
 
 
+async def test_an_unfunded_key_fails_over_to_the_next_key():
+    keys = ("inferway_live_empty", "inferway_live_funded")
+    seen: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["authorization"].removeprefix("Bearer ")
+        seen.append(key)
+        if key == keys[0]:
+            return httpx.Response(402, json={"error": {"message": "Insufficient wallet balance"}})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse("funded"))
+
+    assert await _collect(_route(keys), httpx.MockTransport(handler)) == "funded"
+    assert seen == [keys[0], keys[1]]
+
+
 async def test_the_resolver_keeps_one_ring_across_route_lookups(monkeypatch):
     monkeypatch.setenv("INFERWAY_API_KEY_1", "inferway_live_one")
     monkeypatch.setenv("INFERWAY_API_KEY_2", "inferway_live_two")
