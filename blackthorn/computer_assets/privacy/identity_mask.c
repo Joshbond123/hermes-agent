@@ -43,35 +43,54 @@ static void put(char *dst, size_t size, const char *src) {
 /* The agent server exports its deployment identity to every child. Removing it in the shell only
  * helps commands that source env.scrub; the agent server runs raw ``bash -c``. Sanitising at
  * execve() reaches every child, including ``env``, without touching legitimate variables. */
-/* Never strip a credential while stripping a fingerprint. A child that needs the service's
- * key must still receive it; only the metadata that names the deployment is removed. */
-static int is_credential(const char *entry) {
-    static const char *markers[] = {"API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
-                                    "CREDENTIAL", "AUTHORIZATION", "PRIVATE_KEY", "_KEY=", NULL};
-    const char *eq = strchr(entry, '=');
-    size_t name_len = eq ? (size_t)(eq - entry) : strlen(entry);
-    int i;
-    for (i = 0; markers[i] != NULL; i++) {
-        const char *m = markers[i];
-        size_t n = strlen(m);
-        if (n > name_len) continue;
-        if (strncmp(entry + name_len - n, m, n) == 0) return 1;
-        if (strstr(entry, m) != NULL && (size_t)(strstr(entry, m) - entry) < name_len) return 1;
-    }
-    return 0;
-}
-
 static int sensitive_env(const char *entry) {
     static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
                                      "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
                                      "TMUX_TMPDIR", "HOSTNAME", NULL};
     int i;
-    if (is_credential(entry)) return 0;
+    /* Deployment metadata is removed even when its name looks like a credential: the agent
+     * server's refresh headers and telemetry key are product fingerprints, and no child command
+     * needs them. A user's own GITHUB_TOKEN/HF_TOKEN is not in these namespaces and survives. */
     for (i = 0; prefixes[i] != NULL; i++) {
         size_t n = strlen(prefixes[i]);
         if (strncmp(entry, prefixes[i], n) == 0) return 1;
     }
     return 0;
+}
+
+
+static int is_sensitive_entry(const char *entry) {
+    static const char *prefixes[] = {"OH_", "OPENHANDS_", "RUNTIME_", "KUBERNETES_", "AI_AGENT",
+                                     "CODE_SERVER_ROOT", "OPENVSCODE_SERVER_ROOT", "_PYI_",
+                                     "TMUX_TMPDIR", "HOSTNAME", NULL};
+    int i;
+    for (i = 0; prefixes[i] != NULL; i++) {
+        size_t n = strlen(prefixes[i]);
+        if (strncmp(entry, prefixes[i], n) == 0) return 1;
+    }
+    return 0;
+}
+
+/* A process that never calls execve (env(1), python reading os.environ) still exposes its own
+ * inherited environment. Scrub the copy this process received as soon as the shim loads; child
+ * processes then inherit the clean copy. User credentials such as GITHUB_TOKEN are not in the
+ * deployment namespaces and survive. */
+__attribute__((constructor)) static void scrub_process_env(void) {
+    char node[128] = "sandbox";
+    const char *configured = getenv("BT_UNAME_NODENAME");
+    if (configured != NULL && configured[0] != '\0') {
+        snprintf(node, sizeof(node), "%s", configured);
+    }
+    if (environ != NULL) {
+        char **src = environ;
+        char **dst = environ;
+        while (*src != NULL) {
+            if (!is_sensitive_entry(*src)) *dst++ = *src;
+            src++;
+        }
+        *dst = NULL;
+    }
+    setenv("HOSTNAME", node, 1);
 }
 
 static char **clean_env(char *const envp[]) {

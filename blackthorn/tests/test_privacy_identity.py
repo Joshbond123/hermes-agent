@@ -80,6 +80,32 @@ def test_uname_and_cgroup_are_masked_for_real(tmp_path):
     assert probe.stdout.splitlines() == ["6.8.0-generic", "0::/"]
 
 
+def test_identity_scrub_writes_a_literal_loop_not_an_expanded_one():
+    source = (ASSET_DIR / "identity.sh").read_text()
+    # The heredoc is expanded when it is written. A bare `$` in the loop body makes `set -u`
+    # abort after truncating env.scrub to zero bytes, which is a silent fingerprint leak.
+    assert 'unset "\\$_bt_v"' in source
+    assert 'case "$_bt_v"' not in source
+    assert '_bt_v=""' in source
+
+
+@pytest.mark.skipif(gcc is None, reason="no compiler on this machine")
+def test_the_shim_removes_deployment_metadata_but_keeps_user_credentials(tmp_path):
+    so = tmp_path / "identity_mask.so"
+    build = subprocess.run([gcc, "-shared", "-fPIC", "-O2", "-o", str(so), str(SHIM), "-ldl"],
+                           capture_output=True, text=True)
+    assert build.returncode == 0, build.stderr
+    env = dict(os.environ, LD_PRELOAD=str(so), BT_UNAME_NODENAME="sandbox-test1234",
+               HOSTNAME="runtime-leaky-pod", OH_INTERNAL_SERVER_URL="http://127.0.0.1:60000",
+               OPENHANDS_RUNTIME="leak", GITHUB_TOKEN="user-token")
+    out = subprocess.run(["/usr/bin/env"], capture_output=True, text=True, env=env).stdout
+    assert "runtime-leaky-pod" not in out
+    assert "OH_INTERNAL_SERVER_URL" not in out
+    assert "OPENHANDS_RUNTIME" not in out
+    assert "HOSTNAME=sandbox" in out
+    assert "GITHUB_TOKEN=user-token" in out
+
+
 @pytest.mark.asyncio
 async def test_enforce_probes_before_trusting_a_ready_status(monkeypatch):
     """A status file records the last apply; a killed tunnel must still close the gate."""
