@@ -1168,7 +1168,19 @@ class OpenHandsComputer:
         """
         if self._shell is None or self.privacy is None:
             return
-        if self._privacy_ready and time.time() - self._privacy_checked_at < 10:
+        # The liveness probe is cheap (sockets and the kernel rule, no network). Run it even inside
+        # the cached window so a killed tunnel closes the reported gate before any caller can use it.
+        try:
+            live = await self.privacy.probe(self._shell)
+        except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
+            live = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        if not live.get("ok"):
+            self._privacy_ready = False
+            self._privacy_reason = str(live.get("detail") or "privacy probe failed").strip().splitlines()[0][:300]
+            self._privacy_checked_at = time.time()
+            if self._state in ("ON", "BLOCKED"):
+                self._state, self._error = "BLOCKED", self._privacy_reason
+        elif self._privacy_ready and time.time() - self._privacy_checked_at < 10:
             return
         try:
             if hasattr(self.privacy, "enforce"):
