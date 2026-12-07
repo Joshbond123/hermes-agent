@@ -55,6 +55,19 @@ async def test_a_repeat_after_the_strategy_round_ends_tool_use_instead_of_loopin
     assert any("change approach" in n["text"].lower() for n in out.of("notice"))
 
 
+async def test_a_single_tool_result_is_enough_to_check_a_quoted_version(stack):
+    stack.backend.exec_output = "Python 3.13.15\n"
+    stack.backend.queue(
+        [sh("python3 --version"), finish("tool_calls")],
+        [*say("The computer reports Python 3.10."), finish("stop")],
+        [*say("The computer reports Python 3.13.15."), finish("stop")],
+    )
+    out = await stack.stream({"message": "Run python3 --version and report the version."})
+    assert out.end["status"] == "stop"
+    assert any("figures" in n["text"].lower() for n in out.of("notice"))
+    assert out.text.rstrip().endswith("3.13.15.")
+
+
 async def test_a_failed_step_asks_for_a_plan_change_instead_of_repeating_it(stack):
     stack.backend.queue(
         [call("read_file", {"path": "missing.txt"}, cid="f1"), finish("tool_calls")],

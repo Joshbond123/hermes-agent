@@ -1059,7 +1059,9 @@ class AgentRun:
             # Last gate: an answer that quotes figures from a run that produced results is checked
             # against those results before it is sent - mechanically for values that can be
             # compared (versions, sizes, counts, distributions), and once by the model for the rest.
-            if self.tool_calls_total >= 3 and result.text.strip():
+            # One successful tool result is enough: a live two-call run reported Python 3.10 when
+            # the tool had printed 3.13, and the old three-call threshold let it through.
+            if self._evidence_parts and result.text.strip():
                 unsupported = self._unsupported_claims(result.text)
                 if unsupported and self._evidence_rounds < 1 and self.steps < s.max_steps + GATE_STEPS:
                     self._evidence_rounds = 1
