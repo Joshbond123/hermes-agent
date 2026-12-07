@@ -100,6 +100,13 @@ def test_the_identity_layer_randomizes_the_mac_by_default():
     assert '1:02:*' not in source
 
 
+def test_the_policy_layer_never_rewrites_the_mac_to_a_fixed_default():
+    source = (ASSET_DIR / "policy.sh").read_text()
+    assert "address 02:00:00:00:00:01" not in source
+    assert "the identity layer owns it" in source
+    assert "od -An -N5 -tx1 /dev/urandom" in source
+
+
 def test_privacy_verification_requires_a_randomized_mac():
     from blackthorn import privacy
     source = Path(privacy.__file__).read_text()
