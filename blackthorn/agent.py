@@ -97,9 +97,9 @@ RATE_LIMIT_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_RATE_LIMIT_AT
 RUN_RESUME_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_RESUME_ATTEMPTS", "6") or 6)
 MAX_RECOVERY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_RECOVERY_ROUNDS", "3") or 3)
 # How many times a stalled loop may be answered with "change your approach" before the run
-# falls back to a final answer. Two rounds fixed the observed failure (the agent gave up on a
-# task it could still finish) without letting a genuinely impossible step run for ever.
-MAX_STRATEGY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_STRATEGY_ROUNDS", "2") or 2)
+# falls back to a final answer. One round is enough to let a different call run; repeating the
+# identical call after that is a genuine stall, not a recoverable one.
+MAX_STRATEGY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_STRATEGY_ROUNDS", "1") or 1)
 # Total attempts (including the first) for a tool call that fails for infrastructure reasons.
 COMPUTER_MAX_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_TOOL_ATTEMPTS", "3") or 3)
 
@@ -979,14 +979,13 @@ class AgentRun:
                 # A repeated call is a stalled *approach*, not necessarily a stalled task. Before
                 # ending tool use - which is what made the agent announce "stopped using tools" and
                 # answer from half-finished work - give the model a bounded chance to change strategy:
-                # forget the stalled signature so a genuinely different attempt can run, and tell it
-                # in plain words that the identical call is not the way forward.
+                # tell it in plain words that the identical call is not the way forward. A genuinely
+                # different call is not in the ledger, so it runs immediately.
                 if (self.strikes >= MAX_STRIKES and self.strategy_rounds < MAX_STRATEGY_ROUNDS):
                     self.strategy_rounds += 1
-                    self.seen.clear()
-                    if self._stalled_key:
-                        self.seen_total.pop(self._stalled_key, None)   # let that one step be retried once more
-                    self._epoch += 1
+                    # Keep the duplicate ledger intact: a different call is allowed immediately,
+                    # while the identical one stays suppressed. Clearing it (the old behaviour)
+                    # let the model repeat the same call for another full strike budget.
                     self.strikes = 0
                     self.run.emit("notice", level="info",
                                   text="The same step kept returning the same result; asking the agent to change approach "
@@ -1380,6 +1379,10 @@ class AgentRun:
                 if count >= s.max_repeat_calls or total >= self._repeat_total_cap:
                     self._stalled_signature = signature
                     self._stalled_key = key[:2]
+                    if self.strategy_rounds > 0:
+                        # The one strategy round already happened and the model still repeated the
+                        # identical call. Do not spend another full strike budget on it.
+                        self.strikes = max(self.strikes, MAX_STRIKES)
                     if signature not in self._repeat_announced:
                         # Say it out loud, once per stalled step. Silence here is what made the old
                         # behaviour confusing: the task simply stopped using tools with no reason.

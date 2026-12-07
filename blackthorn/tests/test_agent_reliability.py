@@ -44,6 +44,17 @@ async def test_a_plan_marked_complete_without_action_evidence_is_rejected(stack)
     assert "unverified" in out.text.lower()
 
 
+async def test_a_repeat_after_the_strategy_round_ends_tool_use_instead_of_looping(stack):
+    same = lambda i: [sh("whoami", cid=f"r{i}"), finish("tool_calls")]  # noqa: E731
+    stack.backend.queue(same(1), same(2), same(3), same(4), same(5), same(6), same(7),
+                        [*say("I already have the result: root"), finish("stop")])
+    out = await stack.stream({"message": "who am i"})
+    assert out.end["status"] == "stop"
+    assert len([c for c in stack.backend.computer_calls if c["name"] == "exec"]) == 2
+    assert out.end["steps"] <= 9, "a stalled call must not consume the whole step budget"
+    assert any("change approach" in n["text"].lower() for n in out.of("notice"))
+
+
 async def test_a_failed_step_asks_for_a_plan_change_instead_of_repeating_it(stack):
     stack.backend.queue(
         [call("read_file", {"path": "missing.txt"}, cid="f1"), finish("tool_calls")],
