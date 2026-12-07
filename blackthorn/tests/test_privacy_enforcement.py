@@ -240,6 +240,7 @@ def test_status_rechecks_a_remembered_ready_with_the_full_gate():
     assert gate.calls == 1
     assert out["privacy_verified"] is False
     assert out["state"] == "BLOCKED"
+    assert out["privacy_reason"] != "verified"
 
 
 def test_call_refuses_work_while_the_gate_is_closed():
