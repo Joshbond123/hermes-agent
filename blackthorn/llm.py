@@ -179,6 +179,10 @@ class EndpointGate:
     def cooldown_remaining(self) -> float:
         return max(0.0, self._cooldown_until - time.monotonic())
 
+    def release_cooldown(self) -> None:
+        """Lift the cooldown: the next request goes out on a different key that was not throttled."""
+        self._cooldown_until = 0.0
+
     async def enter(self) -> None:
         await self._slots.acquire()
         # The cooldown is checked *inside* the slot so a caller that queued during a throttle does
@@ -266,26 +270,27 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
                       connect_timeout: float = 20.0, temperature: Optional[float] = None,
                       max_tokens: Optional[int] = None,
                       extra: Optional[Dict[str, Any]] = None) -> AsyncIterator[Dict[str, Any]]:
-    """One model request, with round-robin key rotation and credential failover.
+    """One model request on the route's current key, with failover only when that key fails.
 
-    Every call to this function consumes the next key in the route's ring, whether or not the
-    previous request succeeded. That is what makes rotation per-request rather than a reaction to
-    a failure. A rejected key (401/403) or a throttled one (429) is retried on the next key before
-    the run sees an error; once every key has been tried, the last real provider error is raised.
+    The key is *sticky*: every request is sent with the key the ring is currently on, and only a
+    rejected (401/402/403) or throttled (429) key moves it to the next one, where it then stays.
+    Rotating on every request (the old round-robin) sent every other request through a dead key
+    and paused the run each time. Retrying is safe only before any token was accepted: replaying
+    after output would duplicate visible text and tool calls. Once every key has been tried, the
+    last real provider error is raised - the throttle rather than the rejection when both
+    happened, because waiting is what clears a throttle.
     """
     ring = getattr(route, "key_ring", None)
     keys: Tuple[str, ...] = tuple(getattr(route, "api_keys", ()) or ())
     if ring is None and keys:
         from .route import ApiKeyRing
         ring = ApiKeyRing(keys)
-    attempts = max(1, len(ring) if ring is not None else len(keys) or 1)
+    attempts = max(1, len(ring) if ring is not None else 1)
     emitted = False
     last: Optional[LLMError] = None
+    throttle: Optional[LLMError] = None
+    key, key_ident = (await ring.current()) if ring is not None else (route.api_key, getattr(route, "key_id", ""))
     for attempt in range(attempts):
-        if ring is not None:
-            key, key_ident = await ring.next()
-        else:
-            key, key_ident = route.api_key, getattr(route, "key_id", "")
         log.info("model request provider=%s model=%s key_id=%s attempt=%d/%d",
                  route.provider, route.model, key_ident or "default", attempt + 1, attempts)
         one = replace(route, api_key=key or route.api_key, key_id=key_ident)
@@ -299,15 +304,21 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
             return
         except LLMError as exc:
             last = exc
+            if exc.code == "model_rate_limited":
+                throttle = exc
             # A provider that rejects, throttles or reports an unfunded wallet for this key is exactly
             # what a key ring is for. Retrying is safe only before any token was accepted:
             # replaying after output would duplicate visible text and tool calls.
             if emitted or attempt + 1 >= attempts or exc.status not in (401, 402, 403, 429):
                 raise
-            log.warning("model key %s failed with HTTP %s; rotating to the next key",
+            log.warning("model key %s failed with HTTP %s; moving to the next key",
                         key_ident or "default", exc.status)
-    if last is not None:
-        raise last
+            previous = key_ident
+            key, key_ident = await ring.advance(status=exc.status, retry_after=getattr(exc, "retry_after", None))
+            if exc.status == 429 and key_ident != previous:
+                # The throttle was that key's, not the endpoint's: do not make the next key wait it out.
+                gate_for(route.url).release_cooldown()
+    raise throttle or last
 
 
 async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: httpx.AsyncClient,

@@ -9,7 +9,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field
 from . import prompts
 from .agent import AgentRun, Deps
 from .colab_accounts import ColabError
-from .route import RouteError, RouteResolver
+from .route import (INFERWAY_KEYS_SETTING, INFERWAY_MODEL, RouteError, RouteResolver, key_id as public_key_id,
+                    parse_key_list)
 from .runs import Run, RunManager
 from .store import ChatStore, NotFound
 from .tools import TaskBoard, ToolError, ToolRegistry
@@ -217,6 +218,7 @@ async def list_models(request: Request):
             active = str((await s.store.get_session(session_id)).get("model") or "")
         except Exception:  # noqa: BLE001 - an unknown session just means "the default model"
             active = ""
+    await s.resolver.refresh_inferway_keys()      # a key added in Settings shows in the picker at once
     return s.resolver.describe_all(active=active)
 
 
@@ -497,6 +499,82 @@ async def put_prompt(body: PromptBody, request: Request):
         raise _err(502, "storage_unavailable", "Could not save the system prompt (storage unavailable).")
     s.set_prompt_cache(body.prompt)
     return {"ok": True, "prompt": body.prompt}
+
+
+# --------------------------------------------------------------------------- Inferway API keys
+INFERWAY_KEY_MIN_LEN = 16
+
+
+class InferwayKeyBody(BaseModel):
+    key: str = Field(min_length=INFERWAY_KEY_MIN_LEN, max_length=512)
+
+
+def _key_label(key: str) -> str:
+    """What the UI shows for one key: its constant prefix, an ellipsis and the last four characters.
+
+    The full key never leaves the server; this is enough to tell two keys apart.
+    """
+    key = str(key or "")
+    return ("…" + key[-4:]) if len(key) <= 16 else f"{key[:15]}…{key[-4:]}"
+
+
+async def _read_setting(s: Any, key: str) -> str:
+    try:
+        return await s.store.get_setting(key)
+    except Exception:
+        raise _err(502, "storage_unavailable", "Could not read the saved keys (storage unavailable).")
+
+
+async def _write_inferway_keys(s: Any, keys: List[str]) -> None:
+    try:
+        await s.store.set_setting(INFERWAY_KEYS_SETTING, json.dumps(keys))
+    except Exception:
+        raise _err(502, "storage_unavailable", "Could not save the key (storage unavailable).")
+
+
+def _inferway_key_rows(stored: Tuple[str, ...], merged: Tuple[str, ...]) -> List[Dict[str, str]]:
+    return [{"id": public_key_id(k), "label": _key_label(k),
+             "source": "settings" if k in stored else "environment"} for k in merged]
+
+
+@router.get("/api/inferway/keys")
+async def list_inferway_keys(request: Request):
+    """The Inferway keys in use, by public id only. The key itself is never returned."""
+    s = svc(request)
+    stored = await s.resolver.refresh_inferway_keys(force=True)
+    return {"keys": _inferway_key_rows(stored, s.resolver.inferway_keys()),
+            "active": s.resolver.active_key_id(INFERWAY_MODEL), "rotation": "on-failure"}
+
+
+@router.post("/api/inferway/keys")
+async def add_inferway_key(body: InferwayKeyBody, request: Request):
+    """Add one Inferway key. There is no limit: every key is one more fallback for the model."""
+    s = svc(request)
+    key = body.key.strip()
+    if any(ch.isspace() for ch in key) or "," in key or ";" in key:
+        raise _err(400, "invalid_key", "An API key is a single token: paste one key, without spaces.")
+    stored = list(parse_key_list(await _read_setting(s, INFERWAY_KEYS_SETTING)))
+    added = key not in stored
+    if added:
+        stored.insert(0, key)                      # newest first
+        await _write_inferway_keys(s, stored)
+    s.resolver.set_inferway_keys(tuple(stored))
+    return {"ok": True, "added": added, "id": public_key_id(key), "label": _key_label(key), "total": len(stored)}
+
+
+@router.delete("/api/inferway/keys/{ident}")
+async def remove_inferway_key(ident: str, request: Request):
+    """Remove one key added in Settings (by its public id). Environment keys are managed on the host."""
+    s = svc(request)
+    stored = list(parse_key_list(await _read_setting(s, INFERWAY_KEYS_SETTING)))
+    remaining = [k for k in stored if public_key_id(k) != ident]
+    if len(remaining) == len(stored):
+        raise _err(404, "unknown_key", "That key is not in the saved list.")
+    await _write_inferway_keys(s, remaining)
+    s.resolver.set_inferway_keys(tuple(remaining))
+    return {"ok": True, "total": len(remaining)}
+
+
 
 
 # --------------------------------------------------------------------------- GPU

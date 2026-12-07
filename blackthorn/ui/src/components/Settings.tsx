@@ -1,7 +1,85 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
+import type { InferwayKey } from '../types'
 import { Dialog } from './Dialog'
 import { SystemPromptDialog } from './SystemPrompt'
+
+const INFERWAY_KEY_MIN = 16
+
+/** Inferway API keys saved on the server. Keys are added one at a time, with no limit. */
+function InferwayKeys() {
+  const [keys, setKeys] = useState<InferwayKey[]>([])
+  const [active, setActive] = useState('')
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const load = async () => {
+    const r = await api.inferway.keys()
+    setKeys(r.keys); setActive(r.active); setPhase('ready')
+  }
+  useEffect(() => {
+    load().catch((e) => { setError(e instanceof ApiError ? e.message : 'Could not load the Inferway keys.'); setPhase('error') })
+  }, [])
+
+  const add = async () => {
+    const key = value.trim()
+    setMessage(''); setError(null)
+    if (key.length < INFERWAY_KEY_MIN) { setError('Paste the whole key; it is longer than that.'); return }
+    setBusy(true)
+    try {
+      const r = await api.inferway.add(key)
+      setValue('')
+      setMessage(r.added ? `Key saved (${r.total} saved here). Blackthorn moves to another key only when the one in use fails.` : 'That key is already saved.')
+      await load()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not add the key.')
+    } finally { setBusy(false) }
+  }
+  const remove = async (id: string) => {
+    setBusy(true); setMessage(''); setError(null)
+    try {
+      await api.inferway.remove(id)
+      setMessage('Key removed.')
+      await load()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not remove the key.')
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <>
+      <p className="muted small">Keys for the Inferway model. Blackthorn keeps using one key and moves to the next only when a key is rejected or rate-limited. Add as many as you like.</p>
+      <ul className="key-list" data-testid="inferway-key-list">
+        {keys.map((k) => (
+          <li key={k.id} className="key-row" data-testid="inferway-key" data-source={k.source}>
+            <code className="key-label">{k.label}</code>
+            <span className="muted small">{k.source === 'settings' ? 'added here' : 'server environment'}</span>
+            {k.id === active && <span className="ok-text small" data-testid="inferway-key-active">in use</span>}
+            {k.source === 'settings' && (
+              <button type="button" className="btn small" disabled={busy} onClick={() => void remove(k.id)} aria-label={`Remove key ${k.label}`}>Remove</button>
+            )}
+          </li>
+        ))}
+        {phase === 'ready' && keys.length === 0 && <li className="muted small" data-testid="inferway-key-empty">No Inferway keys yet.</li>}
+      </ul>
+      <form className="key-add" onSubmit={(e) => { e.preventDefault(); void add() }}>
+        <label className="field">Inferway API key
+          <input type="password" autoComplete="off" spellCheck={false} value={value} data-testid="inferway-key-input"
+            placeholder="inferway_live_…" disabled={busy || phase !== 'ready'}
+            onChange={(e) => { setValue(e.target.value); setMessage('') }} />
+        </label>
+        <button className="btn" type="submit" disabled={busy || phase !== 'ready' || value.trim().length < INFERWAY_KEY_MIN} data-testid="inferway-key-add">
+          {busy ? 'Working…' : 'Add key'}
+        </button>
+      </form>
+      {error && <p className="error-text small" role="alert" data-testid="inferway-key-error">{error}</p>}
+      {message && <p className="ok-text small" role="status" data-testid="inferway-key-status">{message}</p>}
+    </>
+  )
+}
 
 export function SettingsDialog({
   theme,
@@ -52,6 +130,10 @@ export function SettingsDialog({
             >
               Edit system prompt
             </button>
+          </section>
+          <section className="settings-section">
+            <h3 className="settings-h">Inferway API keys</h3>
+            <InferwayKeys />
           </section>
           <section className="settings-section">
             <h3 className="settings-h">Account</h3>

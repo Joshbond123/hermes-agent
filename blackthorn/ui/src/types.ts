@@ -190,3 +190,7 @@ export type ServerEvent =
   | (Base & { type: 'internal.compaction'; stage: string; count?: number })
   | (Base & ({ type: 'error' } & RunError))
   | (Base & { type: 'run.end'; status: Status; finish_reason?: string | null; duration_ms: number; first_token_ms?: number | null; message_id: string; session_id: string; steps: number; tool_calls: number; usage?: { prompt: number; completion: number }; saved?: boolean })
+
+/** One Inferway API key as the server shows it: a public id and a masked label, never the key. */
+export type InferwayKey = { id: string; label: string; source: 'settings' | 'environment' }
+export type InferwayKeys = { keys: InferwayKey[]; active: string; rotation: 'on-failure' }
