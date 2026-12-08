@@ -521,12 +521,19 @@ class InferwayKeyBody(BaseModel):
 
 
 def _key_label(key: str) -> str:
-    """What the UI shows for one key: its constant prefix, an ellipsis and the last four characters.
+    """What the UI shows for one key: the provider's public format prefix, an ellipsis and the
+    last four characters.
 
-    The full key never leaves the server; this is enough to tell two keys apart.
+    The full key never leaves the server, and neither does a meaningful part of it: only the
+    constant prefix a provider gives every key (``sk-abl-v1-``, ``nvapi-``) is shown, never the
+    first characters of the secret itself. The last four are enough to tell two keys apart.
     """
     key = str(key or "")
-    return ("…" + key[-4:]) if len(key) <= 16 else f"{key[:15]}…{key[-4:]}"
+    if len(key) <= 8:
+        return "…"
+    head = key[:12]
+    prefix = head[: head.rfind("-") + 1] if "-" in head else key[:4]
+    return f"{prefix}…{key[-4:]}"
 
 
 async def _read_setting(s: Any, key: str) -> str:
