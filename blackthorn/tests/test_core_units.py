@@ -182,6 +182,12 @@ async def test_the_privacy_layer_ships_its_check_script_too():
 
         async def exec(self, cmd, timeout=30):
             self.commands.append(cmd)
+            if cmd.startswith("sha256sum /workspace/privacy/") and ".btput-" not in cmd:
+                import hashlib
+                from pathlib import Path
+                name = cmd.split("/workspace/privacy/", 1)[1].split()[0]
+                asset = Path(__file__).resolve().parents[1] / "computer_assets" / "privacy" / name
+                return {"exit_code": 0, "stdout": hashlib.sha256(asset.read_bytes()).hexdigest() + "\n"}
             return {"exit_code": 0, "stdout": ""}
 
     shell = Shell()
@@ -197,7 +203,7 @@ async def test_the_privacy_layer_ships_its_check_script_too():
     shell.commands.clear()
     await layer._ship(shell)
     again = " ".join(shell.commands)
-    assert "privacy.sh" not in again and "identity.sh" not in again, "an unchanged script is not uploaded twice"
+    assert "privacy.sh.btput-" not in again and "identity.sh.btput-" not in again, "an unchanged script is not uploaded twice"
 
 
 async def test_the_policy_is_verified_on_the_machine_and_reported_as_json():

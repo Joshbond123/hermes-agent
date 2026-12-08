@@ -770,10 +770,45 @@ off() {
 # plane when a probe fails and recovery does not restore a passing verification. The machine keeps
 # only loopback and WireGuard packets to its configured endpoint, so it cannot reach anything until
 # a later apply and verify succeed.
+apply_local_only() {
+  # No WireGuard endpoint is available (missing profile or unreadable config). Keep loopback and
+  # the platform's inbound control ports, and drop every other packet. This is the same fail-closed
+  # shape as apply_kill without the one allowed tunnel endpoint.
+  as_root nft delete table inet blackthorn >/dev/null 2>&1
+  as_root nft -f - <<EOF
+table inet blackthorn {
+  chain in {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 60000, 60001, 12000, 12001 } accept
+    icmp type echo-request accept
+  }
+  chain out {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    ct state established,related accept
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    ip daddr 169.254.0.0/16 drop
+    ip daddr 10.0.0.0/8 drop
+    ip daddr 172.16.0.0/12 drop
+    ip daddr 192.168.0.0/16 drop
+    ip daddr 100.64.0.0/10 drop
+    ip6 daddr fe80::/10 drop
+  }
+}
+EOF
+  as_root nft list table inet blackthorn >/dev/null 2>&1
+}
+
 quarantine() {
   need_root
   dns_off
-  apply_kill || true
+  if ! apply_kill; then
+    log "no WireGuard endpoint; installing local-only quarantine"
+    apply_local_only || { log "local-only quarantine failed"; return 1; }
+  fi
   log "quarantined: output is default-deny and no resolver is configured"
   printf '{"quarantined":true,"at":%s,"boot_id":"%s"}\n' \
     "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"

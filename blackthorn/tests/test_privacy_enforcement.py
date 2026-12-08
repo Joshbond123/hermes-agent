@@ -204,22 +204,25 @@ def _computer(gate: _Gate) -> OpenHandsComputer:
     return c
 
 
-def test_ensure_running_refuses_a_computer_whose_gate_failed():
+def test_ensure_running_keeps_local_computer_available_when_the_gate_failed():
     gate = _Gate(False)
     c = _computer(gate)
-    with pytest.raises(OpenHandsError) as exc:
-        asyncio.run(c.ensure_running(timeout=1))
-    assert exc.value.code == "privacy_blocked"
-    assert c._state == "BLOCKED"
+    out = asyncio.run(c.ensure_running(timeout=1))
+    assert out["ok"] is True
+    assert out["local_ready"] is True
+    assert out["privacy_ready"] is False
+    assert out["external_blocked"] is True
+    assert c._state == "ON"
 
 
-def test_a_new_api_key_does_not_bypass_the_gate():
+def test_a_new_api_key_does_not_bypass_the_external_gate():
     for key in ("sk-oh-existing", "sk-oh-newly-added"):
         c = _computer(_Gate(False))
         c.api = type("API", (), {"key": key})()
-        with pytest.raises(OpenHandsError):
-            asyncio.run(c.ensure_running(timeout=1))
-        assert c._state == "BLOCKED"
+        out = asyncio.run(c.ensure_running(timeout=1))
+        assert out["ok"] is True
+        assert out["external_blocked"] is True
+        assert c._state == "ON"
 
 
 def test_ensure_running_becomes_ready_only_after_the_gate_passes():
@@ -239,21 +242,40 @@ def test_status_rechecks_a_remembered_ready_with_the_full_gate():
     out = asyncio.run(c.status())
     assert gate.calls == 1
     assert out["privacy_verified"] is False
-    assert out["state"] == "BLOCKED"
+    assert out["state"] == "ON"
+    assert out["blocked"] is False
+    assert out["external_blocked"] is True
     assert out["privacy_reason"] != "verified"
 
 
-def test_call_refuses_work_while_the_gate_is_closed():
+def test_local_shell_still_runs_while_the_external_gate_is_closed():
+    gate = _Gate(False)
+    c = _computer(gate)
+    c._state, c._shell, c._privacy_ready = "ON", Shell(), False
+    c._inflight, c._last_activity, c._last_reason, c._runs = 0, time.time(), "", 0
+    seen = {}
+
+    async def dispatch(path, payload, timeout):
+        seen["path"] = path
+        return {"ok": True, "output": "hi", "exit_code": 0}
+
+    c._dispatch = dispatch
+    out = asyncio.run(c.call("/computer/exec", {"command": "echo hi"}))
+    assert out["ok"] is True
+    assert seen["path"] == "/computer/exec"
+
+
+def test_external_fetch_is_refused_while_the_external_gate_is_closed():
     gate = _Gate(False)
     c = _computer(gate)
     c._state, c._shell, c._privacy_ready = "ON", Shell(), False
     c._inflight, c._last_activity, c._last_reason, c._runs = 0, time.time(), "", 0
 
     async def dispatch(*_a, **_k):  # pragma: no cover - must never be reached
-        raise AssertionError("dispatch ran while privacy was unverified")
+        raise AssertionError("an external fetch ran while privacy was unverified")
 
     c._dispatch = dispatch
     with pytest.raises(OpenHandsError) as exc:
-        asyncio.run(c.call("/computer/exec", {"command": "echo hi"}))
+        asyncio.run(c.call("/computer/fetch_url", {"url": "https://example.com"}))
     assert exc.value.code == "privacy_blocked"
-    assert c._state == "BLOCKED"
+    assert c._state == "ON"

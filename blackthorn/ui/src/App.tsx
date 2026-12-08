@@ -340,6 +340,18 @@ export default function App() {
         </div>
       )
     }
+    if (computer.status?.external_blocked) {
+      return (
+        <div className="banner warn" data-testid="privacy-external-blocked-banner" role="status">
+          <span>
+            Privacy protection is not verified, so external network access is refused. Local file and shell
+            operations remain available
+            {computer.status?.privacy_reason ? `: ${computer.status.privacy_reason}` : '.'}
+          </span>
+          <button type="button" className="link" onClick={() => setComputerOpen(true)}>Privacy</button>
+        </div>
+      )
+    }
     if (privacy?.configured && privacy.applied && privacy.kill_switch === false) {
       return (
         <div className="banner warn" data-testid="privacy-banner" role="status">
