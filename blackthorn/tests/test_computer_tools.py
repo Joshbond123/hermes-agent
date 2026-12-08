@@ -52,8 +52,16 @@ def test_provision_script_installs_the_three_repositories():
 
 def test_provision_script_is_idempotent_by_construction():
     script = (ASSETS / "provision.sh").read_text()
-    # A missing skill directory is the only thing that triggers a clone; presence short-circuits it.
-    assert '[ -d "$dir/$sub" ] && continue' in script
+    # A missing catalog directory is the only thing that triggers a clone; presence short-circuits
+    # it. Everything lands in the one catalog root the agent's skill tools index (skillctl.SOURCES).
+    assert 'if [ -d "$CATALOG/$dir" ] && [ -n "$(ls -A "$CATALOG/$dir" 2>/dev/null)" ]; then' in script
+    assert script.index("present $name") < script.index('say "clone $name"')
+    assert "CATALOG=/opt/blackthorn/catalog" in script
+    for catalog_dir in ("claude-red", "hackingtool-plugin", "anthropic-cybersecurity-skills"):
+        assert catalog_dir in script, f"{catalog_dir} must match skillctl.SOURCES[dir]"
+    # One copy on disk: the runtime-facing paths are symlinks into the catalog, never clones.
+    assert 'ln -sfn "$CATALOG/$dir" "$SKILLS/$name"' in script
+    assert "gitconfig" in script, "git must be usable by the agent user (root-only /etc/gitconfig aborted every clone)"
     assert "missing_packages" in script
 
 

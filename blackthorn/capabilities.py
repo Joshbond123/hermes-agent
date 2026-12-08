@@ -25,6 +25,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import tarfile
 import tempfile
@@ -149,12 +150,43 @@ def _normalise(result: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class _ComputerTarget:
-    """Adapts the PandaStack computer client to the few operations install needs."""
+    """Adapts the computer client to the few operations install needs.
+
+    Two transports are supported: the OpenHands computer (``call("/computer/...")``, today's
+    production machine) and the older PandaStack client (``_request``/``_exec``). The OpenHands
+    agent server only takes text files, so a binary bundle travels as base64 and is decoded on
+    the machine; the decoded size is checked before anything is extracted.
+    """
 
     def __init__(self, computer: Any):
         self.computer = computer
 
+    @property
+    def _openhands(self) -> bool:
+        return hasattr(self.computer, "call") and not hasattr(self.computer, "_request")
+
     async def put(self, path: str, data: bytes) -> None:
+        if self._openhands:
+            import base64
+            encoded = base64.b64encode(data).decode()
+            staging = f"{path}.b64"
+            last = ""
+            for attempt in range(3):
+                try:
+                    await self.computer.call("/computer/write_file", {"path": staging, "content": encoded},
+                                             idempotent=True)
+                    check = await self.computer.call(
+                        "/computer/exec", {"command": f"base64 -d {shlex.quote(staging)} > {shlex.quote(path)} "
+                                                      f"&& rm -f {shlex.quote(staging)} && stat -c %s {shlex.quote(path)}",
+                                           "timeout_seconds": 120, "cwd": "."}, timeout=180.0, idempotent=True)
+                    size = str(check.get("output") or "").strip().splitlines()[-1:] or [""]
+                    if check.get("exit_code") == 0 and size[0] == str(len(data)):
+                        return
+                    last = f"decoded size {size[0] or '?'} != {len(data)}"
+                except Exception as exc:  # noqa: BLE001 - transient transport failure
+                    last = f"{type(exc).__name__}: {str(exc)[:120]}"
+                await asyncio.sleep(1.5 * (attempt + 1))
+            raise CapabilityError(f"computer file transfer failed after retries ({last})")
         # A 7-43 MB bundle over a microVM's fs bridge sees occasional resets. One reset
         # must not leave the computer without its catalog, so retry the same bytes.
         last = ""
@@ -171,6 +203,9 @@ class _ComputerTarget:
         raise CapabilityError(f"PandaStack file transfer failed after retries ({last})")
 
     async def run(self, command: str, timeout: float = 300) -> Dict[str, Any]:
+        if self._openhands:
+            return _normalise(await self.computer.call("/computer/exec", {"command": command, "timeout_seconds": int(timeout), "cwd": "."},
+                                                       timeout=float(timeout + 30), idempotent=True))
         return _normalise(await self.computer._exec(command, timeout=timeout))
 
 
@@ -305,7 +340,12 @@ class CapabilityManager:
                 raise CapabilityError("the drive did not return the capability bundle") from exc
             self._version = version
         bundle = local.read_bytes()
-        await adapter.run(f"mkdir -p {CATALOG_DIR} {BIN_DIR}", timeout=60)
+        # /opt is root-owned on the sandbox image, so the catalog directories are created with
+        # the passwordless sudo the machine grants and handed to the agent user, which is the
+        # identity both skillctl.py and the extraction run as.
+        await adapter.run(
+            f"sudo -n mkdir -p {CATALOG_DIR} {BIN_DIR} {os.path.dirname(BUNDLE_PATH)} && "
+            f"sudo -n chown -R openhands:openhands /opt/blackthorn", timeout=60)
         await adapter.put(BUNDLE_PATH, bundle)
         # The bundle's members are the three source repos at the top level, so it must be
         # extracted *into* the catalog root. Extracting it beside the root left the skills

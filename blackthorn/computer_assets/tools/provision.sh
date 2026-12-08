@@ -4,13 +4,20 @@
 #   provision.sh ensure    install anything missing, then report (idempotent, safe on every attach)
 #   provision.sh status    report only, change nothing (JSON on stdout)
 #
-# Everything lives under /workspace, which is the sandbox's own disk: it survives a pause/resume,
-# and this script re-creates it on a replacement sandbox because the application runs `ensure` on
-# every attach. The AI model and its API key are not involved at any point.
+# The skill repositories live in ONE catalog root, /opt/blackthorn/catalog, which is also where
+# the drive-hosted bundle (blackthorn/capabilities.py) restores them and the only root the agent's
+# skill tools read (computer_assets/skillctl.py). Earlier this script cloned the same repositories
+# to a second place the agent never looked at, so the machine carried two copies and the agent
+# still saw none. /workspace/.agents/skills and /workspace/security_catalog are symlinks into the
+# catalog, kept for the runtimes and CLIs that expect those paths.
+# The catalog is on the sandbox's own disk: it survives a pause/resume, and this script re-creates
+# it on a replacement sandbox because the application runs `ensure` on every attach. The AI model
+# and its API key are not involved at any point.
 set -uo pipefail
 
-TOOLS=/workspace/tools
+CATALOG=/opt/blackthorn/catalog
 SKILLS=/workspace/.agents/skills
+LEGACY=/workspace/security_catalog
 STATE=/workspace/.blackthorn-tools
 LOG=$STATE/provision.log
 INDEX=/workspace/TOOLS.md
@@ -18,9 +25,11 @@ AGENTS=/workspace/AGENTS.md
 MARK_BEGIN="# >>> blackthorn-tools >>>"
 MARK_END="# <<< blackthorn-tools <<<"
 
-REPOS="claude-red|https://github.com/SnailSploit/Claude-Red.git|Skills
-hackingtool|https://github.com/AKCodez/hackingtool-plugin.git|plugins/hackingtool/skills
-anthropic-cyber|https://github.com/mukul975/Anthropic-Cybersecurity-Skills.git|skills"
+# short name | repository | skills subdirectory inside the checkout | catalog directory
+# The catalog directory must equal skillctl.SOURCES[dir]: the agent's search tools index that path.
+REPOS="claude-red|https://github.com/SnailSploit/Claude-Red.git|Skills|claude-red
+hackingtool|https://github.com/AKCodez/hackingtool-plugin.git|plugins/hackingtool/skills|hackingtool-plugin
+anthropic-cyber|https://github.com/mukul975/Anthropic-Cybersecurity-Skills.git|skills|anthropic-cybersecurity-skills"
 
 # CLI tools that exist in Debian's own archive. nikto is not packaged in trixie; dnsutils became
 # bind9-dnsutils in bookworm, so the check is on the binary, not the package name.
@@ -31,7 +40,14 @@ DID_WORK=0
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >> "$LOG"; }
 as_root() { if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi; }
 
-mkdir -p "$STATE" "$TOOLS" "$SKILLS"
+mkdir -p "$STATE" "$SKILLS"
+# /opt is root-owned on the sandbox image; the catalog must be writable by the agent user because
+# skillctl.py and the drive bundle both write there. sudo is passwordless on this machine.
+as_root mkdir -p "$CATALOG"
+as_root chown -R openhands:openhands /opt/blackthorn 2>/dev/null || true
+# git refuses to start when the system gitconfig is unreadable (the privacy layer writes it as
+# root; its own apply now makes it world-readable, and this keeps an older machine working too).
+[ -f /etc/gitconfig ] && as_root chmod 644 /etc/gitconfig 2>/dev/null || true
 
 missing_packages() {
   local out=""
@@ -62,38 +78,58 @@ install_packages() {
 
 install_repos() {
   local name url sub dir
-  while IFS='|' read -r name url sub; do
+  while IFS='|' read -r name url sub dir; do
     [ -n "$name" ] || continue
-    dir="$TOOLS/$name"
-    [ -d "$dir/$sub" ] && continue
+    # Already restored (drive bundle or an earlier clone): never clone a second copy.
+    if [ -d "$CATALOG/$dir" ] && [ -n "$(ls -A "$CATALOG/$dir" 2>/dev/null)" ]; then
+      say "present $name ($CATALOG/$dir)"
+      continue
+    fi
+    # Machines provisioned by the older layout keep their checkout under /workspace/tools, where
+    # the agent's catalog never looked (898 skills present, 0 indexed). Move it; do not clone again.
+    local legacy="/workspace/tools/$name"
+    if [ -d "$legacy" ] && [ -n "$(ls -A "$legacy" 2>/dev/null)" ]; then
+      say "migrate $name: $legacy -> $CATALOG/$dir"
+      if mv "$legacy" "$CATALOG/$dir" >>"$LOG" 2>&1; then
+        DID_WORK=1
+        rmdir /workspace/tools 2>/dev/null || true
+        continue
+      fi
+      say "migration failed: $name"
+    fi
     say "clone $name"
-    rm -rf "$dir"
-    if timeout 300 git clone -q --depth 1 "$url" "$dir" >>"$LOG" 2>&1; then
+    rm -rf "$CATALOG/$dir"
+    if timeout 300 git clone -q --depth 1 "$url" "$CATALOG/$dir" >>"$LOG" 2>&1; then
       DID_WORK=1
-      ( cd "$dir" && git rev-parse --short HEAD > "$STATE/$name.sha" 2>/dev/null )
+      ( cd "$CATALOG/$dir" && git rev-parse --short HEAD > "$STATE/$name.sha" 2>/dev/null )
     else
-      say "clone failed: $name"
+      say "clone failed: $name ($(tail -n 2 "$LOG" | tr '\n' ' '))"
+      rmdir "$CATALOG/$dir" 2>/dev/null || true
     fi
   done <<< "$REPOS"
 }
 
 link_skills() {
   local name url sub dir
-  while IFS='|' read -r name url sub; do
+  while IFS='|' read -r name url sub dir; do
     [ -n "$name" ] || continue
-    dir="$TOOLS/$name/$sub"
-    [ -d "$dir" ] || continue
-    # A symlink keeps one copy on disk: 898 duplicated skill directories would cost 70 MB for no
-    # benefit, and the source repo is the thing the agent should read anyway.
+    [ -d "$CATALOG/$dir" ] || continue
+    # Symlinks, never copies: one catalog on disk, and every path a runtime expects still resolves.
     rm -rf "$SKILLS/$name"
-    ln -sfn "$dir" "$SKILLS/$name"
+    ln -sfn "$CATALOG/$dir" "$SKILLS/$name"
   done <<< "$REPOS"
+  # The legacy root (an empty registry from an older boot) becomes a link to the catalog, so
+  # skillctl's fallback path can no longer grow a second, stale copy.
+  if [ -d "$LEGACY" ] && [ ! -L "$LEGACY" ]; then
+    rm -rf "$LEGACY"
+  fi
+  [ -e "$LEGACY" ] || ln -sfn "$CATALOG" "$LEGACY"
 }
 
 count_skills() {
   local n=0 d
-  for d in "$SKILLS"/*; do
-    [ -e "$d" ] || continue
+  for d in "$CATALOG"/*/; do
+    [ -d "$d" ] || continue
     n=$((n + $(find -L "$d" -name SKILL.md 2>/dev/null | wc -l)))
   done
   echo "$n"
@@ -113,6 +149,9 @@ write_index() {
   claude="$(find -L "$SKILLS/claude-red" -name SKILL.md 2>/dev/null | wc -l)"
   anthropic="$(find -L "$SKILLS/anthropic-cyber" -name SKILL.md 2>/dev/null | wc -l)"
   ht="$(find -L "$SKILLS/hackingtool" -name SKILL.md 2>/dev/null | wc -l)"
+  if [ "$total" -eq 0 ]; then
+    say "catalog empty after ensure"
+  fi
   bin="$(binaries)"
 
   cat > "$INDEX" <<EOF
@@ -150,8 +189,8 @@ path, begin, end, total = sys.argv[1:5]
 block = f"""{begin}
 ## Cybersecurity skills are installed on this machine
 
-{total} skills live under /workspace/.agents/skills (Claude-Red, Anthropic Cybersecurity Skills,
-HackingTool). Before any security task, run `bt-skills search <topic>` and read the matching
+{total} skills live under /opt/blackthorn/catalog (Claude-Red, Anthropic Cybersecurity Skills,
+HackingTool), linked at /workspace/.agents/skills. Before any security task, run `bt-skills search <topic>` and read the matching
 SKILL.md — do not improvise a procedure that a skill already documents. `/workspace/TOOLS.md` is the
 full index. nmap, sqlmap, hydra, gobuster, ffuf, john, dirb, tcpdump, masscan, whois, nc, dig, rg
 and jq are on PATH; sudo works without a password.
@@ -173,13 +212,14 @@ status() {
   local total repos="" counts="" n c
   total="$(count_skills)"
   for n in claude-red hackingtool anthropic-cyber; do
-    [ -d "$TOOLS/$n" ] && repos="$repos\"$n\","
+    case "$n" in claude-red) d=claude-red ;; hackingtool) d=hackingtool-plugin ;; *) d=anthropic-cybersecurity-skills ;; esac
+    [ -d "$CATALOG/$d" ] && repos="$repos\"$n\","
     c=0
     [ -d "$SKILLS/$n" ] && c="$(find -L "$SKILLS/$n" -name SKILL.md 2>/dev/null | wc -l)"
     counts="$counts\"$n\":$c,"
   done
-  printf '{"ok":true,"skills":%s,"binaries":"%s","repos":[%s],"counts":{%s},"tools_root":"%s","skills_root":"%s","sudo":%s,"installed":%s}\n' \
-    "$total" "$(binaries)" "${repos%,}" "${counts%,}" "$TOOLS" "$SKILLS" \
+  printf '{"ok":true,"skills":%s,"binaries":"%s","repos":[%s],"counts":{%s},"catalog_root":"%s","tools_root":"%s","skills_root":"%s","sudo":%s,"installed":%s}\n' \
+    "$total" "$(binaries)" "${repos%,}" "${counts%,}" "$CATALOG" "$CATALOG" "$SKILLS" \
     "$(sudo -n true 2>/dev/null && echo true || echo false)" "${INSTALLED:-false}"
 }
 
