@@ -1209,15 +1209,17 @@ class AgentRun:
                 continue
             except LLMError as exc:
                 if exc.code == "model_auth":
-                    # NVIDIA's API has one credential: a 401/403 means the configured key is wrong,
-                    # revoked or out of credit. Nothing the agent can do inside this run changes that,
-                    # so it fails fast with the real reason instead of burning the retry budget on a
-                    # loop that can never succeed. The task is saved and can be resumed.
+                    # A 401/403 means the provider would not accept the credential for this request.
+                    # Nothing the agent can do inside this run changes that, so it fails fast with the
+                    # real reason instead of burning the retry budget on a loop that can never succeed.
+                    # The task is saved and can be resumed once the key is valid. The message names the
+                    # provider that answered (any provider may be primary or be swapped in), and keeps
+                    # the provider's own explanation when it gave one.
                     raise LLMError("model_auth",
-                                   "The model provider rejected the configured NVIDIA API key (a wrong, revoked or "
-                                   "exhausted key looks identical). The task is saved; retry once the key in the "
-                                   "server environment is valid.", retryable=False,
-                                   status=exc.status) from exc
+                                   f"{route.label or route.provider} rejected the configured API key "
+                                   f"({exc.message} A wrong, revoked or exhausted key, or one with no access to "
+                                   f"that model, looks identical.) The task is saved; retry once the key in the "
+                                   f"server environment is valid.", retryable=False, status=exc.status) from exc
                 # Some engines truncate the conversation *before* applying Qwen3.8's template.
                 # When their SSE error says the latest user query vanished, perform ONE bounded
                 # compaction and repeat the real request near the tail. Do not lose the ledger or

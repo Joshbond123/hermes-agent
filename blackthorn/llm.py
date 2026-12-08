@@ -384,7 +384,14 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
             if resp.status_code in (401, 403):
                 # No model output has been accepted on a non-200 response. The caller may
                 # refresh the D1 route and retry this model step (never its earlier tools).
-                raise LLMError("model_auth", "The model provider did not accept this request's access key.",
+                # The provider's own words are logged (they name the real cause: a wrong key, a
+                # key with no access to that model, a shared-key concurrency limit); the error
+                # carries the provider name, not a hard-coded one.
+                log.warning("model endpoint rejected the key: provider=%s model=%s key_id=%s HTTP %s: %s",
+                            route.provider, route.model, getattr(route, "key_id", "") or "default",
+                            resp.status_code, detail[:200])
+                raise LLMError("model_auth",
+                               f"{route.label or route.provider} did not accept this request's access key.",
                                status=resp.status_code)
             if resp.status_code == 429:
                 wait = retry_after_seconds(resp, detail)
