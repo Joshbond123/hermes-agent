@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
@@ -24,8 +25,26 @@ log = logging.getLogger("blackthorn.route")
 
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+PROVIDER_KEYS_SETTING = "provider_keys"
 INFERWAY_BASE_URL = "https://api.inferway.ai"
 INFERWAY_MODEL = "inferway/qwen3.8-27b-uncensored"
+# Abliterator: an OpenAI-compatible endpoint. The model id below is the one its live catalogue
+# publishes (GET /v1/models on 2026-12-08), never a guessed spelling.
+ABLITERATOR_BASE_URL = "https://abliterator.ai/v1"
+ABLITERATOR_MODEL = "kimi-k3.1-pro-abliterated"
+ABLITERATOR_KEY = "abliterator/" + ABLITERATOR_MODEL
+# AI Horde: the volunteer cluster's OpenAI-compatible front (oai.stablehorde.net/docs). The front
+# performs the Horde's own asynchronous submit-and-poll; chat/completions streams like OpenAI. The
+# anonymous key is the service's public convention (lowest queue priority); a personal key adds
+# priority. The native API (stablehorde.net) is used only to read the live model catalogue.
+AI_HORDE_BASE_URL = "https://oai.stablehorde.net"
+AI_HORDE_API_URL = "https://stablehorde.net"
+AI_HORDE_MODEL = "koboldcpp/Gemma-4-E4B-it-Ultra-Uncensored-Heretic"
+AI_HORDE_ANON_KEY = "0000000000"
+AI_HORDE_KEY = "horde/" + AI_HORDE_MODEL
+# Model names from the live Horde catalogue the picker shows by default (the rest stay discoverable
+# through /api/providers/horde/models).
+UNCENSORED_RE = re.compile(r"uncensor|heretic|abliter", re.I)
 # Nemotron 3 Ultra is documented at a 1M-token window; the agent's budget is deliberately far
 # below it so a long tool-heavy run stays cheap, and overflow is still handled gracefully.
 DEFAULT_CONTEXT_TOKENS = 131_072
@@ -137,6 +156,8 @@ class Route:
     key_id: str = ""         # non-secret identifier of the key used for this request
     api_keys: Tuple[str, ...] = ()
     key_ring: Optional[ApiKeyRing] = field(default=None, compare=False, repr=False)
+    wire: str = "openai"      # "openai" (chat/completions SSE) or "horde" (async generate + poll)
+    tools: bool = True        # does the model support native function calling?
 
 
 class RouteError(RuntimeError):
@@ -222,23 +243,27 @@ class ModelOption:
     api_key: str
     detail: str = ""
     api_keys: Tuple[str, ...] = ()
+    wire: str = "openai"
+    tools: bool = True
+    anonymous: bool = False   # the provider serves an anonymous key when no personal one is set
 
     @property
     def available(self) -> bool:
-        return bool(self.base_url and (self.api_key or self.api_keys))
+        return bool(self.base_url and (self.api_key or self.api_keys or self.anonymous))
 
     @property
     def reason(self) -> str:
         if not self.base_url:
             return "no endpoint URL is configured for this model on the server"
-        if not (self.api_key or self.api_keys):
+        if not (self.api_key or self.api_keys or self.anonymous):
             return "no API key is configured for this provider on the server"
         return ""
 
     def as_dict(self, *, active: bool = False) -> dict:
         return {"id": self.key, "label": self.label, "provider": self.provider, "model": self.model,
                 "available": self.available, "reason": self.reason, "detail": self.detail,
-                "active": active, "key_rotation": len(self.api_keys) or (1 if self.api_key else 0)}
+                "active": active, "key_rotation": len(self.api_keys) or (1 if self.api_key else 0),
+                "wire": self.wire, "tools": self.tools}
 
 
 def _env_or(name: str, default: str = "") -> str:
@@ -322,6 +347,31 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
         api_key=qwen_key if qwen_url else "",
         detail="Q6_K · served by llama.cpp on the Kaggle GPU · tool calling",
     )
+    abliterator_keys = _provider_keys("abliterator", ("ABLITERATOR_API_KEYS", "ABLITERATOR_API_KEY"))
+    abliterator = ModelOption(
+        key=ABLITERATOR_KEY,
+        label="Kimi K3.1 Pro Abliterated (Abliterator)",
+        provider="abliterator",
+        model=_env_or("ABLITERATOR_MODEL", ABLITERATOR_MODEL) or ABLITERATOR_MODEL,
+        base_url=_openai_base(_env_or("ABLITERATOR_BASE_URL", ABLITERATOR_BASE_URL)),
+        api_key=abliterator_keys[0] if abliterator_keys else "",
+        api_keys=abliterator_keys,
+        detail="Abliterator hosted API · OpenAI-compatible · tool calling"
+               + (f" · {len(abliterator_keys)} key(s)" if abliterator_keys else ""),
+    )
+    horde_keys = _provider_keys("horde", ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY"))
+    horde = ModelOption(
+        key=AI_HORDE_KEY,
+        label="Gemma 4 E4B Ultra Uncensored Heretic (AI Horde)",
+        provider="horde",
+        model=_env_or("AI_HORDE_MODEL", AI_HORDE_MODEL) or AI_HORDE_MODEL,
+        base_url=(_env_or("AI_HORDE_BASE_URL", AI_HORDE_BASE_URL) or AI_HORDE_BASE_URL).rstrip("/"),
+        api_key=horde_keys[0] if horde_keys else "",
+        api_keys=horde_keys,
+        detail="AI Horde volunteer cluster · OpenAI-compatible front · queued, slow first byte"
+               + ("" if horde_keys else " · anonymous key (add one in Settings for priority)"),
+        anonymous=not horde_keys,
+    )
     options = [nvidia]
     alt = fallback_model(primary)
     if alt:
@@ -334,8 +384,46 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
             api_key=nvidia.api_key,
             detail="NVIDIA hosted API · automatic fallback when the primary model stalls",
         ))
-    options.extend([qwen, inferway])
+    options.extend([qwen, inferway, abliterator, horde])
     return options
+
+
+def _provider_keys(provider: str, env_names: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Keys for a provider from the environment and from Settings (newest first, no duplicates)."""
+    keys: List[str] = []
+    for name in env_names:
+        for key in (os.environ.get(name) or "").replace(";", ",").replace("\n", ",").split(","):
+            key = key.strip().strip('"').strip("'")
+            if key and key not in keys:
+                keys.append(key)
+    stored = _stored_provider_keys().get(provider) or []
+    for key in stored:
+        if key and key not in keys:
+            keys.append(key)
+    return tuple(keys)
+
+
+_STORED_PROVIDER_KEYS: Dict[str, Tuple[str, ...]] = {}
+_STORED_PROVIDER_KEYS_AT = 0.0
+
+
+def set_stored_provider_keys(stored: Dict[str, Tuple[str, ...]]) -> None:
+    """Remember the keys the owner saved in Settings (read asynchronously by the resolver)."""
+    global _STORED_PROVIDER_KEYS, _STORED_PROVIDER_KEYS_AT
+    _STORED_PROVIDER_KEYS = {k: tuple(v) for k, v in (stored or {}).items()}
+    _STORED_PROVIDER_KEYS_AT = time.time()
+
+
+def _stored_provider_keys() -> Dict[str, Tuple[str, ...]]:
+    if time.time() - _STORED_PROVIDER_KEYS_AT > 15:
+        return {}
+    return dict(_STORED_PROVIDER_KEYS)
+
+
+def _openai_base(url: str) -> str:
+    """The client appends /v1/chat/completions, so a base given as …/v1 keeps one /v1."""
+    url = (url or "").strip().rstrip("/")
+    return url[:-3] if url.endswith("/v1") else url
 
 
 class RouteResolver:
@@ -355,6 +443,10 @@ class RouteResolver:
         # honest between reads.
         self._stored_inferway: Tuple[str, ...] = ()
         self._stored_inferway_at = 0.0
+        # Live model catalogues of the two extra providers (Abliterator, AI Horde), refreshed from
+        # their own /models endpoints at most every ten minutes and never on the request path.
+        self._catalogues: Dict[str, Dict[str, Any]] = {}
+        self._catalogue_at = 0.0
         # ``live`` is the Kaggle GPU. While its kernel is serving, the model it hosts has a real
         # endpoint even though no environment variable could have known it, so the catalogue is
         # resolved against that live address instead of the static configuration.
@@ -396,6 +488,12 @@ class RouteResolver:
         except Exception:  # noqa: BLE001 - a storage fault must not break model routing
             return self._stored_inferway
         self.set_inferway_keys(parse_key_list(raw))
+        try:
+            providers_raw = await self._store.get_setting(PROVIDER_KEYS_SETTING)
+            set_stored_provider_keys({k: tuple(v) for k, v in (json.loads(providers_raw) if providers_raw else {}).items()
+                                     if isinstance(v, list)})
+        except Exception:  # noqa: BLE001 - a storage fault must not break model routing
+            pass
         return self._stored_inferway
 
     def set_inferway_keys(self, keys: Tuple[str, ...]) -> None:
@@ -445,7 +543,7 @@ class RouteResolver:
                 "configured": bool(self.api_key()), "context_tokens": context_tokens()}
 
     def options(self) -> List[ModelOption]:
-        options = model_options(self._default_model)
+        options = model_options(self._default_model) + self._discovered_options()
         if self._stored_inferway:
             options = [self._with_inferway_keys(o) if o.key == INFERWAY_MODEL else o for o in options]
         live = dict(getattr(self._live, "live_endpoints", {}) or {})
@@ -497,8 +595,69 @@ class RouteResolver:
                 return option
         return None
 
+    CATALOGUE_TTL = 600.0
+
+    async def discover(self, provider: str, *, force: bool = False) -> Dict[str, Any]:
+        """Ask a provider for the models it serves right now. Cached; never raises.
+
+        Abliterator publishes an OpenAI-style ``/v1/models`` list. AI Horde publishes
+        ``/api/v2/status/models?type=text`` with worker counts and queue depth, which is what
+        tells whether a model is actually available.
+        """
+        now = time.monotonic()
+        if not force and provider in self._catalogues and now - self._catalogue_at < self.CATALOGUE_TTL:
+            return self._catalogues[provider]
+        import httpx
+        option = next((o for o in self.options() if o.provider == provider), None)
+        if option is None or not option.base_url:
+            return {"ok": False, "error": f"{provider} is not configured on this server", "models": []}
+        headers = {"Client-Agent": "Blackthorn:5.8:(https://blackthorn.onrender.com)"}
+        key = option.api_key or (AI_HORDE_ANON_KEY if option.anonymous else "")
+        if key:
+            headers["apikey" if provider == "horde" else "Authorization"] = (
+                key if provider == "horde" else f"Bearer {key}")
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=30.0)) as client:
+                if provider == "horde":
+                    resp = await client.get(f"{AI_HORDE_API_URL}/api/v2/status/models",
+                                            params={"type": "text"}, headers=headers)
+                    data = resp.json() if resp.status_code == 200 else []
+                    models = [{"id": str(m.get("name") or ""), "label": str(m.get("name") or "").split("/")[-1],
+                               "count": int(m.get("count") or 0), "queued": float(m.get("queued") or 0),
+                               "performance": m.get("performance")} for m in data if m.get("name")]
+                else:
+                    resp = await client.get(f"{option.base_url}/v1/models", headers=headers)
+                    data = resp.json().get("data", []) if resp.status_code == 200 else []
+                    models = [{"id": str(m.get("id") or "")} for m in data if m.get("id")]
+                result = {"ok": resp.status_code == 200, "status": resp.status_code,
+                          "models": models, "checked_at": int(time.time()),
+                          "error": None if resp.status_code == 200 else f"HTTP {resp.status_code}"}
+        except Exception as exc:  # noqa: BLE001 - discovery reports, it never raises
+            result = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}", "models": []}
+        self._catalogues[provider] = result
+        self._catalogue_at = now
+        return result
+
+    def _discovered_options(self) -> List[ModelOption]:
+        """Extra picker entries for models the live catalogues publish beyond the configured ones."""
+        out: List[ModelOption] = []
+        for provider, result in (self._catalogues or {}).items():
+            base = next((o for o in model_options(self._default_model) if o.provider == provider), None)
+            if base is None:
+                continue
+            known = {o.model for o in model_options(self._default_model) if o.provider == provider}
+            for m in result.get("models") or []:
+                mid = str(m.get("id") or "")
+                if not mid or mid in known:
+                    continue
+                if provider == "horde" and not UNCENSORED_RE.search(mid):
+                    continue
+                out.append(replace(base, key=f"{provider}/{mid}", model=mid, label=f"{m.get('label') or mid} ({'AI Horde' if provider == 'horde' else 'Abliterator'})",
+                                   detail=base.detail + (f" · {m.get('count')} worker(s), queue {int(m.get('queued') or 0)}" if provider == "horde" else "")))
+        return out
+
     def describe_all(self, *, active: str = "") -> dict:
-        options = self.options()
+        options = self.options() + self._discovered_options()
         default = options[0]
         if getattr(self._live, "colab_live", False):
             default = next((o for o in options if o.provider != "nvidia" and o.base_url), default)
@@ -540,10 +699,11 @@ class RouteResolver:
             if note is not None and option.base_url and option.base_url == getattr(self._live, "url", ""):
                 # A real inference request keeps the GPU's idle clock from expiring mid-task.
                 await note(f"{option.label} inference")
-            return Route(url=option.base_url, api_key=option.api_key, model=option.model,
+            return Route(url=option.base_url, api_key=option.api_key or AI_HORDE_ANON_KEY if option.anonymous and not option.api_key
+                         else option.api_key, model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key,
                          api_keys=option.api_keys or ((option.api_key,) if option.api_key else ()),
-                         key_ring=self._ring(option))
+                         key_ring=self._ring(option), wire=option.wire, tools=option.tools)
         if getattr(self._live, "colab_live", False):
             option = self.find("")
             if option and option.base_url:

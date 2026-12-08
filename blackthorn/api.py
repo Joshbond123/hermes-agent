@@ -19,8 +19,8 @@ from pydantic import BaseModel, Field
 from . import prompts
 from .agent import AgentRun, Deps
 from .colab_accounts import ColabError
-from .route import (INFERWAY_KEYS_SETTING, INFERWAY_MODEL, RouteError, RouteResolver, key_id as public_key_id,
-                    parse_key_list)
+from .route import (INFERWAY_KEYS_SETTING, INFERWAY_MODEL, PROVIDER_KEYS_SETTING, RouteError, RouteResolver,
+                    key_id as public_key_id, parse_key_list, set_stored_provider_keys)
 from .runs import Run, RunManager
 from .store import ChatStore, NotFound
 from .tools import TaskBoard, ToolError, ToolRegistry
@@ -219,6 +219,14 @@ async def list_models(request: Request):
         except Exception:  # noqa: BLE001 - an unknown session just means "the default model"
             active = ""
     await s.resolver.refresh_inferway_keys()      # a key added in Settings shows in the picker at once
+    # The extra providers publish their catalogues themselves; refresh them off the request path
+    # so the picker lists what they serve right now (Abliterator models, live Horde workers).
+    for provider in PROVIDERS:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(s.resolver.discover(provider))
+        except RuntimeError:  # noqa: BLE001 - no loop: the picker shows the configured entries
+            pass
     return s.resolver.describe_all(active=active)
 
 
@@ -503,6 +511,9 @@ async def put_prompt(body: PromptBody, request: Request):
 
 # --------------------------------------------------------------------------- Inferway API keys
 INFERWAY_KEY_MIN_LEN = 16
+PROVIDERS = ("abliterator", "horde")
+_PROVIDER_ENV = {"abliterator": ("ABLITERATOR_API_KEYS", "ABLITERATOR_API_KEY"),
+                 "horde": ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY")}
 
 
 class InferwayKeyBody(BaseModel):
@@ -573,6 +584,156 @@ async def remove_inferway_key(ident: str, request: Request):
     await _write_inferway_keys(s, remaining)
     s.resolver.set_inferway_keys(tuple(remaining))
     return {"ok": True, "total": len(remaining)}
+
+
+# --------------------------------------------------------------------------- Abliterator and AI Horde
+class ProviderKeyBody(BaseModel):
+    provider: str = Field(pattern="^(abliterator|horde)$")
+    key: str = Field(min_length=8, max_length=512)
+
+
+async def _provider_key_map(s: Any) -> Dict[str, List[str]]:
+    raw = await _read_setting(s, PROVIDER_KEYS_SETTING)
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        data = {}
+    return {p: [k for k in ((data or {}).get(p) or []) if isinstance(k, str) and k] for p in PROVIDERS}
+
+
+async def _save_provider_keys(s: Any, mapping: Dict[str, List[str]]) -> None:
+    try:
+        await s.store.set_setting(PROVIDER_KEYS_SETTING, json.dumps(mapping))
+    except Exception:
+        raise _err(502, "storage_unavailable", "Could not save the key (storage unavailable).")
+    set_stored_provider_keys({p: tuple(v) for p, v in mapping.items()})
+    s.resolver._rings.clear()          # a changed key set must not reuse a ring built for the old one
+    s.resolver._catalogue_at = 0.0     # and the catalogue is re-read with the new key
+
+
+def _env_provider_keys(provider: str) -> List[str]:
+    out: List[str] = []
+    for name in _PROVIDER_ENV[provider]:
+        for key in (os.environ.get(name) or "").replace(";", ",").replace("\n", ",").split(","):
+            key = key.strip().strip('"').strip("'")
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def _provider_rows(s: Any, mapping: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for provider in PROVIDERS:
+        option = next((o for o in s.resolver.options() if o.provider == provider and o.key in (
+            "abliterator/" + o.model if provider == "abliterator" else "horde/" + o.model,)), None)
+        if option is None:
+            option = next((o for o in s.resolver.options() if o.provider == provider), None)
+        stored = mapping.get(provider) or []
+        merged = list(dict.fromkeys(stored + _env_provider_keys(provider)))
+        rows.append({
+            "id": provider, "label": option.label if option else provider,
+            "model": option.model if option else "", "base_url": option.base_url if option else "",
+            "anonymous": bool(option and option.anonymous), "available": bool(option and option.available),
+            "reason": option.reason if option else "not configured", "tools": bool(option and option.tools),
+            "keys": [{"id": public_key_id(k), "label": _key_label(k),
+                      "source": "settings" if k in stored else "environment"} for k in merged],
+            "key_source": "settings+environment" if stored and _env_provider_keys(provider) else (
+                "settings" if stored else ("environment" if _env_provider_keys(provider) else "none")),
+        })
+    return rows
+
+
+@router.get("/api/providers")
+async def list_providers(request: Request):
+    """Abliterator and AI Horde: configured state, keys by public id only, never the keys."""
+    s = svc(request)
+    await s.resolver.refresh_inferway_keys()
+    return {"providers": _provider_rows(s, await _provider_key_map(s))}
+
+
+@router.post("/api/providers/keys")
+async def add_provider_key(body: ProviderKeyBody, request: Request):
+    s = svc(request)
+    key = body.key.strip()
+    if any(ch.isspace() for ch in key) or "," in key or ";" in key:
+        raise _err(400, "invalid_key", "An API key is a single token: paste one key, without spaces.")
+    mapping = await _provider_key_map(s)
+    stored = mapping.get(body.provider) or []
+    added = key not in stored
+    if added:
+        stored.insert(0, key)
+        mapping[body.provider] = stored
+        await _save_provider_keys(s, mapping)
+    return {"ok": True, "added": added, "id": public_key_id(key), "label": _key_label(key), "total": len(stored)}
+
+
+@router.delete("/api/providers/{provider}/keys/{ident}")
+async def remove_provider_key(provider: str, ident: str, request: Request):
+    if provider not in PROVIDERS:
+        raise _err(404, "unknown_provider", "Unknown provider.")
+    s = svc(request)
+    mapping = await _provider_key_map(s)
+    stored = mapping.get(provider) or []
+    remaining = [k for k in stored if public_key_id(k) != ident]
+    if len(remaining) == len(stored):
+        raise _err(404, "unknown_key", "That key is not in the saved list.")
+    mapping[provider] = remaining
+    await _save_provider_keys(s, mapping)
+    return {"ok": True, "total": len(remaining)}
+
+
+@router.get("/api/providers/{provider}/models")
+async def provider_models(provider: str, request: Request):
+    """The models the provider serves right now, from its own catalogue."""
+    if provider not in PROVIDERS:
+        raise _err(404, "unknown_provider", "Unknown provider.")
+    s = svc(request)
+    await s.resolver.refresh_inferway_keys()
+    found = await s.resolver.discover(provider, force=True)
+    return found
+
+
+@router.post("/api/providers/{provider}/test")
+async def provider_test(provider: str, request: Request):
+    """Prove the key works with a real 16-token completion.
+
+    A model list is public on these providers (Abliterator answers it for a wrong key too), so
+    listing models proves nothing about the key. Only a completion does. The Horde front can hold
+    a request for minutes while it waits for a volunteer worker; that is reported, not hidden.
+    """
+    if provider not in PROVIDERS:
+        raise _err(404, "unknown_provider", "Unknown provider.")
+    s = svc(request)
+    await s.resolver.refresh_inferway_keys()
+    option = next((o for o in s.resolver.options() if o.provider == provider), None)
+    if option is None or not option.base_url:
+        raise _err(409, "not_configured", f"{provider} has no endpoint configured on this server.")
+    key = option.api_key or ("0000000000" if option.anonymous else "")
+    if not key:
+        raise _err(409, "no_key", f"Add a {option.label} key in Settings before testing it.")
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, read=170.0)) as client:
+            resp = await client.post(f"{option.base_url}/v1/chat/completions",
+                                     headers={"Authorization": f"Bearer {key}"},
+                                     json={"model": option.model,
+                                           "messages": [{"role": "user", "content": "Reply with OK."}],
+                                           "max_tokens": 16, "stream": False})
+    except Exception as exc:  # noqa: BLE001 - the test reports, it does not raise
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                "latency_ms": int((time.monotonic() - started) * 1000)}
+    latency = int((time.monotonic() - started) * 1000)
+    if resp.status_code != 200:
+        detail = resp.text[:200]
+        code = "key_rejected" if resp.status_code in (401, 403) else (
+            "no_worker" if resp.status_code in (408, 429, 503) else f"http_{resp.status_code}")
+        return {"ok": False, "code": code, "status": resp.status_code, "error": detail, "latency_ms": latency}
+    try:
+        text = str(((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    except ValueError:
+        text = ""
+    return {"ok": True, "status": 200, "latency_ms": latency, "model": option.model,
+            "sample": text[:80], "anonymous": bool(option.anonymous and not option.api_key)}
 
 
 

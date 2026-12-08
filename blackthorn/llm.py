@@ -336,6 +336,13 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     * ``usage``     {"prompt": n, "completion": n}
     """
     provider = getattr(route, "provider", "nvidia") or "nvidia"
+    if provider == "horde":
+        # The Horde front holds the request while it waits for a volunteer worker; the first byte
+        # of a queued model can take minutes (measured: 134-250s for a one-worker model). The
+        # generic first-byte watchdog would abandon and re-queue the request, so the Horde gets a
+        # floor on both clocks instead of a tighter limit.
+        first_byte_timeout = max(first_byte_timeout, 900.0)
+        idle_timeout = max(idle_timeout, 300.0)
     body: Dict[str, Any] = {"model": route.model, "messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
     if tools:

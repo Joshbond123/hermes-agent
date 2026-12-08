@@ -1320,6 +1320,16 @@ class AgentRun:
             self._emit_text(text)
 
         extra = None if s.thinking else {"chat_template_kwargs": {"enable_thinking": False}}
+        # The tool schemas belong to the agent, not to the model: a switch never drops them. The
+        # one exception is a model that has no native function calling (route.tools is False): it
+        # is asked without schemas and answers in text, instead of receiving definitions it cannot use.
+        if tools is not None and getattr(route, "tools", True) is False:
+            if not getattr(self, "_no_tools_noted", False):
+                self._no_tools_noted = True
+                self.run.emit("notice", level="info",
+                              text=f"{route.label or route.model} has no native tool calling on this provider; "
+                                   "it answers in text and cannot run computer or skill tools.")
+            tools = None
         async for ev in stream_chat(route, messages, client=self.deps.http, tools=tools, idle_timeout=s.llm_idle_timeout_s,
                                     first_byte_timeout=s.llm_first_byte_timeout_s,
                                     connect_timeout=s.llm_connect_timeout_s, extra=extra):

@@ -711,6 +711,11 @@ apply() {
   # tor drops privileges to the sandbox user and refuses a data directory owned by anyone else.
   chown -R openhands:openhands "$STATE_DIR" 2>/dev/null || true
   chmod 600 "$STATE_DIR/profile.env" "$WP_CONF" "$TORRC" 2>/dev/null || true
+  # The key material stays root-owned. The agent user executes every command the model asks for, so
+  # a file it can read is a file a skill script can read; the chown above used to hand it the
+  # WireGuard private key. wireproxy reads proton.conf as root and tor reads torrc as root before
+  # dropping to the sandbox user, so nothing legitimate needs the agent user to own them.
+  chown root:root "$STATE_DIR/profile.env" "$WP_CONF" "$TORRC" 2>/dev/null || true
   start_wp || log "tunnel is down; kill switch will still fail closed"
   # Tor is started in both modes. In vpn+tor it carries the traffic; in vpn it supplies the local
   # DNSPort only, so system lookups are answered inside the tunnel instead of the host resolver.
@@ -748,10 +753,30 @@ apply() {
 # The watchdog must not be a child of this script: bash waits for its children before exiting, and
 # the exec channel would then hang until its timeout (found live: apply blocked for 400s).
 start_watch() {
-  pgrep -f "privacy.sh watch" >/dev/null 2>&1 && return 0
+  # A watchdog started by an older copy of this script keeps running the older checks forever
+  # (found live: the upgraded watchdog never wrote its report because the old one still held the
+  # role). The running watchdog is identified by the pid recorded at start, never by matching
+  # command lines, and is replaced only when the script's fingerprint changed.
+  local want pid
+  want="$(sha256sum "$SCRIPT" 2>/dev/null | cut -c1-16)"
+  pid="$(cat "$STATE_DIR/watch.pid" 2>/dev/null || true)"
+  local running=false
+  if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "privacy.sh watch"; then
+    running=true
+  elif pgrep -f "^bash .*privacy\.sh watch$" >/dev/null 2>&1; then
+    running=true
+  fi
+  if [ "$running" = true ] && [ "$(cat "$STATE_DIR/watch.sha" 2>/dev/null || true)" = "$want" ]; then
+    return 0
+  fi
+  if [ "$running" = true ]; then
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || pkill -f "^bash .*privacy\.sh watch$" >/dev/null 2>&1
+    sleep 0.3
+  fi
+  echo "$want" > "$STATE_DIR/watch.sha"
   # 9>&- : the watcher must not inherit the apply lock, or every later apply is skipped as
   # "another apply is already running" for as long as the watcher lives.
-  ( setsid bash "$SCRIPT" watch </dev/null >/dev/null 2>&1 9>&- & ) &
+  ( setsid bash "$SCRIPT" watch </dev/null >/dev/null 2>&1 9>&- & echo $! > "$STATE_DIR/watch.pid" ) &
   sleep 0.3
   return 0
 }
