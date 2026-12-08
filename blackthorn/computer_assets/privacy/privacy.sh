@@ -813,18 +813,27 @@ watch() {
 # status file remembers. The control plane uses it to keep trusting a layer whose full leak test
 # is older than its TTL only while these live checks keep passing.
 emit_watch() {
-  local direct v6 dns="false" tun="false" res="false" ks="false"
+  local direct v6 dns="false" dnsok="false" tun="false" res="false" ks="false"
   # `curl -q` ignores the installer proxy in ~/.curlrc and `--noproxy '*'` ignores the environment:
   # these two requests must go OUTSIDE the tunnel, which only the kernel rule can prevent.
   direct="$(curl -q --noproxy '*' -s --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)"
   v6="$(curl -q --noproxy '*' -6 -s --connect-timeout 3 --max-time 5 'https://[2606:4700:4700::1111]/cdn-cgi/trace' 2>/dev/null || true)"
-  getent ahostsv4 example.com >/dev/null 2>&1 && dns="true"
+  # The DNS *policy* is what privacy depends on: every lookup goes to the local Tor resolver (the
+  # kernel redirect plus a loopback resolv.conf), so a dead resolver means no answer, never a leak
+  # to the host's resolver. Whether a lookup answered this second is reported separately: Tor's
+  # resolver is intermittently slow on this exit, and that is an availability fact, not a leak.
+  if [ -n "$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null)" ] \
+     && ! grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | grep -vq '127\.0\.0\.1' \
+     && as_root nft list chain inet blackthorn dnsnat 2>/dev/null | grep -q "redirect to :$TOR_DNS_PORT"; then
+    dns="true"
+  fi
+  getent ahostsv4 example.com >/dev/null 2>&1 && dnsok="true"
   tunnel_ok && tun="true"
   resolver_ok && res="true"
   kill_active && ks="true"
-  printf '{"at":%s,"boot_id":"%s","tunnel":%s,"resolver":%s,"dns":%s,"kill_switch":%s,"direct_blocked":%s,"v6_blocked":%s,"tunnel_failures":%s,"restarts":%s}\n' \
+  printf '{"at":%s,"boot_id":"%s","tunnel":%s,"resolver":%s,"dns_local":%s,"dns_resolves":%s,"dns":%s,"kill_switch":%s,"direct_blocked":%s,"v6_blocked":%s,"tunnel_failures":%s,"restarts":%s}\n' \
     "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" \
-    "$tun" "$res" "$dns" "$ks" \
+    "$tun" "$res" "$dns" "$dnsok" "$dnsok" "$ks" \
     "$([ -z "$direct" ] && echo true || echo false)" "$([ -z "$v6" ] && echo true || echo false)" \
     "$(tunnel_fail_count)" "$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0)" > "$STATE_DIR/watch.json.tmp"
   chmod 644 "$STATE_DIR/watch.json.tmp"; chown openhands:openhands "$STATE_DIR/watch.json.tmp" 2>/dev/null || true

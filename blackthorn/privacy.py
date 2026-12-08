@@ -540,11 +540,16 @@ class PrivacyManager:
         age = int(time.time()) - at if at else 10 ** 9
         same_boot = bool(boot) and str((data or {}).get("boot_id") or "") == boot
         fresh = 0 <= age <= 120
-        checks = ("tunnel", "dns", "kill_switch", "direct_blocked", "v6_blocked")
+        # Required for the extension: the tunnel carries traffic, the resolver policy is in force
+        # (lookups can only reach the local Tor resolver), the kill switch is in the kernel, and
+        # neither direct nor IPv6 egress leaves the machine. A lookup that did not answer this
+        # second (dns_resolves) is an availability fact and is reported, not treated as a leak.
+        checks = ("tunnel", "dns_local", "kill_switch", "direct_blocked", "v6_blocked")
         ok = bool(data) and same_boot and fresh and all((data or {}).get(k) is True for k in checks)
         return {"ok": ok, "age_s": age, "same_boot": same_boot, "fresh": fresh,
                 "tunnel": (data or {}).get("tunnel"), "resolver": (data or {}).get("resolver"),
-                "dns": (data or {}).get("dns"), "kill_switch": (data or {}).get("kill_switch"),
+                "dns_local": (data or {}).get("dns_local"), "dns_resolves": (data or {}).get("dns_resolves"),
+                "dns": (data or {}).get("dns_local"), "kill_switch": (data or {}).get("kill_switch"),
                 "direct_blocked": (data or {}).get("direct_blocked"),
                 "v6_blocked": (data or {}).get("v6_blocked"),
                 "restarts": _int((data or {}).get("restarts"))}
