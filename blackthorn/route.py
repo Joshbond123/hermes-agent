@@ -622,7 +622,7 @@ class RouteResolver:
                     resp = await client.get(f"{AI_HORDE_API_URL}/api/v2/status/models",
                                             params={"type": "text"}, headers=headers)
                     data = resp.json() if resp.status_code == 200 else []
-                    models = [{"id": str(m.get("name") or ""), "label": str(m.get("name") or "").split("/")[-1],
+                    models = [{"id": str(m.get("name") or "").strip(), "label": str(m.get("name") or "").strip().split("/")[-1],
                                "count": int(m.get("count") or 0), "queued": float(m.get("queued") or 0),
                                "performance": m.get("performance")} for m in data if m.get("name")]
                 else:
@@ -647,9 +647,12 @@ class RouteResolver:
                 continue
             known = {o.model for o in model_options(self._default_model) if o.provider == provider}
             for m in result.get("models") or []:
-                mid = str(m.get("id") or "")
+                # The Horde catalogue carries ids with stray whitespace (" koboldcpp/…"); the model
+                # id sent upstream must be the trimmed one, and one model must not appear twice.
+                mid = str(m.get("id") or "").strip()
                 if not mid or mid in known:
                     continue
+                known.add(mid)
                 if provider == "horde" and not UNCENSORED_RE.search(mid):
                     continue
                 out.append(replace(base, key=f"{provider}/{mid}", model=mid, label=f"{m.get('label') or mid} ({'AI Horde' if provider == 'horde' else 'Abliterator'})",
@@ -657,7 +660,7 @@ class RouteResolver:
         return out
 
     def describe_all(self, *, active: str = "") -> dict:
-        options = self.options() + self._discovered_options()
+        options = self.options()
         default = options[0]
         if getattr(self._live, "colab_live", False):
             default = next((o for o in options if o.provider != "nvidia" and o.base_url), default)

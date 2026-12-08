@@ -1319,7 +1319,10 @@ class AgentRun:
             text_chunks.append(text)
             self._emit_text(text)
 
-        extra = None if s.thinking else {"chat_template_kwargs": {"enable_thinking": False}}
+        # chat_template_kwargs is a llama.cpp/Qwen parameter. The AI Horde front refuses unknown
+        # top-level keys with HTTP 400 UnsupportedChatParameter, so it is not sent there.
+        extra = None if (s.thinking or getattr(route, "provider", "") == "horde") \
+            else {"chat_template_kwargs": {"enable_thinking": False}}
         # The tool schemas belong to the agent, not to the model: a switch never drops them. The
         # one exception is a model that has no native function calling (route.tools is False): it
         # is asked without schemas and answers in text, instead of receiving definitions it cannot use.

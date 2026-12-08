@@ -458,6 +458,10 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     except httpx.ReadTimeout as exc:
         raise LLMError("model_stalled", f"The model produced no output for {int(idle_timeout)}s and the request was abandoned.", retryable=True) from exc
     except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+        # Which fault closed the connection is the first thing an operator needs; it was raised
+        # silently before, and a provider that resets every request looked like a flaky network.
+        log.warning("model connection dropped: provider=%s model=%s cause=%s: %s", route.provider, route.model,
+                    type(exc).__name__, str(exc)[:160])
         raise LLMError("model_dropped", "The connection to the model dropped mid-response.", retryable=True) from exc
     finally:
         # Always close the upstream connection: a stalled or abandoned stream must not keep
