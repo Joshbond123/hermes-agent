@@ -453,6 +453,7 @@ class OpenHandsComputer:
         self._privacy_ready = not self._privacy_required
         self._privacy_reason = "not checked yet" if self._privacy_required else "privacy not required by configuration"
         self._privacy_checked_at = 0.0
+        self._reverify_task: Optional[asyncio.Task] = None
         self._privacy_state: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ state
@@ -631,6 +632,21 @@ class OpenHandsComputer:
         if not self._privacy_ready:
             log.warning("privacy gate closed on %s: %s; local operations remain available",
                         self._boot[:8], self._privacy_reason)
+        if self.capabilities is not None:
+            # The drive-hosted catalog is the authoritative copy of the skill libraries. The server
+            # downloads the bundle and hands it to the machine, so this needs no egress from the
+            # sandbox and runs on every boot, whatever the privacy gate decided. The provisioner
+            # below then finds the catalog present and only adds binaries and links.
+            try:
+                caps = await self.capabilities.ensure(self, kind="computer")
+                log.info("capabilities on %s: version %s restored=%s skills=%s tools=%s",
+                         self._boot[:8], str(caps.get("version") or "")[:12], caps.get("restored"),
+                         caps.get("skills"), caps.get("tools"))
+                if not caps.get("ok"):
+                    log.warning("capability catalog did not verify on %s: %s", self._boot[:8],
+                                str(caps.get("error") or "unknown")[:200])
+            except Exception as exc:  # noqa: BLE001 - the provisioner's own clone path still runs
+                log.error("capability restore failed: %s: %s", type(exc).__name__, str(exc)[:200])
         if self.tools is not None and self._privacy_ready:
             try:
                 # The toolset belongs to the machine, not to the model: re-created here on every
@@ -684,6 +700,7 @@ class OpenHandsComputer:
                 self._state = "ON"
             self._error = ""
             log.info("privacy verified on %s (%s)", self._boot[:8], self._privacy_reason)
+            self._schedule_reverify()
         else:
             self._state = "ON" if self._shell is not None else "BLOCKED"
             self._error = self._privacy_reason
@@ -1249,6 +1266,7 @@ class OpenHandsComputer:
             self._privacy_checked_at = time.time()
             if self._state == "BLOCKED":
                 self._state, self._error = "ON", ""
+            self._schedule_reverify()
             return
         self._privacy_ready = False
         reason = str(result.get("reason") or "privacy probe failed").strip().splitlines()[0][:300]
@@ -1258,6 +1276,40 @@ class OpenHandsComputer:
         self._privacy_checked_at = time.time()
         self._state = "ON" if self._shell is not None else "BLOCKED"
         self._error = self._privacy_reason
+
+    def _schedule_reverify(self) -> None:
+        """Refresh an aging leak test in the background.
+
+        The gate trusts the live probe plus the sandbox watchdog while the full test is older than
+        its TTL (see PrivacyManager.status). The test itself still has to be redone periodically;
+        doing it inline closed the gate for the minute the test takes, once every TTL.
+        """
+        verification = (self._privacy_state or {}).get("verification") or {}
+        if not isinstance(verification, dict) or verification.get("fresh", True):
+            return
+        if self._reverify_task is not None and not self._reverify_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # noqa: BLE001 - no loop here means nothing to schedule
+            return
+        self._reverify_task = loop.create_task(self._reverify())
+
+    async def _reverify(self) -> None:
+        try:
+            if self._shell is None or self.privacy is None:
+                return
+            verification = await self.privacy.verify(self._shell)
+            self._privacy_state = await self.privacy.status(self._shell)
+            if verification.get("ok"):
+                log.info("privacy re-verified on %s", self._boot[:8])
+            else:
+                log.warning("privacy re-verification did not pass on %s: %s", self._boot[:8],
+                            str(verification.get("error") or "leak probe failed")[:200])
+        except Exception as exc:  # noqa: BLE001 - the next gate run reports the real state
+            log.warning("privacy re-verification failed: %s", type(exc).__name__)
+        finally:
+            self._reverify_task = None
 
     async def privacy_status(self) -> Dict[str, Any]:
         """What the privacy layer reports for this computer right now."""

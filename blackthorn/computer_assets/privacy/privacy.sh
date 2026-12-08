@@ -197,8 +197,19 @@ start_wp() {
   # The log keeps every line it ever wrote, so one old "Received handshake response" made this
   # check pass forever while the handshake had stopped completing - the tunnel stayed dead across
   # every apply. Ask the tunnel to carry a request instead.
-  if wp_running && port_up "$WP_SOCKS_PORT" && tunnel_ok; then
-    return 0
+  if wp_running && port_up "$WP_SOCKS_PORT"; then
+    if tunnel_ok; then
+      tunnel_fail_reset
+      return 0
+    fi
+    # Up, but one test request failed. That is not evidence against a running tunnel: count it and
+    # let the callers (watch, probe, apply) decide after the sustained-failure policy above.
+    if ! tunnel_restart_due; then
+      log "tunnel is up but a test request failed ($(tunnel_fail_bump)/$TUNNEL_FAIL_N); keeping the running tunnel"
+      return 0
+    fi
+    log "replacing the tunnel: $TUNNEL_FAIL_N consecutive test requests failed"
+    tunnel_restart_mark
   fi
   # A stopped or hung process ignores SIGTERM and keeps the SOCKS port, so the replacement cannot
   # bind: continue it, give it a second to act on SIGTERM, then escalate.
@@ -213,10 +224,14 @@ start_wp() {
   setsid "$BIN/wireproxy" -c "$WP_CONF" >> "$STATE_DIR/wireproxy.log" 2>&1 < /dev/null 9>&- &
   # Ready means it carries a request, not that it logged a handshake line.
   for _ in $(seq 1 30); do
-    tunnel_ok && return 0
+    tunnel_ok && { tunnel_fail_reset; return 0; }
     sleep 1
   done
-  log "wireproxy did not complete a WireGuard handshake"
+  if grep -q "Received handshake response" "$STATE_DIR/wireproxy.log" 2>/dev/null; then
+    log "wireproxy completed the WireGuard handshake but no request passed through it within 30s"
+  else
+    log "wireproxy did not complete a WireGuard handshake within 30s (endpoint, peer key or network)"
+  fi
   return 1
 }
 
@@ -393,6 +408,11 @@ write_installer_proxy() {
   # silently ignores its config and every install times out again. Make them world-readable.
   as_root chmod 644 /etc/pip.conf /etc/npmrc /etc/apt/apt.conf.d/99blackthorn-proxy \
     /etc/profile.d/99-blackthorn-proxy.sh
+  # `git config --system` creates /etc/gitconfig under the same umask. A root-only gitconfig does
+  # not degrade git: every later `git` run by the agent user aborts with "unable to access
+  # '/etc/gitconfig': Permission denied" before it touches the network. That is why the three
+  # skill repositories never cloned while every apt package installed (found live, 2026-12-08).
+  as_root chmod 644 /etc/gitconfig 2>/dev/null || true
   local home
   for home in /root /home/openhands; do
     [ -d "$home" ] || continue
@@ -452,15 +472,17 @@ emit_status() {
   boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
   psha="$(profile_sha)"
   pid="$(cat "$STATE_DIR/profile.id" 2>/dev/null || true)"
-  exit_ip="$(curl -q -s --connect-timeout 5 --max-time 12 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  exit_ip="$(exit_ip_via_tunnel)"
   tor_ip="$(curl -q -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
-  # Right after a boot the tunnel answers but has no circuit yet; measure again rather than report "".
-  for _ in 1 2 3; do
-    [ -n "$exit_ip" ] && [ -n "$tor_ip" ] && break
-    [ "$wp" = up ] && [ -z "$exit_ip" ] && exit_ip="$(curl -q -s --connect-timeout 5 --max-time 12 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
-    [ "$torp" = up ] && [ -z "$tor_ip" ] && tor_ip="$(curl -q -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  # Right after a boot the tunnel answers but Tor has no circuit yet; measure once more rather
+  # than report "" (and only once: this function runs on every status read).
+  if [ "$torp" = up ] && [ -z "$tor_ip" ]; then
     sleep 2
-  done
+    tor_ip="$(curl -q -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  fi
+  local tundns="down" fails=0 restarts=0
+  resolver_ok && tundns="up"
+  fails="$(tunnel_fail_count)"; restarts="$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0)"
   # A verification is only valid for the boot that produced it. A status.json written before a
   # resume describes processes that no longer exist, so it must never be reported as "active".
   now="$(date +%s)"
@@ -487,10 +509,11 @@ emit_status() {
       ok="true"
     fi
   fi
-  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s}\n' \
+  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
     "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" \
     "$exit_ip" "$tor_ip" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
-    "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" > "$STATUS.tmp"
+    "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" \
+    "$tundns" "$fails" "$restarts" > "$STATUS.tmp"
   chmod 644 "$STATUS.tmp"; chown openhands:openhands "$STATUS.tmp" 2>/dev/null || true
   mv -f "$STATUS.tmp" "$STATUS"
   cat "$STATUS"
@@ -543,11 +566,15 @@ verify() {
   # that is not there (found live: it returned a Tor exit address).
   direct="$(curl -q --noproxy '*' -s --connect-timeout 4 --max-time 8 https://api.ipify.org 2>/dev/null || true)"
   while [ "$i" -lt 8 ]; do
-    vpn="$(curl -q -s --max-time 25 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+    vpn="$(exit_ip_via_tunnel)"
     [ -n "$vpn" ] && break
     sleep 3
     i=$((i + 1))
   done
+  # Measured separately from the exit address: a degraded in-tunnel resolver slows hostname-based
+  # proxying but does not make the exit address disappear, so it is reported, not hidden in "failed".
+  local tundns="down"
+  resolver_ok && tundns="up"
   tor_check="$(curl -q -s --max-time 40 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://check.torproject.org/api/ip 2>/dev/null || true)"
   tor="$(printf '%s' "$tor_check" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
   printf '%s' "$tor_check" | grep -q '"IsTor":true' && tor_ok=true
@@ -586,7 +613,7 @@ verify() {
       wait_layer || true
       i=0
       while [ "$i" -lt 8 ]; do
-        vpn_after="$(curl -q -s --max-time 25 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+        vpn_after="$(exit_ip_via_tunnel)"
         [ -n "$vpn_after" ] && break
         sleep 3
         i=$((i + 1))
@@ -647,7 +674,7 @@ verify() {
  "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,
  "dns_resolver_ip":"$dns_ip","dns_tunneled":$dns_ok,
  "ipv6_egress":"$([ -z "$v6" ] && echo blocked || echo "$v6")",
- "kill_switch":$ks,"kill_switch_failover":"$failover",
+ "kill_switch":$ks,"kill_switch_failover":"$failover","tunnel_dns":"$tundns","restarts":$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0),
  "webrtc":"$webrtc",
  "note":"a dns_resolver_ip that is public and not the sandbox address means lookups ride the tunnel"}
 EOF
@@ -733,8 +760,17 @@ watch() {
   while true; do
     # A live PID is not a live tunnel: WireGuard can stop completing handshakes while the
     # process keeps its socket. Ask the tunnel to carry a request before deciding it is healthy.
-    if ! wp_running || ! tunnel_ok; then
+    if ! wp_running || ! port_up "$WP_SOCKS_PORT"; then
       start_wp || true
+    elif ! tunnel_ok; then
+      tunnel_fail_bump >/dev/null
+      if tunnel_restart_due; then
+        tunnel_restart_mark
+        log "watchdog replacing the tunnel: $TUNNEL_FAIL_N consecutive checks failed"
+        start_wp || true
+      fi
+    else
+      tunnel_fail_reset
     fi
     # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
     # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
@@ -743,8 +779,31 @@ watch() {
       port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
     if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
+    emit_watch
     sleep 30
   done
+}
+
+# The watchdog's own leak report, rewritten every cycle: what the machine measured, not what a
+# status file remembers. The control plane uses it to keep trusting a layer whose full leak test
+# is older than its TTL only while these live checks keep passing.
+emit_watch() {
+  local direct v6 dns="false" tun="false" res="false" ks="false"
+  # `curl -q` ignores the installer proxy in ~/.curlrc and `--noproxy '*'` ignores the environment:
+  # these two requests must go OUTSIDE the tunnel, which only the kernel rule can prevent.
+  direct="$(curl -q --noproxy '*' -s --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)"
+  v6="$(curl -q --noproxy '*' -6 -s --connect-timeout 3 --max-time 5 'https://[2606:4700:4700::1111]/cdn-cgi/trace' 2>/dev/null || true)"
+  getent ahostsv4 example.com >/dev/null 2>&1 && dns="true"
+  tunnel_ok && tun="true"
+  resolver_ok && res="true"
+  kill_active && ks="true"
+  printf '{"at":%s,"boot_id":"%s","tunnel":%s,"resolver":%s,"dns":%s,"kill_switch":%s,"direct_blocked":%s,"v6_blocked":%s,"tunnel_failures":%s,"restarts":%s}\n' \
+    "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" \
+    "$tun" "$res" "$dns" "$ks" \
+    "$([ -z "$direct" ] && echo true || echo false)" "$([ -z "$v6" ] && echo true || echo false)" \
+    "$(tunnel_fail_count)" "$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0)" > "$STATE_DIR/watch.json.tmp"
+  chmod 644 "$STATE_DIR/watch.json.tmp"; chown openhands:openhands "$STATE_DIR/watch.json.tmp" 2>/dev/null || true
+  mv -f "$STATE_DIR/watch.json.tmp" "$STATE_DIR/watch.json"
 }
 
 set_mode() {
@@ -819,8 +878,76 @@ quarantine() {
 # poll it often without waking Tor.
 # Liveness of the tunnel, not of its socket: WireGuard can stop completing handshakes while the
 # process keeps listening, and only a restart brings it back.
+# Does the tunnel carry traffic? The target is an IP literal, so the answer does not depend on
+# Proton's resolver answering or on a free third-party API deciding to serve this exit address.
+# The old test fetched api.ipify.org by hostname with an 8s budget: one slow lookup or one
+# throttled answer was read as "tunnel dead", the tunnel was killed, and every Tor circuit built
+# through it collapsed with it (found live, 2026-12-08).
 tunnel_ok() {
-  curl -q -s -m 8 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org >/dev/null 2>&1
+  curl -q -s -m 8 --socks5 "127.0.0.1:$WP_SOCKS_PORT" https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
+}
+
+# Does the tunnel's own resolver (the profile's DNS =) answer? Hostname-based proxying needs it;
+# a slow answer here degrades name lookups, it does not mean the tunnel is down.
+resolver_ok() {
+  curl -q -s -m 15 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org >/dev/null 2>&1
+}
+
+# The public exit address, from the trace endpoint (IP literal) first, then from a hostname-based
+# service as the fallback. Prints nothing when neither answered.
+exit_ip_via_tunnel() {
+  local ip=""
+  ip="$(curl -q -s -m 10 --socks5 "127.0.0.1:$WP_SOCKS_PORT" https://1.1.1.1/cdn-cgi/trace 2>/dev/null \
+        | sed -n 's/^ip=//p' | head -1 | tr -d '[:space:]')"
+  [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+  curl -q -s -m 15 --socks5-hostname "127.0.0.1:$WP_SOCKS_PORT" https://api.ipify.org 2>/dev/null | head -1 | tr -d '[:space:]'
+}
+
+# ---- restart policy ---------------------------------------------------------------------
+# Replacing a tunnel that still carries traffic costs every connection built through it (all of
+# Tor's circuits, the agent's fetches), so the decision needs sustained evidence. A failure is
+# counted only while the tunnel is up; three consecutive failed checks spread over at least 90s
+# (or a dead process / closed socket) are needed before a running tunnel is replaced, and two
+# replacements are never less than 60s apart. A passing check resets the count.
+TUNNEL_FAILS="$STATE_DIR/tunnel.fails"      # "<count> <epoch of the last failure>"
+TUNNEL_STAMP="$STATE_DIR/.tunnel-restart"   # epoch of the last replacement
+TUNNEL_FAIL_N=3
+TUNNEL_MIN_GAP=60
+
+tunnel_fail_count() { sed -n 's/^\([0-9]*\) .*/\1/p' "$TUNNEL_FAILS" 2>/dev/null | head -1; }
+
+tunnel_fail_reset() { echo "0 0" > "$TUNNEL_FAILS"; }
+
+tunnel_fail_bump() {
+  local n last now
+  read -r n last < "$TUNNEL_FAILS" 2>/dev/null || { n=0; last=0; }
+  n="${n:-0}"; last="${last:-0}"
+  now="$(date +%s)"
+  # Failures older than two minutes belong to an earlier episode, not to this one.
+  [ $((now - last)) -gt 120 ] && n=0
+  n=$((n + 1))
+  echo "$n $now" > "$TUNNEL_FAILS"
+  printf '%s' "$n"
+}
+
+tunnel_restart_due() {
+  local n now
+  wp_running || return 0
+  port_up "$WP_SOCKS_PORT" || return 0
+  n="$(tunnel_fail_count)"; n="${n:-0}"
+  [ "$n" -ge "$TUNNEL_FAIL_N" ] || return 1
+  now="$(date +%s)"
+  local last=0
+  [ -f "$TUNNEL_STAMP" ] && last="$(stat -c %Y "$TUNNEL_STAMP" 2>/dev/null || echo 0)"
+  [ $((now - last)) -ge "$TUNNEL_MIN_GAP" ]
+}
+
+tunnel_restart_mark() {
+  : > "$TUNNEL_STAMP"
+  tunnel_fail_reset
+  local n=0
+  [ -f "$STATE_DIR/restarts" ] && n="$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0)"
+  echo $(( ${n:-0} + 1 )) > "$STATE_DIR/restarts"
 }
 
 probe() {
@@ -833,15 +960,19 @@ probe() {
   port_up "$TOR_SOCKS_PORT" || { echo "tor socket closed"; ok=1; }
   port_up "$WP_SOCKS_PORT" || { echo "wireproxy socket closed"; ok=1; }
   if [ "$ok" = 0 ] && ! tunnel_ok; then
-    # One restart per five minutes: a real Proton outage must not turn into a restart loop.
-    local stamp="$STATE_DIR/.tunnel-restart"
-    if [ ! -f "$stamp" ] || [ $(( $(date +%s) - $(stat -c %Y "$stamp" 2>/dev/null || echo 0) )) -gt 300 ]; then
-      : > "$stamp"
-      log "restarting the tunnel: the handshake has stopped completing"
+    # A running tunnel gets the sustained-failure policy (see "restart policy"); only a tunnel that
+    # is not running, or that failed TUNNEL_FAIL_N checks in a row, is replaced here.
+    local n
+    n="$(tunnel_fail_bump)"
+    if tunnel_restart_due; then
+      tunnel_restart_mark
+      log "restarting the tunnel: $TUNNEL_FAIL_N consecutive checks failed"
       start_wp >/dev/null 2>&1 || true
       sleep 5
     fi
-    if tunnel_ok; then echo "tunnel restarted"; else echo "tunnel does not pass traffic"; ok=1; fi
+    if tunnel_ok; then echo "tunnel recovered"; else echo "tunnel does not pass traffic (failed check $n/$TUNNEL_FAIL_N)"; ok=1; fi
+  else
+    tunnel_fail_reset
   fi
   # DNS must answer through the layer. A closed DNSPort silently breaks every installer, and the
   # kill switch means there is no host resolver to fall back to.

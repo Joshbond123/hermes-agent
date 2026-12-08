@@ -21,9 +21,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -89,9 +91,54 @@ class PrivacyManager:
         return bool(self.profile["BT_PROTON_PRIVATE_KEY"] and self.profile["BT_PROTON_PEER_PUBLIC_KEY"]
                     and self.profile["BT_PROTON_ENDPOINT"])
 
+    # WireGuard keys are 32 bytes, base64-encoded (44 characters, '=' padded).
+    _KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[A-Za-z0-9+/=]{2}$")
+    _ENDPOINT_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})$")
+
+    def profile_problems(self) -> List[str]:
+        """Why this profile could never complete a handshake, in plain words.
+
+        Presence is not validity: a truncated key or an endpoint without a port passes the
+        ``configured`` check, after which the tunnel fails for minutes with no explanation. The
+        problems are reported before anything is applied, and nothing about the key is repeated.
+        """
+        problems: List[str] = []
+        if not self.configured:
+            return ["no Proton WireGuard profile configured (private key, peer public key and endpoint are required)"]
+        key = self.profile["BT_PROTON_PRIVATE_KEY"]
+        peer = self.profile["BT_PROTON_PEER_PUBLIC_KEY"]
+        endpoint = self.profile["BT_PROTON_ENDPOINT"]
+        address = self.profile["BT_PROTON_ADDRESS"] or "10.2.0.2/32"
+        dns = self.profile["BT_PROTON_DNS"] or "10.2.0.1"
+        if not self._KEY_RE.match(key):
+            problems.append("the private key is not a 44-character WireGuard key")
+        if not self._KEY_RE.match(peer):
+            problems.append("the peer public key is not a 44-character WireGuard key")
+        if key and key == peer:
+            problems.append("the private key and the peer public key are the same value")
+        match = self._ENDPOINT_RE.match(endpoint)
+        if not match:
+            problems.append("the endpoint must be host:port (for example 149.22.82.55:51820)")
+        elif not 1 <= int(match.group(1)) <= 65535:
+            problems.append("the endpoint port is outside 1-65535")
+        try:
+            ipaddress.ip_network(address, strict=False)
+        except ValueError:
+            problems.append("the tunnel address must be a CIDR such as 10.2.0.2/32")
+        try:
+            ipaddress.ip_address(dns.split(",")[0].strip())
+        except ValueError:
+            problems.append("the tunnel DNS server must be an IP address")
+        return problems
+
+    @property
+    def valid(self) -> bool:
+        return not self.profile_problems()
+
     def summary(self) -> Dict[str, Any]:
         """What the API may say out loud: never the key, only whether one is set."""
-        return {"configured": self.configured, "mode": self.mode, "kill_switch": self.kill_switch,
+        return {"configured": self.configured, "valid": self.valid, "problems": self.profile_problems(),
+                "mode": self.mode, "kill_switch": self.kill_switch,
                 "endpoint": self.profile["BT_PROTON_ENDPOINT"], "profile": "proton-wireguard",
                 "private_key_set": bool(self.profile["BT_PROTON_PRIVATE_KEY"]),
                 "profile_id": self.profile_id()}
@@ -186,6 +233,27 @@ class PrivacyManager:
         # The scripts are the policy, not the credentials: they ship even when this deployment has
         # no Proton profile, because a missing key must never leave a machine unhardened.
         await self._ship(shell)
+        problems = self.profile_problems()
+        if problems:
+            # A profile that cannot handshake is reported before anything is applied. The machine
+            # still gets the safe state (local work only, no egress) and the exact reasons, so the
+            # owner can fix the profile instead of watching a tunnel fail for minutes.
+            res = await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
+            state = await self.policy(shell)
+            state["mode"] = self.mode if self.configured else "none"
+            state["applied"] = False
+            state["verified"] = False
+            state["ready"] = False
+            state["profile"] = self.summary()
+            state["apply"] = {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code")}
+            state["error"] = ("the Proton WireGuard profile is invalid: " + "; ".join(problems)
+                              if self.configured else problems[0] + "; the network layer is not applied")
+            try:
+                state["quarantine"] = await self.quarantine(shell)
+            except Exception as exc:  # noqa: BLE001 - report it; the caller still refuses egress
+                state["quarantine"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            self._applied = state
+            return state
         if not self.configured:
             res = await shell.exec(f"sudo -n bash {self.remote_dir}/policy.sh apply", timeout=240)
             state = await self.policy(shell)
@@ -375,7 +443,9 @@ class PrivacyManager:
                        "no fresh passing probe for this boot; the computer stays blocked")
         return [
             {"name": "Proton VPN", "status": vpn,
-             "detail": f"endpoint {data.get('endpoint') or 'n/a'}; exit {data.get('exit_ip') or 'n/a'}"},
+             "detail": (f"endpoint {data.get('endpoint') or 'n/a'}; exit {data.get('exit_ip') or 'n'}; "
+                        f"in-tunnel resolver {str(data.get('tunnel_dns') or 'unknown')}"
+                        + (f"; {int(data.get('restarts'))} restart(s) this boot" if _int(data.get("restarts")) else ""))},
             {"name": "Tor", "status": tor, "detail": tor_detail},
             {"name": "Bridges", "status": bridge,
              "detail": f"{bridges} UseBridges line(s)" if bridges else
@@ -439,9 +509,20 @@ class PrivacyManager:
         data["profile"] = self.summary()
         data["verified"] = verification["ok"]
         data["verified_at"] = verification["at"] or _int(data.get("verified_at"))
+        # A full leak test takes a minute or more. While it is older than its TTL, the layer is
+        # still private only if the sandbox watchdog's own live measurements (tunnel carrying
+        # traffic, local DNS, kernel kill switch, direct and IPv6 egress blocked) are fresh for
+        # this boot. That extension is explicit in the report; nothing else keeps "ready" alive.
+        watchdog = self._watchdog(await self._read_json(shell, "watch.json"), boot)
+        extended = bool(verification["passed"] and verification["same_boot"] and verification["same_profile"]
+                        and not verification["fresh"] and watchdog["ok"])
+        verification["extended_by_watchdog"] = extended
         data["verification"] = verification
+        data["watchdog"] = watchdog
         data["profile_matches"] = profile_matches
-        data["ready"] = bool(data.get("ok")) and verification["ok"] and profile_matches
+        data["ready"] = bool(data.get("ok")) and profile_matches and (verification["ok"] or extended)
+        data["tunnel_dns"] = str(data.get("tunnel_dns") or ("up" if watchdog.get("resolver") else "unknown"))
+        data["restarts"] = _int(data.get("restarts"))
         try:
             comps = self._components(data, await self._facts(shell))
         except Exception as exc:  # noqa: BLE001 - a report must never look like a failed apply
@@ -452,6 +533,21 @@ class PrivacyManager:
                             for c in comps if c["status"] not in ("VERIFIED", "ACTIVE", "BLOCKED")]
         data["last_verified"] = verification["at"] or data.get("applied_at")
         return data
+
+    def _watchdog(self, data: Dict[str, Any], boot: str) -> Dict[str, Any]:
+        """The sandbox watchdog's last leak report, and whether it may stand in for a stale test."""
+        at = _int((data or {}).get("at"))
+        age = int(time.time()) - at if at else 10 ** 9
+        same_boot = bool(boot) and str((data or {}).get("boot_id") or "") == boot
+        fresh = 0 <= age <= 120
+        checks = ("tunnel", "dns", "kill_switch", "direct_blocked", "v6_blocked")
+        ok = bool(data) and same_boot and fresh and all((data or {}).get(k) is True for k in checks)
+        return {"ok": ok, "age_s": age, "same_boot": same_boot, "fresh": fresh,
+                "tunnel": (data or {}).get("tunnel"), "resolver": (data or {}).get("resolver"),
+                "dns": (data or {}).get("dns"), "kill_switch": (data or {}).get("kill_switch"),
+                "direct_blocked": (data or {}).get("direct_blocked"),
+                "v6_blocked": (data or {}).get("v6_blocked"),
+                "restarts": _int((data or {}).get("restarts"))}
 
     async def policy(self, shell: Any, *, apply: bool = False) -> Dict[str, Any]:
         """The sandbox security policy: applied on every attach, verified on demand.
