@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
-import type { InferwayKey } from '../types'
+import type { InferwayKey, ProviderInfo, ProviderModels, ProviderTest } from '../types'
 import { Dialog } from './Dialog'
 import { SystemPromptDialog } from './SystemPrompt'
 
@@ -81,6 +81,117 @@ function InferwayKeys() {
   )
 }
 
+const PROVIDER_BLURB: Record<string, string> = {
+  abliterator: 'Uncensored hosted models over an OpenAI-compatible API. Native tool calling; the agent keeps its computer and skills on this model.',
+  horde: 'Volunteer-run models through the Horde\'s OpenAI-compatible front. Requests are queued: the first word can take minutes, shown by the queue depth of the model.',
+}
+
+/** Abliterator and AI Horde: keys by id, a real connection test, and the live model catalogue. */
+function Providers() {
+  const [rows, setRows] = useState<ProviderInfo[]>([])
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [value, setValue] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState<string>('')
+  const [message, setMessage] = useState<Record<string, string>>({})
+  const [error, setError] = useState<Record<string, string>>({})
+  const [tests, setTests] = useState<Record<string, ProviderTest>>({})
+  const [models, setModels] = useState<Record<string, ProviderModels>>({})
+
+  const load = async () => {
+    setRows(await api.providers.list()); setPhase('ready')
+  }
+  useEffect(() => {
+    load().catch((e) => { setError({ ...error, all: e instanceof ApiError ? e.message : 'Could not load the providers.' }); setPhase('error') })
+  }, [])
+
+  const run = async (id: string, label: string, fn: () => Promise<void>) => {
+    setBusy(id); setMessage({ ...message, [id]: '' }); setError({ ...error, [id]: '' })
+    try { await fn() } catch (e) {
+      setError({ ...error, [id]: e instanceof ApiError ? e.message : `Could not ${label}.` })
+    } finally { setBusy('') }
+  }
+  const add = (id: string) => run(id, 'add the key', async () => {
+    const key = (value[id] || '').trim()
+    const r = await api.providers.addKey(id, key)
+    setValue({ ...value, [id]: '' })
+    setMessage({ ...message, [id]: r.added ? `Key saved (${r.total} saved here).` : 'That key is already saved.' })
+    await load()
+  })
+  const remove = (id: string, keyId: string) => run(id, 'remove the key', async () => {
+    await api.providers.removeKey(id, keyId)
+    setMessage({ ...message, [id]: 'Key removed.' })
+    await load()
+  })
+  const test = (id: string) => run(id, 'test the connection', async () => {
+    const r = await api.providers.test(id)
+    setTests({ ...tests, [id]: r })
+    setMessage({ ...message, [id]: r.ok ? `Connected: ${r.model} answered "${(r.sample || '').trim()}" in ${(r.latency_ms / 1000).toFixed(1)}s${r.anonymous ? ' (anonymous key: lowest queue priority)' : ''}.` : '' })
+    if (!r.ok) setError({ ...error, [id]: `The provider did not answer: ${r.error || r.code || 'no response'}` })
+  })
+  const showModels = (id: string) => run(id, 'read the model list', async () => {
+    const r = await api.providers.models(id)
+    setModels({ ...models, [id]: r })
+    if (!r.ok) setError({ ...error, [id]: r.error || 'The provider did not list its models.' })
+  })
+
+  return (
+    <>
+      {phase === 'loading' && <p className="muted small">Reading the provider settings…</p>}
+      {phase === 'error' && <p className="error-text small" role="alert">{error.all}</p>}
+      {rows.map((p) => (
+        <div key={p.id} className="provider" data-testid={`provider-${p.id}`} style={{ marginTop: '12px' }}>
+          <strong>{p.label}</strong>
+          <p className="muted small">{PROVIDER_BLURB[p.id]}</p>
+          <p className="muted small" data-testid={`provider-${p.id}-state`}>
+            {p.available ? (p.anonymous ? 'No personal key: requests use the anonymous key.' : 'Ready.') : `Not available: ${p.reason}`}
+            {' '}Model id <code>{p.model}</code>, endpoint <code>{p.base_url}</code>.
+          </p>
+          <ul className="key-list" data-testid={`provider-${p.id}-keys`}>
+            {p.keys.map((k) => (
+              <li key={k.id} className="key-row" data-source={k.source}>
+                <code>{k.label}</code>
+                <span className="muted small">{k.source === 'settings' ? 'saved in Settings' : 'from the server environment'}</span>
+                {k.source === 'settings' && (
+                  <button type="button" className="btn" disabled={busy === p.id} data-testid={`provider-${p.id}-remove`}
+                    onClick={() => remove(p.id, k.id)}>Remove</button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form className="provider-add" onSubmit={(e) => { e.preventDefault(); if (!busy && (value[p.id] || '').trim().length >= 8) add(p.id) }}>
+            <label className="field">{p.label} API key
+              <input type="password" autoComplete="off" spellCheck={false} value={value[p.id] || ''} data-testid={`provider-${p.id}-key-input`}
+                placeholder={p.id === 'horde' ? '0000000000 (anonymous) or your Horde key' : 'sk-abl-v1-…'}
+                disabled={!!busy} onChange={(e) => setValue({ ...value, [p.id]: e.target.value })} />
+            </label>
+            <button className="btn" type="submit" disabled={!!busy || (value[p.id] || '').trim().length < 8} data-testid={`provider-${p.id}-add`}>Save key</button>
+          </form>
+          <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
+            <button type="button" className="btn" disabled={!!busy} data-testid={`provider-${p.id}-test`} onClick={() => test(p.id)}>Test connection</button>
+            <button type="button" className="btn" disabled={!!busy} data-testid={`provider-${p.id}-models`} onClick={() => showModels(p.id)}>Show live models</button>
+          </div>
+          {tests[p.id] && (
+            <p className={tests[p.id].ok ? 'ok-text small' : 'error-text small'} role="status" data-testid={`provider-${p.id}-test-result`}>
+              {tests[p.id].ok ? `Connected in ${(tests[p.id].latency_ms / 1000).toFixed(1)}s.` : `Not connected (${(tests[p.id].latency_ms / 1000).toFixed(1)}s): ${tests[p.id].error || tests[p.id].code}`}
+            </p>
+          )}
+          {models[p.id] && (
+            <ul className="key-list" data-testid={`provider-${p.id}-model-list`} style={{ maxHeight: '180px', overflowY: 'auto' }}>
+              {models[p.id].models.map((m) => (
+                <li key={m.id} className="key-row"><code>{m.id}</code>
+                  {m.count !== undefined && <span className="muted small">{m.count} worker(s), queue {Math.round(m.queued || 0)}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {error[p.id] && <p className="error-text small" role="alert" data-testid={`provider-${p.id}-error`}>{error[p.id]}</p>}
+          {message[p.id] && <p className="ok-text small" role="status" data-testid={`provider-${p.id}-status`}>{message[p.id]}</p>}
+        </div>
+      ))}
+    </>
+  )
+}
+
 export function SettingsDialog({
   theme,
   onTheme,
@@ -134,6 +245,10 @@ export function SettingsDialog({
           <section className="settings-section">
             <h3 className="settings-h">Inferway API keys</h3>
             <InferwayKeys />
+          </section>
+          <section className="settings-section">
+            <h3 className="settings-h">Abliterator &amp; AI Horde</h3>
+            <Providers />
           </section>
           <section className="settings-section">
             <h3 className="settings-h">Account</h3>

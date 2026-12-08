@@ -124,5 +124,12 @@ export const api = {
     add: (key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/inferway/keys', { method: 'POST', ...json({ key }) }),
     remove: (id: string) => request<{ ok: boolean; total: number }>(`/api/inferway/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
+  providers: {
+    list: () => request<{ providers: import('./types').ProviderInfo[] }>('/api/providers').then((r) => r.providers),
+    addKey: (provider: string, key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/providers/keys', { method: 'POST', ...json({ provider, key }) }),
+    removeKey: (provider: string, id: string) => request<{ ok: boolean; total: number }>(`/api/providers/${provider}/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    test: (provider: string) => request<import('./types').ProviderTest>(`/api/providers/${provider}/test`, { method: 'POST' }),
+    models: (provider: string) => request<import('./types').ProviderModels>(`/api/providers/${provider}/models`),
+  },
   version: () => request<VersionInfo>('/api/version'),
 }
