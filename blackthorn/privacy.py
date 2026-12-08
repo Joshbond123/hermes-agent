@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -111,15 +112,32 @@ class PrivacyManager:
     # --------------------------------------------------------------- transport
     @staticmethod
     async def _put(shell: Any, path: str, text: str, *, mode: int = 0o644) -> None:
-        data = base64.b64encode(text.encode()).decode()
-        await shell.exec(f"mkdir -p {os.path.dirname(path)} && : > /tmp/btput.b64", timeout=60)
+        """Write a file atomically and prove its bytes before replacing the target.
+
+        Concurrent attaches used one shared /tmp/btput.b64. One upload could truncate another
+        upload's staging file, and ``base64 -d`` of an empty file succeeds while writing an empty
+        target. That is how every privacy script became 0 bytes. Each upload now has its own temp
+        file, and the decoded file is size/hash-checked before an atomic rename.
+        """
+        raw = text.encode()
+        data = base64.b64encode(raw).decode()
+        digest = hashlib.sha256(raw).hexdigest()
+        token = secrets.token_hex(8)
+        tmp = f"/tmp/btput-{token}.b64"
+        staged = f"{path}.btput-{token}"
+        await shell.exec(f"mkdir -p {os.path.dirname(path)} && : > {tmp}", timeout=60)
         for start in range(0, len(data), 32_000):
-            res = await shell.exec(f"printf %s {data[start:start + 32_000]} >> /tmp/btput.b64", timeout=60)
+            res = await shell.exec(f"printf %s {data[start:start + 32_000]} >> {tmp}", timeout=60)
             if res.get("exit_code") != 0:
                 raise PrivacyError("upload_failed", f"could not transfer {path}")
-        res = await shell.exec(f"base64 -d /tmp/btput.b64 > {path} && chmod {mode:o} {path} && rm -f /tmp/btput.b64",
-                              timeout=120)
+        res = await shell.exec(
+            f"base64 -d {tmp} > {staged} && chmod {mode:o} {staged} && "
+            f"test \"$(wc -c < {staged})\" = {len(raw)} && "
+            f"test \"$(sha256sum {staged} | cut -d' ' -f1)\" = {digest} && "
+            f"mv {staged} {path} && rm -f {tmp}",
+            timeout=120)
         if res.get("exit_code") != 0:
+            await shell.exec(f"rm -f {staged} {tmp}", timeout=30)
             raise PrivacyError("upload_failed", f"could not write {path}: {str(res.get('output'))[:160]}")
 
     async def _ship(self, shell: Any) -> None:
@@ -131,11 +149,23 @@ class PrivacyManager:
         for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh",
                      "identity_mask.c", "README.md"):
             script = (ASSET_DIR / name).read_text()
+            if not script.strip():
+                raise PrivacyError("empty_asset", f"the packaged privacy asset {name} is empty")
             digest = hashlib.sha256(script.encode()).hexdigest()
-            if self._script_sha.get(name) != digest:
-                mode = 0o644 if name.endswith((".md", ".c")) else 0o755
-                await self._put(shell, f"{self.remote_dir}/{name}", script, mode=mode)
-                self._script_sha[name] = digest
+            path = f"{self.remote_dir}/{name}"
+            # The digest cache lives in this process, but the file lives on a sandbox that may have
+            # rebooted, been replaced, or been truncated by a previous failed upload. Check the
+            # remote digest before trusting the cache.
+            if self._script_sha.get(name) == digest:
+                try:
+                    res = await shell.exec(f"sha256sum {path} 2>/dev/null | cut -d' ' -f1", timeout=30)
+                    if str(res.get("stdout") or "").strip() == digest:
+                        continue
+                except Exception:  # noqa: BLE001 - an unreadable file is uploaded again
+                    pass
+            mode = 0o644 if name.endswith((".md", ".c")) else 0o755
+            await self._put(shell, path, script, mode=mode)
+            self._script_sha[name] = digest
         profile = dict(self.profile)
         profile["BT_MODE"] = self.mode
         profile["BT_KILL_SWITCH"] = "1" if self.kill_switch else "0"
@@ -165,6 +195,12 @@ class PrivacyManager:
             state["ready"] = False
             state["apply"] = {"ok": res.get("exit_code") == 0, "exit_code": res.get("exit_code")}
             state["error"] = "no Proton WireGuard profile configured; the network layer is not applied"
+            # Even without a tunnel there is a safe state: local work stays available, external
+            # packets are dropped. Never leave a machine unhardened just because a key is absent.
+            try:
+                state["quarantine"] = await self.quarantine(shell)
+            except Exception as exc:  # noqa: BLE001 - report it; the caller still refuses egress
+                state["quarantine"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
             self._applied = state
             return state
         res = await self._run(shell, "apply", timeout=420)

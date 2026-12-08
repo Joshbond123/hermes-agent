@@ -47,8 +47,8 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
   if (!privacy.configured) {
     return (
       <p className="muted small" data-testid="privacy-state">
-        No WireGuard profile is configured on this server, so the privacy layer is not active and the
-        computer is blocked.
+        No WireGuard profile is configured on this server, so the privacy layer is not active. External
+        network access is blocked; local file and shell operations remain available.
       </p>
     )
   }
@@ -71,14 +71,14 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
   const ready = privacy.ready === true
   const label = ready
     ? (tor ? 'VPN + Tor verified' : 'VPN verified')
-    : verified ? 'Layer down — re-verifying' : 'Not verified — computer blocked'
+    : verified ? 'Layer down — re-verifying' : 'Not verified — external network blocked'
   const age = privacy.verification?.age_s
   return (
     <>
       <div className={`cs-pill tone-${ready ? 'ok' : 'bad'}`} data-testid="privacy-state">{label}</div>
       {!ready && (
         <p className="cs-note" data-testid="privacy-blocked">
-          {privacy.error || 'The computer stays blocked until a live leak probe passes on this boot.'}
+          {privacy.error || 'External network access stays blocked until a live leak probe passes on this boot. Local file and shell operations remain available.'}
         </p>
       )}
       <div className="cs-grid">
@@ -93,7 +93,7 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
         : 'down'} />
       <Row label="Verified" value={verified
         ? `yes${typeof age === 'number' ? ` · ${Math.max(0, Math.round(age))}s ago` : ''}`
-        : 'no — blocked until a probe passes'} />
+        : 'no — external network blocked until a probe passes'} />
       <Row label="Endpoint" value={privacy.endpoint || '—'} />
       {privacy.components && privacy.components.length > 0 && (
         <div data-testid="privacy-components">
@@ -119,6 +119,7 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
   const { status, usage, privacy, verify, error, busy } = computer
   const state = status?.state || usage?.state || 'OFF'
   const blocked = state === 'BLOCKED' || Boolean(status?.blocked)
+  const externalBlocked = Boolean(status?.external_blocked)
   const canStop = state === 'ON' || state === 'ERROR' || state === 'BLOCKED'
   const idle = status ? idleText(status.idle_seconds) : ''
   const window = status ? idleText(status.idle_stop_seconds) : '3h 0m'
@@ -129,10 +130,17 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
           <div className="cs-panel-title">Computer</div>
           <div className="muted small">{status?.workspace || '/workspace'} · OpenHands sandbox</div>
         </div>
-        <span className={`cs-pill tone-${blocked ? 'bad' : state === 'ON' ? 'ok' : state === 'ERROR' ? 'bad' : state === 'OFF' ? 'off' : 'warn'}`} data-testid="computer-state">
+        <span className={`cs-pill tone-${blocked ? 'bad' : state === 'ON' ? (externalBlocked ? 'warn' : 'ok') : state === 'ERROR' ? 'bad' : state === 'OFF' ? 'off' : 'warn'}`} data-testid="computer-state">
           {STATE_TEXT[state] || state}
         </span>
       </div>
+
+      {externalBlocked && !blocked && (
+        <p className="cs-note" data-testid="computer-external-blocked">
+          External network access is blocked until privacy is verified. The computer itself is available for local
+          files and shell commands; network tools will refuse work.
+        </p>
+      )}
 
       {blocked && (
         <p className="cs-note" data-testid="computer-blocked">

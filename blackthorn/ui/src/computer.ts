@@ -110,7 +110,7 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
       const passed = result.ok === true || result.passed === true || result.ready === true
       notify(passed ? 'info' : 'error', passed
         ? 'Leak test passed: traffic exits through the privacy layer and direct egress is blocked.'
-        : `Leak test did not pass${result.error ? `: ${result.error}` : ''}. The computer stays blocked.`)
+        : `Leak test did not pass${result.error ? `: ${result.error}` : ''}. External network access stays blocked; local operations remain available.`)
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'The leak test could not run.')
     } finally {
@@ -125,7 +125,7 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
       const next = await api.computer.setMode(mode)
       setPrivacy(next)
       if (next.ready === false) {
-        notify('error', `Mode changed but privacy did not verify: ${next.error || 'see the panel'}. The computer stays blocked.`)
+        notify('error', `Mode changed but privacy did not verify: ${next.error || 'see the panel'}. External network access stays blocked; local operations remain available.`)
       } else {
         notify('info', mode === 'vpn+tor' ? 'Traffic now leaves through Proton VPN and then Tor.' : 'Traffic now leaves through Proton VPN.')
       }
@@ -180,6 +180,10 @@ export function summarize(c: ComputerView): { label: string; tone: Tone; detail:
   }
   if (state === 'ON') {
     if (s.agent_using) return { label: 'Computer in use', tone: 'ok', detail: 'The assistant is working on the computer now', idle: '' }
+    if (s.external_blocked) {
+      return { label: 'Computer on · network blocked', tone: 'warn',
+               detail: s.privacy_reason || 'External network access is blocked until privacy is verified; local operations remain available', idle }
+    }
     return { label: 'Computer on · idle', tone: 'warn', detail: 'It pauses by itself after three hours without work', idle }
   }
   return { label: LABEL.OFF, tone: 'off', detail: 'Off — a new task starts it again', idle }

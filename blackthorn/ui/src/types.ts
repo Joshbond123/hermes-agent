@@ -121,6 +121,10 @@ export interface PrivacyStatus {
   findings?: string[]
   privacy_required?: boolean
   privacy_ready?: boolean
+  local_ready?: boolean
+  external_ready?: boolean
+  external_blocked?: boolean
+  privacy_blocked?: boolean
   blocked?: boolean
   stale?: boolean
   last_verified?: number
@@ -150,6 +154,10 @@ export interface ComputerStatus {
   privacy_verified?: boolean
   privacy_reason?: string
   privacy_checked_at?: number
+  local_ready?: boolean
+  external_ready?: boolean
+  external_blocked?: boolean
+  privacy_blocked?: boolean
   blocked?: boolean
   checkpoint?: { enabled?: boolean; last?: { ok?: boolean; at?: number; bytes?: number } }
 }

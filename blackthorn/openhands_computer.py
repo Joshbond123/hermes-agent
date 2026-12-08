@@ -63,6 +63,13 @@ PERSIST_PREFIX = ("export PIP_USER=1 PYTHONUSERBASE=/workspace/.local "
 # identity.sh exports for shell commands.
 GENERIC_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# Paths that read or write only local state. They stay available when privacy is not verified.
+LOCAL_PATHS = frozenset({
+    "/computer/exec", "/computer/read_file", "/computer/write_file", "/computer/list_files",
+    "/computer/info", "/computer/read_sample",
+})
+# Paths that inherently leave the sandbox. They require a live privacy proof.
+EXTERNAL_PATHS = frozenset({"/computer/fetch_url", "/computer/checkpoint"})
 
 
 class OpenHandsError(RuntimeError):
@@ -596,6 +603,7 @@ class OpenHandsComputer:
                         shell = SandboxShell(self.http, url, key)
                 await asyncio.sleep(2.0)
         self._shell = shell
+        self._netns_ok = None
         self._state, self._error = "ON", ""
 
     async def _boot_id(self) -> str:
@@ -621,16 +629,19 @@ class OpenHandsComputer:
         # caller refuses to mark the computer ready; it is never swallowed into "usable anyway".
         await self._ensure_privacy_gate()
         if not self._privacy_ready:
-            log.error("privacy gate closed on %s: %s", self._boot[:8], self._privacy_reason)
-            return
-        if self.tools is not None:
+            log.warning("privacy gate closed on %s: %s; local operations remain available",
+                        self._boot[:8], self._privacy_reason)
+        if self.tools is not None and self._privacy_ready:
             try:
                 # The toolset belongs to the machine, not to the model: re-created here on every
-                # fresh boot so a replaced sandbox is never an empty machine.
+                # fresh boot so a replaced sandbox is never an empty machine. A failed install is
+                # local damage, not a reason to take away file and shell access.
                 state = await self.tools.ensure(self._shell, self._boot)
                 log.info("tools on %s: %s skills", self._boot[:8], state.get("skills"))
             except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
                 log.error("tool provisioning failed: %s", type(exc).__name__)
+        elif self.tools is not None:
+            log.info("tools on %s deferred until privacy is verified", self._boot[:8])
 
     async def _ensure_privacy_gate(self) -> bool:
         """Run the privacy gate and record the result. Never returns True without a live pass.
@@ -647,7 +658,9 @@ class OpenHandsComputer:
             self._privacy_ready = False
             self._privacy_reason = "no privacy layer is configured" if self.privacy is None else "not attached"
             self._privacy_checked_at = time.time()
-            self._state, self._error = "BLOCKED", self._privacy_reason
+            # An attached machine still serves local files and commands; only egress is denied.
+            self._state = "ON" if self._shell is not None else "BLOCKED"
+            self._error = self._privacy_reason
             return False
         try:
             if hasattr(self.privacy, "enforce"):
@@ -672,8 +685,10 @@ class OpenHandsComputer:
             self._error = ""
             log.info("privacy verified on %s (%s)", self._boot[:8], self._privacy_reason)
         else:
-            self._state, self._error = "BLOCKED", self._privacy_reason
-            log.warning("privacy gate closed on %s: %s", self._boot[:8], self._privacy_reason)
+            self._state = "ON" if self._shell is not None else "BLOCKED"
+            self._error = self._privacy_reason
+            log.warning("privacy gate closed on %s: %s; local operations remain available",
+                        self._boot[:8], self._privacy_reason)
             # Fail closed on the machine itself, not only in this process: with no passing proof,
             # drop egress and remove the resolver until a later apply and verify succeed.
             try:
@@ -683,7 +698,13 @@ class OpenHandsComputer:
         return self._privacy_ready
 
     async def ensure_running(self, *, timeout: float = START_TIMEOUT_S) -> Dict[str, Any]:
-        """Attach to the sandbox and wait until its agent answers *and* privacy is verified."""
+        """Attach to the sandbox and make its local filesystem/shell available.
+
+        Privacy is evaluated before the machine is handed back, but it gates *external network
+        access*, not the computer itself. A failed or missing privacy layer still returns an
+        attached machine with ``external_blocked=True`` and a quarantine in place; only the
+        network-facing tools refuse work.
+        """
         self.note_activity("ensure_running")
         async with self._lock:
             if self._state == "ON" and self._shell is not None:
@@ -691,36 +712,35 @@ class OpenHandsComputer:
                 # redeploy keeps the sandbox but loses the process; the persisted "ready" may
                 # describe a previous boot, so re-run the gate before any use.
                 await self._ensure_privacy_gate()
-                if not self._privacy_ready:
-                    self._state, self._error = "BLOCKED", self._privacy_reason
-                    raise OpenHandsError("privacy_blocked",
-                                         f"The computer is blocked until privacy is verified: {self._privacy_reason}")
-                # An attach that was already up (a redeploy, a resumed pod) still owes the browser
-                # its warm-up: the marker check is one cheap command and skips it when warm.
-                await self.provision_browser()
+                if self._privacy_ready:
+                    await self.provision_browser()
                 return {"ok": True, "sandbox": self._sandbox_id, "state": "ON", "reused": True,
-                        "privacy_ready": True, "privacy_verified": self._privacy_ready}
+                        "local_ready": True, "privacy_ready": self._privacy_ready,
+                        "privacy_verified": self._privacy_ready,
+                        "external_ready": self._privacy_ready,
+                        "external_blocked": not self._privacy_ready,
+                        "privacy_reason": None if self._privacy_ready else self._privacy_reason}
             self._state = "STARTING"
             rec = await self._resolve(timeout)
             await self._attach(rec, timeout)
             await self._after_start()
-            if not self._privacy_ready:
-                # The machine is running but must not be handed to the agent until the layer passes.
-                self._state = "BLOCKED"
-                self._error = self._privacy_reason
-                await self._save_state()
-                raise OpenHandsError("privacy_blocked",
-                                     f"The computer is blocked until privacy is verified: {self._privacy_reason}")
-            # A boot that outlasts the idle window (a fresh sandbox, a slow image) must not be
-            # paused the moment it becomes usable: the clock starts when the machine is ready.
-            self.note_activity("ready")
+            # The machine is attached even when privacy failed. Local file and shell operations
+            # must not disappear because an external tunnel is unavailable; the quarantine applied
+            # by the gate keeps egress closed until a later passing probe.
             self._state = "ON"
-            await self.provision_browser()
+            self._error = "" if self._privacy_ready else self._privacy_reason
+            self.note_activity("ready")
+            if self._privacy_ready:
+                await self.provision_browser()
             await self.ledger.open_interval(self._sandbox_id)
             await self._save_state()
             return {"ok": True, "sandbox": self._sandbox_id, "state": "ON",
                     "url": self._agent_url(rec), "created": bool(self._created_at),
-                    "privacy_ready": True, "privacy_verified": True}
+                    "local_ready": True, "privacy_ready": self._privacy_ready,
+                    "privacy_verified": self._privacy_ready,
+                    "external_ready": self._privacy_ready,
+                    "external_blocked": not self._privacy_ready,
+                    "privacy_reason": None if self._privacy_ready else self._privacy_reason}
 
     async def provision_browser(self) -> Dict[str, Any]:
         """Warm the browser before anyone asks for it.
@@ -787,8 +807,8 @@ class OpenHandsComputer:
             self._privacy_ready = False
             self._privacy_reason = str(probe.get("detail") or "probe failed")
             self._privacy_checked_at = time.time()
-            if self._state == "ON":
-                self._state, self._error = "BLOCKED", self._privacy_reason
+            self._state = "ON" if self._shell is not None else "BLOCKED"
+            self._error = self._privacy_reason
             ok = await self._ensure_privacy_gate()
             return {"ok": ok, "reason": self._privacy_reason, "recovered": ok,
                     "detail": probe.get("detail")}
@@ -871,8 +891,10 @@ class OpenHandsComputer:
         self.note_activity(f"tool:{path}")
         self._inflight += 1
         try:
+            if self._shell is None:
+                await self.ensure_running()
             # A cached "ready" is not a live proof. Probe the sockets and the kernel rule before
-            # every tool call; a dead tunnel closes the gate before the command can run.
+            # any network-facing call; a dead tunnel closes the external gate.
             if self._state == "ON" and self._shell is not None and self._privacy_ready and self.privacy is not None:
                 try:
                     probe = await self.privacy.probe(self._shell)
@@ -882,18 +904,20 @@ class OpenHandsComputer:
                     self._privacy_ready = False
                     self._privacy_reason = str(probe.get("detail") or "privacy probe failed")
                     self._privacy_checked_at = time.time()
-                    self._state, self._error = "BLOCKED", self._privacy_reason
-                    log.warning("privacy probe closed the gate: %s", self._privacy_reason)
-            if self._state != "ON" or self._shell is None or not self._privacy_ready:
-                # A closed gate is not a reason to fail permanently: try to recover once (re-apply
-                # and re-verify), and only then refuse the call.
-                if self._shell is not None and not self._privacy_ready:
+                    self._error = self._privacy_reason
+                    log.warning("privacy probe closed external access: %s", self._privacy_reason)
+            if path in EXTERNAL_PATHS and not self._privacy_ready:
+                # One recovery attempt, then refuse only this external operation. The computer
+                # itself stays attached for local files and commands.
+                if self._shell is not None:
                     await self._ensure_privacy_gate()
-                if self._state != "ON" or self._shell is None:
-                    await self.ensure_running()
                 if not self._privacy_ready:
-                    raise OpenHandsError("privacy_blocked",
-                                         f"The computer is blocked until privacy is verified: {self._privacy_reason}")
+                    raise OpenHandsError(
+                        "privacy_blocked",
+                        "External network access is blocked until privacy is verified; "
+                        "local file and shell operations remain available.")
+            if self._state != "ON" or self._shell is None:
+                await self.ensure_running()
             try:
                 return await self._dispatch(path, payload, timeout)
             except OpenHandsError as exc:
@@ -908,6 +932,25 @@ class OpenHandsComputer:
             self._inflight -= 1
             self.note_activity(f"tool_done:{path}")
 
+    async def _netns_available(self) -> bool:
+        """Can local commands be confined to a network namespace with no interfaces?
+
+        The kernel quarantine is the primary guard. This is a second, per-command guard for
+        ``/computer/exec`` when privacy is unverified: even a command the agent invents cannot open
+        an external socket. It is cached for the life of the attach.
+        """
+        cached = getattr(self, "_netns_ok", None)
+        if cached is not None:
+            return bool(cached)
+        if self._shell is None:
+            return False
+        try:
+            res = await self._shell.exec("sudo -n unshare -n true", timeout=20)
+            self._netns_ok = res.get("exit_code") == 0
+        except Exception:  # noqa: BLE001 - absence of the guard must not crash local tools
+            self._netns_ok = False
+        return bool(self._netns_ok)
+
     async def _dispatch(self, path: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         shell = self._shell
         if shell is None:
@@ -919,6 +962,11 @@ class OpenHandsComputer:
             prefix = PrivacyManager.env_prefix() if self.privacy is not None else ""
             wrapped = (f"cd {shlex_quote(cwd)} 2>/dev/null || cd {self.workspace}; {prefix}"
                        f"{PERSIST_PREFIX}{command}")
+            if not self._privacy_ready and await self._netns_available():
+                # No interfaces in the new namespace: local files, compilers and scripts still
+                # run, while an accidental curl/git/pip cannot leave the machine.
+                wrapped = ("sudo -n unshare -n -- setpriv --reuid=10001 --regid=10001 --init-groups "
+                           f"bash -c {shlex_quote(wrapped)}")
             res = await shell.exec(wrapped, timeout=min(secs, 1800))
             code = res.get("exit_code")
             return {"ok": code == 0, "output": str(res.get("output") or ""), "exit_code": code}
@@ -1080,8 +1128,8 @@ class OpenHandsComputer:
 
     async def status(self) -> Dict[str, Any]:
         await self._refresh_privacy_probe()
-        if self._privacy_required and not self._privacy_ready and self._state in ("ON", "BLOCKED"):
-            self._state, self._error = "BLOCKED", self._privacy_reason
+        if self._shell is not None and self._state == "BLOCKED":
+            self._state = "ON"
         return {"state": self._state, "name": self._sandbox_id, "sandbox": self._sandbox_id,
                 "error": self._error, "agent_using": self.agent_using(), "runs_active": self._runs,
                 "agent_connected": self.agent_connected(),
@@ -1096,7 +1144,11 @@ class OpenHandsComputer:
                 "privacy_verified": bool(self._privacy_ready),
                 "privacy_reason": self._privacy_reason,
                 "privacy_checked_at": int(self._privacy_checked_at),
-                "blocked": self._state == "BLOCKED" or (self._privacy_required and not self._privacy_ready),
+                "local_ready": self._shell is not None,
+                "external_ready": bool(self._privacy_ready),
+                "external_blocked": bool(self._privacy_required and not self._privacy_ready),
+                "privacy_blocked": bool(self._privacy_required and not self._privacy_ready),
+                "blocked": self._state == "BLOCKED",
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
                                "last": (self.checkpoint.last if self.checkpoint else {})}}
 
@@ -1155,8 +1207,8 @@ class OpenHandsComputer:
             self._state, self._error = "ON", ""
         else:
             self._privacy_reason = str((state or {}).get("error") or fallback_reason or "not verified")
-            if self._state in ("ON", "BLOCKED"):
-                self._state, self._error = "BLOCKED", self._privacy_reason
+            self._state = "ON" if self._shell is not None else "BLOCKED"
+            self._error = self._privacy_reason
 
     async def _refresh_privacy_probe(self) -> None:
         """A status read must not repeat a cached "ready" after the tunnel has gone away.
@@ -1178,8 +1230,8 @@ class OpenHandsComputer:
             self._privacy_ready = False
             self._privacy_reason = str(live.get("detail") or "privacy probe failed").strip().splitlines()[0][:300]
             self._privacy_checked_at = time.time()
-            if self._state in ("ON", "BLOCKED"):
-                self._state, self._error = "BLOCKED", self._privacy_reason
+            self._state = "ON" if self._shell is not None else "BLOCKED"
+            self._error = self._privacy_reason
         elif self._privacy_ready and time.time() - self._privacy_checked_at < 10:
             return
         try:
@@ -1204,7 +1256,8 @@ class OpenHandsComputer:
             reason = "privacy verification failed"
         self._privacy_reason = reason
         self._privacy_checked_at = time.time()
-        self._state, self._error = "BLOCKED", self._privacy_reason
+        self._state = "ON" if self._shell is not None else "BLOCKED"
+        self._error = self._privacy_reason
 
     async def privacy_status(self) -> Dict[str, Any]:
         """What the privacy layer reports for this computer right now."""
@@ -1219,7 +1272,10 @@ class OpenHandsComputer:
         state = await self.privacy.status(self._shell)
         state["privacy_required"] = self._privacy_required
         state["privacy_ready"] = bool(self._privacy_ready)
-        state["blocked"] = self._privacy_required and not self._privacy_ready
+        state["local_ready"] = self._shell is not None
+        state["external_ready"] = bool(self._privacy_ready)
+        state["external_blocked"] = bool(self._privacy_required and not self._privacy_ready)
+        state["blocked"] = bool(self._privacy_required and not self._privacy_ready)
         if not self._privacy_ready and not state.get("error"):
             state["error"] = self._privacy_reason
         return state
