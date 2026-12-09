@@ -35,7 +35,7 @@
   "blackthorn/kaggle_kernels.py": "7b8797b064de2801b677afe89ce9d98208ebacc3f489a53b4677f8ce3bd860ab",
   "blackthorn/keepalive.py": "c3af66538f8f5bf58b575049b9c31de4bc42e828d2f07cb356ef9b6516a4a44d",
   "blackthorn/keys_role.py": "7430664e81780088e6f5a5e254c55f5a7ea1056f71ff5bae47dd2c97e300b256",
-  "blackthorn/llm.py": "46259c4d448c10737f789c6e2c6b4d9e1ba979ef1266d62877d88534306d15ff",
+  "blackthorn/llm.py": "44c4b2269fc74faa3865f94adfda7b174ed8a923a0464d224f3312460b478225",
   "blackthorn/malware_analyzer.py": "83187436a3a5fa9a6537120bc4e8c35213367e7b4245d909b38d04161c7e3fb4",
   "blackthorn/malware_lab.py": "34a8e41848033dcef01045bb5987fce76f85bedfbf7f157ed4574694db2c52ca",
   "blackthorn/openhands_computer.py": "29a7ff72ef4f8d2b8185fde5484c7ce194b731a2906ba6404d4d16a67c200c13",

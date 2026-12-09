@@ -221,7 +221,22 @@ async def test_horde_kudos_limit_is_a_capacity_limit_not_a_rejected_key(monkeypa
     assert "up to 3017 tokens" in refused.value.message and "kudos" in refused.value.message
     assert len(client.bodies) == 1
 
-    # 4. A real key rejection (401) is still a key rejection, with the provider's own words.
+    # 4. The fit uses the front's own count of a prompt once it reported one: an estimate that is a
+    #    third too high must not refuse a request that fits.
+    llm_module._HORDE_CALIBRATION.clear()
+    llm_module._HORDE_CALIBRATION["m"] = 0.66
+    client = Client([Reply(403, kudos), Reply(200, lines=ok)])
+    tight = [{"role": "system", "content": "You are Blackthorn. " * 85}, {"role": "user", "content": "hi"}]
+    events = [e async for e in llm_module.stream_chat(route, tight, client=client, first_byte_timeout=45, idle_timeout=60)]
+    assert events[0]["t"] == "notice" and client.bodies[1]["max_tokens"] >= 64, (events, client.bodies)
+    client = Client([Reply(403, kudos)])
+    with pytest.raises(LLMError) as still_too_big:
+        async for _ in llm_module.stream_chat(route, big, client=client, first_byte_timeout=45, idle_timeout=60):
+            pass
+    assert still_too_big.value.code == "model_capacity", "even a calibrated count of a large prompt cannot fit"
+    llm_module._HORDE_CALIBRATION.clear()
+
+    # 5. A real key rejection (401) is still a key rejection, with the provider's own words.
     client = Client([Reply(401, {"error": {"message": "No user matching sent API Key.", "code": "InvalidAPIKey"}})])
     with pytest.raises(LLMError) as rejected:
         async for _ in llm_module.stream_chat(route, conversation, client=client, first_byte_timeout=45, idle_timeout=60):

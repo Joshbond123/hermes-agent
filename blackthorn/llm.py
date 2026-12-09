@@ -49,6 +49,9 @@ class ContextOverflow(LLMError):
 # The front states it only when it refuses a request (HTTP 403 KudosUpfront); it depends on the
 # account's kudos and on which workers are online, so it is remembered per model and re-learned.
 _HORDE_ALLOWANCE: Dict[str, int] = {}
+# The front's own count of a prompt (its usage report) over Blackthorn's estimate of the same
+# request. The estimate errs high on JSON-heavy tool definitions; the fit must use real numbers.
+_HORDE_CALIBRATION: Dict[str, float] = {}
 HORDE_FIT_MIN = 64  # a completion allowance smaller than this is not worth a request
 
 
@@ -67,7 +70,7 @@ def _horde_capacity_error(route: Route, messages: List[Dict[str, Any]], tools: O
     """
     found = re.search(r"serve up to (\d+) tokens", detail)
     limit = int(found.group(1)) if found else None
-    need = _horde_need(messages, tools)
+    need = int(_horde_need(messages, tools) * _HORDE_CALIBRATION.get(route.model, 1.0))
     if limit:
         _HORDE_ALLOWANCE[route.model] = limit
     stated = f"up to {limit} tokens" if limit else "less than this request"
@@ -409,6 +412,7 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
         # floor on both clocks instead of a tighter limit.
         first_byte_timeout = max(first_byte_timeout, 900.0)
         idle_timeout = max(idle_timeout, 300.0)
+    horde_need = _horde_need(messages, tools) if provider == "horde" else 0
     body: Dict[str, Any] = {"model": route.model, "messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
     if tools:
@@ -513,6 +517,8 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
                 raise LLMError("model_stream", message, retryable=False)
             usage = obj.get("usage") if isinstance(obj, dict) else None
             if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                if horde_need and int(usage.get("prompt_tokens") or 0) > 0:
+                    _HORDE_CALIBRATION[route.model] = max(0.5, min(1.5, int(usage["prompt_tokens"]) / horde_need))
                 yield {"t": "usage", "prompt": int(usage.get("prompt_tokens") or 0),
                        "completion": int(usage.get("completion_tokens") or 0)}
             choices = obj.get("choices") or []
