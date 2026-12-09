@@ -131,7 +131,7 @@ async def server_context(client: httpx.AsyncClient, route: Route, timeout: float
     if (getattr(route, "provider", "") or "") not in ("llamacpp", ""):
         # Hosted providers publish no runtime settings endpoint; the configured budget is used.
         return 0
-    headers = {**tunnel_headers(route.url), "Authorization": f"Bearer {route.api_key}"}
+    headers = {**tunnel_headers(route.url), **({"Authorization": f"Bearer {route.api_key}"} if route.api_key else {})}
     for path in ("/props", "/v1/props"):
         try:
             resp = await client.get(f"{route.url}{path}", headers=headers, timeout=timeout)
@@ -159,7 +159,7 @@ async def route_alive(client: httpx.AsyncClient, route: Route) -> bool:
     """Cheap liveness probe of the model route, used only to label a silent stream (dead vs slow)."""
     path = "/health" if (getattr(route, "provider", "") == "llamacpp") else "/v1/models"
     try:
-        resp = await client.get(f"{route.url}{path}", headers={**tunnel_headers(route.url), "Authorization": f"Bearer {route.api_key}"},
+        resp = await client.get(f"{route.url}{path}", headers={**tunnel_headers(route.url), **({"Authorization": f"Bearer {route.api_key}"} if route.api_key else {})},
                                 timeout=httpx.Timeout(8.0, connect=5.0))
         return resp.status_code == 200
     except Exception:  # noqa: BLE001 - a failed probe is simply 'not alive'
@@ -441,7 +441,7 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     await gate.enter()
     try:
         cm = client.stream("POST", f"{route.url}/v1/chat/completions", json=body, timeout=timeout,
-                           headers={**tunnel_headers(route.url), "Authorization": f"Bearer {route.api_key}",
+                           headers={**tunnel_headers(route.url), **({"Authorization": f"Bearer {route.api_key}"} if route.api_key else {}),
                                     "Accept": "text/event-stream"})
         try:
             resp = await asyncio.wait_for(stack.enter_async_context(cm), timeout=first_byte_timeout)

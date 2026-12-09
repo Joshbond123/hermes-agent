@@ -206,7 +206,7 @@ export type InferwayKeys = { keys: InferwayKey[]; active: string; rotation: 'on-
 /** Abliterator and AI Horde: one row per provider, keys by public id only (never the key). */
 export type ProviderKey = { id: string; label: string; source: 'settings' | 'environment' }
 export type ProviderInfo = {
-  id: 'abliterator' | 'horde'; label: string; model: string; base_url: string
+  id: 'abliterator' | 'horde' | 'freellm'; label: string; model: string; base_url: string
   anonymous: boolean; available: boolean; reason: string; tools: boolean
   keys: ProviderKey[]; key_source: 'settings+environment' | 'settings' | 'environment' | 'none'
 }

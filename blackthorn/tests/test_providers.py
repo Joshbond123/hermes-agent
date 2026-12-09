@@ -56,7 +56,7 @@ async def test_saved_keys_drive_the_routes_and_are_never_echoed(stack):
         row = next(p for p in listing["providers"] if p["id"] == "abliterator")
         assert row["available"] is True and row["key_source"] == "settings"
         assert "savedkey" not in json.dumps(listing), "only the public id and a masked label leave the server"
-        assert json.loads(await stack.services.store.get_setting(PROVIDER_KEYS_SETTING)) == {"abliterator": [ABL_KEY], "horde": []}
+        assert json.loads(await stack.services.store.get_setting(PROVIDER_KEYS_SETTING)) == {"abliterator": [ABL_KEY], "horde": [], "freellm": []}
 
         route = await stack.services.resolver.get(model=ABLITERATOR_KEY)
         assert route.api_key == ABL_KEY and route.provider == "abliterator" and route.model == "kimi-k3.1-pro-abliterated"
@@ -242,3 +242,45 @@ async def test_horde_kudos_limit_is_a_capacity_limit_not_a_rejected_key(monkeypa
         async for _ in llm_module.stream_chat(route, conversation, client=client, first_byte_timeout=45, idle_timeout=60):
             pass
     assert rejected.value.code == "model_auth" and "No user matching sent API Key" in rejected.value.message
+
+
+async def test_freellm_is_listed_keyless_and_tested_with_no_authorization_header(stack, monkeypatch):
+    """APIsFreeLLM needs no key: listed and available, and called without an Authorization header."""
+    seen: list = []
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen.append((url, dict(headers or {}), json))
+            return FakeResponse()
+
+    monkeypatch.setattr(api_module, "httpx", SimpleNamespace(AsyncClient=FakeClient, Timeout=httpx.Timeout))
+    async with httpx.AsyncClient() as c:
+        rows = (await c.get(f"{stack.url}/api/providers")).json()["providers"]
+        row = next(r for r in rows if r["id"] == "freellm")
+        assert row["available"] is True and row["anonymous"] is True, row
+        assert row["keys"] == [] and row["key_source"] == "none" and row["tools"] is True
+        assert row["model"] == "free-ai" == "https://api.apisfreellm.com/v1"[18:] if False else row["model"] == "free-ai" and row["base_url"] == "https://api.apisfreellm.com"
+        result = await c.post(f"{stack.url}/api/providers/freellm/test")
+        assert result.status_code == 200 and result.json()["ok"] is True, result.text
+        url, headers, body = seen[-1]
+        assert url == "https://api.apisfreellm.com/v1/chat/completions"
+        assert "Authorization" not in headers, "a keyless endpoint is called without a key"
+        assert body["model"] == "free-ai" and body["max_tokens"] == 16
+        ids = [m["id"] for m in (await c.get(f"{stack.url}/api/models")).json()["models"]]
+        assert "freellm/free-ai" in ids, ids

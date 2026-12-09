@@ -84,6 +84,7 @@ function InferwayKeys() {
 const PROVIDER_BLURB: Record<string, string> = {
   abliterator: 'Uncensored hosted models over an OpenAI-compatible API. Native tool calling; the agent keeps its computer and skills on this model.',
   horde: 'Volunteer-run models through the Horde\'s OpenAI-compatible front. Requests are queued: the first word can take minutes, shown by the queue depth of the model.',
+  freellm: 'APIsFreeLLM: a free hosted model over an OpenAI-compatible API, with no key, signup or payment. Native tool calling, so the agent keeps its computer and skills on this model. About one request per second and two in parallel per address.',
 }
 
 /** Abliterator and AI Horde: keys by id, a real connection test, and the live model catalogue. */
@@ -143,7 +144,7 @@ function Providers() {
           <strong>{p.label}</strong>
           <p className="muted small">{PROVIDER_BLURB[p.id]}</p>
           <p className="muted small" data-testid={`provider-${p.id}-state`}>
-            {p.available ? (p.anonymous ? 'No personal key: requests use the anonymous key.' : 'Ready.') : `Not available: ${p.reason}`}
+            {p.available ? (p.id === 'freellm' ? 'No key needed: this endpoint is open.' : (p.anonymous ? 'No personal key: requests use the anonymous key.' : 'Ready.')) : `Not available: ${p.reason}`}
             {' '}Model id <code>{p.model}</code>, endpoint <code>{p.base_url}</code>.
           </p>
           <ul className="key-list" data-testid={`provider-${p.id}-keys`}>
@@ -158,14 +159,14 @@ function Providers() {
               </li>
             ))}
           </ul>
-          <form className="provider-add" onSubmit={(e) => { e.preventDefault(); if (!busy && (value[p.id] || '').trim().length >= 8) add(p.id) }}>
+          {p.id !== 'freellm' && (<form className="provider-add" onSubmit={(e) => { e.preventDefault(); if (!busy && (value[p.id] || '').trim().length >= 8) add(p.id) }}>
             <label className="field">{p.label} API key
               <input type="password" autoComplete="off" spellCheck={false} value={value[p.id] || ''} data-testid={`provider-${p.id}-key-input`}
                 placeholder={p.id === 'horde' ? '0000000000 (anonymous) or your Horde key' : 'sk-abl-v1-…'}
                 disabled={!!busy} onChange={(e) => setValue({ ...value, [p.id]: e.target.value })} />
             </label>
             <button className="btn" type="submit" disabled={!!busy || (value[p.id] || '').trim().length < 8} data-testid={`provider-${p.id}-add`}>Save key</button>
-          </form>
+          </form>)}
           <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
             <button type="button" className="btn" disabled={!!busy} data-testid={`provider-${p.id}-test`} onClick={() => test(p.id)}>Test connection</button>
             <button type="button" className="btn" disabled={!!busy} data-testid={`provider-${p.id}-models`} onClick={() => showModels(p.id)}>Show live models</button>
@@ -247,7 +248,7 @@ export function SettingsDialog({
             <InferwayKeys />
           </section>
           <section className="settings-section">
-            <h3 className="settings-h">Abliterator &amp; AI Horde</h3>
+            <h3 className="settings-h">Abliterator, AI Horde &amp; APIsFreeLLM</h3>
             <Providers />
           </section>
           <section className="settings-section">

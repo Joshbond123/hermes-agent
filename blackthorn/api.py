@@ -511,9 +511,11 @@ async def put_prompt(body: PromptBody, request: Request):
 
 # --------------------------------------------------------------------------- Inferway API keys
 INFERWAY_KEY_MIN_LEN = 16
-PROVIDERS = ("abliterator", "horde")
+PROVIDERS = ("abliterator", "horde", "freellm")
 _PROVIDER_ENV = {"abliterator": ("ABLITERATOR_API_KEYS", "ABLITERATOR_API_KEY"),
-                 "horde": ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY")}
+                 "horde": ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY"),
+                 # APIsFreeLLM needs no key; an optional one would still be honoured.
+                 "freellm": ("FREELLM_API_KEYS", "FREELLM_API_KEY")}
 
 
 class InferwayKeyBody(BaseModel):
@@ -631,8 +633,8 @@ def _env_provider_keys(provider: str) -> List[str]:
 def _provider_rows(s: Any, mapping: Dict[str, List[str]]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for provider in PROVIDERS:
-        option = next((o for o in s.resolver.options() if o.provider == provider and o.key in (
-            "abliterator/" + o.model if provider == "abliterator" else "horde/" + o.model,)), None)
+        option = next((o for o in s.resolver.options() if o.provider == provider and o.key == f"{provider}/{o.model}"),
+                      None)
         if option is None:
             option = next((o for o in s.resolver.options() if o.provider == provider), None)
         stored = mapping.get(provider) or []
@@ -715,14 +717,17 @@ async def provider_test(provider: str, request: Request):
     option = next((o for o in s.resolver.options() if o.provider == provider), None)
     if option is None or not option.base_url:
         raise _err(409, "not_configured", f"{provider} has no endpoint configured on this server.")
-    key = option.api_key or ("0000000000" if option.anonymous else "")
-    if not key:
+    # The Horde's anonymous key is that service's convention; a keyless endpoint (APIsFreeLLM) is
+    # called with no Authorization header at all.
+    key = option.api_key or ("0000000000" if option.anonymous and provider == "horde" else "")
+    if not key and not option.anonymous:
         raise _err(409, "no_key", f"Add a {option.label} key in Settings before testing it.")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, read=170.0)) as client:
             resp = await client.post(f"{option.base_url}/v1/chat/completions",
-                                     headers={"Authorization": f"Bearer {key}"},
+                                     headers=headers,
                                      json={"model": option.model,
                                            "messages": [{"role": "user", "content": "Reply with OK."}],
                                            "max_tokens": 16, "stream": False})

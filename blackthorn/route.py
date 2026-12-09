@@ -42,6 +42,14 @@ AI_HORDE_API_URL = "https://stablehorde.net"
 AI_HORDE_MODEL = "koboldcpp/Gemma-4-E4B-it-Ultra-Uncensored-Heretic"
 AI_HORDE_ANON_KEY = "0000000000"
 AI_HORDE_KEY = "horde/" + AI_HORDE_MODEL
+# APIsFreeLLM: a keyless OpenAI-compatible endpoint. The model id below is the one its live
+# catalogue publishes (GET /v1/models on 2026-12-09), never a guessed spelling. There is no key,
+# signup or payment; the service limits each address to about 1 request/s and 2 in parallel with a
+# 32k context, and answers HTTP 429 with Retry-After past the limit.
+FREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
+FREELLM_MODEL = "free-ai"
+FREELLM_KEY = "freellm/" + FREELLM_MODEL
+PROVIDER_LABELS = {"horde": "AI Horde", "abliterator": "Abliterator", "freellm": "APIsFreeLLM"}
 # Model names from the live Horde catalogue the picker shows by default (the rest stay discoverable
 # through /api/providers/horde/models).
 UNCENSORED_RE = re.compile(r"uncensor|heretic|abliter", re.I)
@@ -372,6 +380,19 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
                + ("" if horde_keys else " · anonymous key (add one in Settings for priority)"),
         anonymous=not horde_keys,
     )
+    # Keyless: ``anonymous`` here means the endpoint serves requests with no key at all, so no
+    # Authorization header is sent for it (the Horde's anonymous key is the Horde's convention only).
+    freellm = ModelOption(
+        key=FREELLM_KEY,
+        label="Free AI (APIsFreeLLM)",
+        provider="freellm",
+        model=_env_or("FREELLM_MODEL", FREELLM_MODEL) or FREELLM_MODEL,
+        base_url=_openai_base(_env_or("FREELLM_BASE_URL", FREELLM_BASE_URL)),
+        api_key="",
+        detail="APIsFreeLLM hosted endpoint · no key needed · OpenAI-compatible · tool calling"
+               " · about 1 request/s and 2 in parallel per address",
+        anonymous=True,
+    )
     options = [nvidia]
     alt = fallback_model(primary)
     if alt:
@@ -384,7 +405,7 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
             api_key=nvidia.api_key,
             detail="NVIDIA hosted API · automatic fallback when the primary model stalls",
         ))
-    options.extend([qwen, inferway, abliterator, horde])
+    options.extend([qwen, inferway, abliterator, horde, freellm])
     return options
 
 
@@ -612,7 +633,7 @@ class RouteResolver:
         if option is None or not option.base_url:
             return {"ok": False, "error": f"{provider} is not configured on this server", "models": []}
         headers = {"Client-Agent": "Blackthorn:5.8:(https://blackthorn.onrender.com)"}
-        key = option.api_key or (AI_HORDE_ANON_KEY if option.anonymous else "")
+        key = option.api_key or (AI_HORDE_ANON_KEY if option.anonymous and provider == "horde" else "")
         if key:
             headers["apikey" if provider == "horde" else "Authorization"] = (
                 key if provider == "horde" else f"Bearer {key}")
@@ -655,7 +676,7 @@ class RouteResolver:
                 known.add(mid)
                 if provider == "horde" and not UNCENSORED_RE.search(mid):
                     continue
-                out.append(replace(base, key=f"{provider}/{mid}", model=mid, label=f"{m.get('label') or mid} ({'AI Horde' if provider == 'horde' else 'Abliterator'})",
+                out.append(replace(base, key=f"{provider}/{mid}", model=mid, label=f"{m.get('label') or mid} ({PROVIDER_LABELS.get(provider, provider)})",
                                    detail=base.detail + (f" · {m.get('count')} worker(s), queue {int(m.get('queued') or 0)}" if provider == "horde" else "")))
         return out
 
@@ -702,8 +723,10 @@ class RouteResolver:
             if note is not None and option.base_url and option.base_url == getattr(self._live, "url", ""):
                 # A real inference request keeps the GPU's idle clock from expiring mid-task.
                 await note(f"{option.label} inference")
-            return Route(url=option.base_url, api_key=option.api_key or AI_HORDE_ANON_KEY if option.anonymous and not option.api_key
-                         else option.api_key, model=option.model,
+            return Route(url=option.base_url,
+                         api_key=(option.api_key or (AI_HORDE_ANON_KEY if option.provider == "horde" else ""))
+                         if option.anonymous and not option.api_key else option.api_key,
+                         model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key,
                          api_keys=option.api_keys or ((option.api_key,) if option.api_key else ()),
                          key_ring=self._ring(option), wire=option.wire, tools=option.tools)
