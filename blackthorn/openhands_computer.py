@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -1003,16 +1004,41 @@ class OpenHandsComputer:
             target = self._abs(str(payload.get("path") or ""))
             content = str(payload.get("content") or "")
             data = base64.b64encode(content.encode()).decode()
-            await shell.exec(f"mkdir -p $(dirname {shlex_quote(target)}) && : > /tmp/btwrite.b64", timeout=60)
-            for start in range(0, len(data), MAX_UPLOAD_CHUNK):
-                res = await shell.exec(f"printf %s {data[start:start + MAX_UPLOAD_CHUNK]} >> /tmp/btwrite.b64", timeout=60)
+            # A private staging file per write, decoded into place under a private name and then
+            # renamed, so a reader only ever sees a complete file. One shared staging name let two
+            # concurrent writes (a helper-script upload while the agent writes a file, or two helper
+            # uploads in one step) append their chunks into one stream: both decoded to garbage,
+            # which left the computer's catalog script failing with a SyntaxError on line 1.
+            token = uuid.uuid4().hex
+            staging = f"/tmp/btwrite.{token}.b64"
+            incoming = f"{target}.incoming.{token}"
+            try:
+                res = await shell.exec(f"mkdir -p $(dirname {shlex_quote(target)}) && : > {shlex_quote(staging)}", timeout=60)
                 if res.get("exit_code") != 0:
-                    return {"ok": False, "error": "write failed while transferring content"}
-            res = await shell.exec(f"base64 -d /tmp/btwrite.b64 > {shlex_quote(target)} && rm -f /tmp/btwrite.b64 "
-                                   f"&& wc -c < {shlex_quote(target)}", timeout=120)
-            if res.get("exit_code") != 0:
-                return {"ok": False, "error": f"cannot write {target}: {str(res.get('output'))[:160]}"}
-            return {"ok": True, "path": target, "bytes": int(str(res.get("stdout") or "0").strip() or 0)}
+                    return {"ok": False, "error": "cannot create the staging file for this write"}
+                for start in range(0, len(data), MAX_UPLOAD_CHUNK):
+                    res = await shell.exec(f"printf %s {data[start:start + MAX_UPLOAD_CHUNK]} >> {shlex_quote(staging)}",
+                                           timeout=60)
+                    if res.get("exit_code") != 0:
+                        return {"ok": False, "error": "write failed while transferring content"}
+                res = await shell.exec(f"base64 -d {shlex_quote(staging)} > {shlex_quote(incoming)} "
+                                       f"&& mv -f {shlex_quote(incoming)} {shlex_quote(target)} "
+                                       f"|| {{ cat {shlex_quote(incoming)} > {shlex_quote(target)} && rm -f {shlex_quote(incoming)}; }} "
+                                       f"&& wc -c < {shlex_quote(target)}", timeout=120)
+                if res.get("exit_code") != 0:
+                    return {"ok": False, "error": f"cannot write {target}: {str(res.get('output') or res.get('stderr'))[:160]}"}
+                try:
+                    size = int(str(res.get("stdout") or "0").strip().splitlines()[-1])
+                except (ValueError, IndexError):
+                    size = 0
+                if size != len(content.encode()):
+                    return {"ok": False, "error": f"write of {target} is incomplete ({size} of {len(content.encode())} bytes)"}
+                return {"ok": True, "path": target, "bytes": size}
+            finally:
+                try:
+                    await shell.exec(f"rm -f {shlex_quote(staging)} {shlex_quote(incoming)}", timeout=30)
+                except Exception:  # noqa: BLE001 - cleanup must not mask the write's own result
+                    pass
         if path == "/computer/list_files":
             target = self._abs(str(payload.get("path") or "."))
             res = await shell.exec(f"ls -la --time-style=+%Y-%m-%d {shlex_quote(target)} 2>&1", timeout=60)

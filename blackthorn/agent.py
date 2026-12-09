@@ -1340,7 +1340,9 @@ class AgentRun:
                                     connect_timeout=s.llm_connect_timeout_s, extra=extra):
             self._check()
             kind = ev["t"]
-            if kind == "reasoning":
+            if kind == "notice":
+                self.run.emit("notice", level="info", text=str(ev.get("v") or ""))
+            elif kind == "reasoning":
                 start_thinking()  # the *content* of reasoning is discarded; only the fact that it is happening is shown
             elif kind == "content":
                 vis, hid = flt.feed(ev["v"])

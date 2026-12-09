@@ -151,3 +151,79 @@ async def test_horde_route_gets_a_first_byte_floor():
             pass
     assert stalled.value.code == "model_stalled"
     assert recorded["timeout"].read >= 300.0, "the idle clock is raised for the Horde front"
+
+
+async def test_horde_kudos_limit_is_a_capacity_limit_not_a_rejected_key(monkeypatch):
+    """HTTP 403 KudosUpfront means the account's workers serve only so many tokens.
+
+    When the conversation fits, the same request is repeated once with the completion allowance
+    fitted under the stated limit; when it does not fit, the error names the limit and the need.
+    """
+    from blackthorn import llm as llm_module
+
+    class Reply:
+        def __init__(self, status, payload=None, lines=()):
+            self.status_code, self._payload, self._lines = status, payload, list(lines)
+
+        async def aread(self):
+            return json.dumps(self._payload).encode()
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                yield line
+
+    class Client:
+        def __init__(self, replies):
+            self.replies, self.bodies = list(replies), []
+
+        def stream(self, method, url, **kwargs):
+            self.bodies.append(kwargs["json"])
+
+            class Ctx:
+                async def __aenter__(self_inner):
+                    return self.replies.pop(0)
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+            return Ctx()
+
+    kudos = {"error": {"message": "The workers eligible for this request currently serve up to 3017 tokens "
+                                  "without kudos held upfront. This request needs 2730.67 kudos held upfront.",
+                       "code": "KudosUpfront"}}
+    ok = [ 'data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"OK"}}]}',
+           'data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+           "data: [DONE]"]
+    monkeypatch.setattr(llm_module, "_HORDE_ALLOWANCE", {})
+    route = Route(url="https://oai.stablehorde.net", api_key=AI_HORDE_ANON_KEY, model="m", provider="horde", label="M")
+    conversation = [{"role": "system", "content": "You are Blackthorn. " * 40}, {"role": "user", "content": "hi"}]
+
+    # 1. The conversation fits: refused once, then sent again with an allowance that fits.
+    client = Client([Reply(403, kudos), Reply(200, lines=ok)])
+    events = [e async for e in llm_module.stream_chat(route, conversation, client=client, first_byte_timeout=45, idle_timeout=60)]
+    assert [e["t"] for e in events] == ["notice", "content", "finish"], events
+    assert "reduced to" in events[0]["v"]
+    first, second = client.bodies
+    assert first["max_tokens"] == 8192 and 64 <= second["max_tokens"] <= 3017 - 200
+    assert llm_module._HORDE_ALLOWANCE == {"m": 3017}
+
+    # 2. A learned limit is applied to the next request without a refusal first.
+    client = Client([Reply(200, lines=ok)])
+    _ = [e async for e in llm_module.stream_chat(route, conversation, client=client, first_byte_timeout=45, idle_timeout=60)]
+    assert client.bodies[0]["max_tokens"] < 8192
+
+    # 3. The conversation alone exceeds the limit: a clear, final error that is not about the key.
+    client = Client([Reply(403, kudos)])
+    big = [{"role": "system", "content": "x" * 16000}, {"role": "user", "content": "hi"}]
+    with pytest.raises(LLMError) as refused:
+        async for _ in llm_module.stream_chat(route, big, client=client, first_byte_timeout=45, idle_timeout=60):
+            pass
+    assert refused.value.code == "model_capacity" and refused.value.status == 403
+    assert "up to 3017 tokens" in refused.value.message and "kudos" in refused.value.message
+    assert len(client.bodies) == 1
+
+    # 4. A real key rejection (401) is still a key rejection, with the provider's own words.
+    client = Client([Reply(401, {"error": {"message": "No user matching sent API Key.", "code": "InvalidAPIKey"}})])
+    with pytest.raises(LLMError) as rejected:
+        async for _ in llm_module.stream_chat(route, conversation, client=client, first_byte_timeout=45, idle_timeout=60):
+            pass
+    assert rejected.value.code == "model_auth" and "No user matching sent API Key" in rejected.value.message
