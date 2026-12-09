@@ -279,3 +279,108 @@ def test_external_fetch_is_refused_while_the_external_gate_is_closed():
         asyncio.run(c.call("/computer/fetch_url", {"url": "https://example.com"}))
     assert exc.value.code == "privacy_blocked"
     assert c._state == "ON"
+
+
+def test_a_second_ensure_waits_for_the_apply_in_progress_and_reuses_its_result():
+    """One apply at a time: a tool or a status poll that arrives mid-apply never restarts the tunnel."""
+    pm = _manager()
+    seen = {"inflight": 0, "overlaps": 0, "applies": 0}
+
+    async def slow_apply(_shell):
+        seen["inflight"] += 1
+        seen["overlaps"] = max(seen["overlaps"], seen["inflight"] - 1)
+        seen["applies"] += 1
+        await asyncio.sleep(0.05)
+        seen["inflight"] -= 1
+        return {"ready": True, "applied": True, "ok": True, "verified": True}
+
+    pm._ensure = slow_apply
+    async def two_callers():
+        return await asyncio.gather(pm.ensure(Shell()), pm.ensure(Shell()))
+    first, second = asyncio.run(two_callers())
+    assert seen["applies"] == 1 and seen["overlaps"] == 0, seen
+    assert first["ready"] is True and second["ready"] is True and second.get("reused") is True
+
+
+def test_a_freshly_applied_layer_is_given_time_to_come_up(monkeypatch):
+    """The leak probe is repeated while a just-applied tunnel is still bootstrapping."""
+    pm = _manager()
+    calls = {"verify": 0, "sleeps": []}
+
+    async def failing_twice(_shell):
+        calls["verify"] += 1
+        if calls["verify"] <= 2:
+            return {"ok": False, "error": "dns did not answer yet"}
+        return {"ok": True, "passed": True}
+
+    async def no_wait(seconds):
+        calls["sleeps"].append(seconds)
+
+    monkeypatch.setattr(pm, "verify", failing_twice)
+    monkeypatch.setattr("blackthorn.privacy.asyncio.sleep", no_wait)
+    result = asyncio.run(pm._verify_while_settling(Shell(), budget=120))
+    assert result["ok"] is True and result["attempts"] == 3, result
+    assert len(calls["sleeps"]) == 2 and all(4 <= s <= 20 for s in calls["sleeps"]), calls["sleeps"]
+
+    calls["verify"] = 100  # never passes from here
+    async def never_passes(_shell):
+        return {"ok": False, "error": "direct egress reachable"}
+
+    monkeypatch.setattr(pm, "verify", never_passes)
+    exhausted = asyncio.run(pm._verify_while_settling(Shell(), budget=0))
+    assert exhausted["ok"] is False and "direct egress" in exhausted["error"]
+
+
+class _SerialGate(_Gate):
+    """Like the real layer: a second enforcement started beside the first does not pass."""
+
+    def __init__(self):
+        super().__init__(True)
+        self.inflight, self.overlaps = 0, 0
+
+    async def enforce(self, _shell):
+        self.calls += 1
+        self.overlaps = max(self.overlaps, self.inflight)
+        self.inflight += 1
+        try:
+            await asyncio.sleep(0.05)
+            ok = self.overlaps == 0
+            return {"ok": ok, "reason": "verified" if ok else "privacy probe failed: layer restarting", "state": {}}
+        finally:
+            self.inflight -= 1
+
+    async def probe(self, _shell):
+        return {"ok": True}
+
+
+def test_a_network_tool_that_arrives_during_start_waits_for_the_start_and_its_privacy_gate():
+    """The computer turns on by itself for the agent, and the tool runs only once privacy passed."""
+    gate = _SerialGate()
+    c = _computer(gate)
+    c._inflight, c._last_activity, c._last_reason, c._runs = 0, time.time(), "", 0
+    attached = asyncio.Event()
+
+    async def after_start():
+        attached.set()
+        await asyncio.sleep(0.05)  # the starting task's own gate is still running
+        await c._ensure_privacy_gate()
+
+    c._after_start = after_start
+    seen = {}
+
+    async def dispatch(path, payload, timeout):
+        seen.update(state=c._state, ready=c._privacy_ready)
+        return {"ok": True, "path": path}
+
+    c._dispatch = dispatch
+
+    async def scenario():
+        starting = asyncio.ensure_future(c.ensure_running())
+        await attached.wait()
+        assert c._state == "STARTING" and c._shell is not None and not c._privacy_ready
+        return await c.call("/computer/fetch_url", {"url": "https://example.com"})
+
+    result = asyncio.run(scenario())
+    assert result["ok"] is True, "the call waits for the start instead of being refused"
+    assert seen == {"state": "ON", "ready": True}, seen
+    assert gate.overlaps == 0, "no second enforcement beside the one the start is running"

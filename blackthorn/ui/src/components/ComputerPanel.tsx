@@ -37,11 +37,12 @@ function Row({ label, value, strong }: { label: string; value: string; strong?: 
   )
 }
 
-function PrivacyBody({ privacy, busy, onVerify, onMode }: {
+function PrivacyBody({ privacy, busy, onVerify, onMode, starting = false }: {
   privacy: PrivacyStatus | null
   busy: ComputerView['busy']
   onVerify: () => void
   onMode: (mode: 'vpn' | 'vpn+tor') => void
+  starting?: boolean
 }) {
   if (!privacy) return <p className="muted small">Reading the privacy layer…</p>
   if (!privacy.configured) {
@@ -62,7 +63,9 @@ function PrivacyBody({ privacy, busy, onVerify, onMode }: {
   if (!privacy.applied) {
     return (
       <p className="muted small" data-testid="privacy-state">
-        {privacy.error || 'The privacy layer is not applied on this computer yet; it is applied before the computer becomes usable.'}
+        {privacy.error || (starting
+          ? 'Starting the computer and applying the privacy layer. Network access opens as soon as it is verified; local files and commands work meanwhile.'
+          : 'The privacy layer is not applied on this computer yet; it is applied before the computer becomes usable.')}
       </p>
     )
   }
@@ -180,7 +183,7 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
           <div className="muted small">applied on every boot, to every sandbox</div>
         </div>
       </div>
-      <PrivacyBody privacy={privacy} busy={busy} onVerify={() => void computer.verifyLeaks()} onMode={(m) => void computer.setMode(m)} />
+      <PrivacyBody privacy={privacy} busy={busy} starting={computer.status?.state === 'STARTING'} onVerify={() => void computer.verifyLeaks()} onMode={(m) => void computer.setMode(m)} />
       {verify && (
         <div className="cs-grid" data-testid="privacy-verify-result">
           <div><div className="cs-kv-label">Verdict</div><div className="cs-kv-value">{verify.ok === true ? 'passed' : 'not passed'}</div></div>

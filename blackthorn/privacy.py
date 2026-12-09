@@ -53,6 +53,13 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
+# How long a freshly applied layer is given to come up before its leak probe is taken as failed.
+# WireGuard must handshake and Tor must bootstrap on a cold machine before the exit path and the
+# resolver answer (measured: about 30 s, longer on a slow bootstrap).
+SETTLE_SECONDS = float(os.environ.get("BLACKTHORN_PRIVACY_SETTLE_SECONDS") or 150)
+VERIFY_REUSE_SECONDS = 30.0
+
+
 class PrivacyError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -67,6 +74,10 @@ class PrivacyManager:
                  proton_private_key: str = "", proton_peer_public_key: str = "", proton_endpoint: str = "",
                  proton_address: str = "10.2.0.2/32", proton_dns: str = "10.2.0.1",
                  exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR, verify_ttl: int = 1800):
+        # One apply/verify at a time; a fresh passing result is reused by later callers.
+        self._lock = asyncio.Lock()
+        self._applied_at = 0.0
+        self._applied: Dict[str, Any] = {}
         self.store = store
         self.mode = mode if mode in MODES else "vpn"
         self.kill_switch = bool(kill_switch)
@@ -229,7 +240,22 @@ class PrivacyManager:
 
     # ---------------------------------------------------------------- commands
     async def ensure(self, shell: Any) -> Dict[str, Any]:
-        """Make the privacy layer live on this boot. Idempotent; safe to call on every attach."""
+        """Make the privacy layer live on this boot. Idempotent; safe to call on every attach.
+
+        One apply at a time. A second caller (a tool or a status poll that arrives while the
+        computer is starting) waits for the apply in progress and reuses its result while that is
+        fresh, instead of restarting the tunnel underneath it and verifying a layer being restarted.
+        """
+        async with self._lock:
+            if (self._applied or {}).get("ready") and time.monotonic() - self._applied_at < VERIFY_REUSE_SECONDS:
+                return dict(self._applied, reused=True)
+            state = await self._ensure(shell)
+            self._applied = state
+            self._applied_at = time.monotonic()
+            return state
+
+    async def _ensure(self, shell: Any) -> Dict[str, Any]:
+        """Apply and verify the layer; the caller holds the manager's lock."""
         # The scripts are the policy, not the credentials: they ship even when this deployment has
         # no Proton profile, because a missing key must never leave a machine unhardened.
         await self._ship(shell)
@@ -275,19 +301,13 @@ class PrivacyManager:
         # Applying is not proving. Run the leak probes and require a passing verdict for *this*
         # boot before the layer may be reported as ready; a failed probe leaves the computer blocked.
         verification: Dict[str, Any] = {}
-        # A freshly applied tunnel can need a few seconds before its resolver and exit path answer.
-        # Retry the probe, but only a later passing probe makes the gate ready; a persistent failure
-        # still leaves the computer blocked.
-        for attempt in range(3):
-            try:
-                verification = await self.verify(shell)
-            except Exception as exc:  # noqa: BLE001 - a failed probe is a failed gate, not a crash
-                verification = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-            verification["attempts"] = attempt + 1
-            if verification.get("ok"):
-                break
-            if attempt < 2:
-                await asyncio.sleep(8 * (attempt + 1))
+        # A freshly applied tunnel needs time before its exit path, and the Tor resolver behind
+        # it, answer: WireGuard must handshake and Tor must bootstrap on a cold machine (measured:
+        # about 30 s, sometimes longer). Three quick probes used to give up while it was still
+        # coming up, which left a healthy computer blocked and made the next call restart the
+        # tunnel. The probe is repeated while the layer is this young; only a passing probe makes
+        # the gate ready, and a layer that never comes up still fails, with the probe's last reason.
+        verification = await self._verify_while_settling(shell)
         try:
             state = await self.status(shell)
         except Exception as exc:  # noqa: BLE001 - the apply result is the truth, not the report
@@ -315,6 +335,28 @@ class PrivacyManager:
                 state["error"] = "the layer is applied but not yet verified"
         self._applied = state
         return state
+
+    async def _verify_while_settling(self, shell: Any, budget: Optional[float] = None) -> Dict[str, Any]:
+        """Repeat the leak probe until it passes or the settle budget is spent; returns the last one."""
+        budget = SETTLE_SECONDS if budget is None else budget
+        started, verification, attempt = time.monotonic(), {}, 0
+        while True:
+            attempt += 1
+            try:
+                verification = await self.verify(shell)
+            except Exception as exc:  # noqa: BLE001 - a failed probe is a failed gate, not a crash
+                verification = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            verification["attempts"] = attempt
+            if verification.get("ok"):
+                if attempt > 1:
+                    log.info("privacy probe passed on attempt %d (%.0fs after apply)", attempt, time.monotonic() - started)
+                return verification
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0:
+                log.warning("privacy probe did not pass within %.0fs: %s", budget,
+                            str(verification.get("error") or "probe failed")[:160])
+                return verification
+            await asyncio.sleep(min(20.0, max(4.0, 6.0 + 3.0 * attempt)))
 
     async def enforce(self, shell: Any) -> Dict[str, Any]:
         """The gate the computer must pass before it may be used.
@@ -352,7 +394,10 @@ class PrivacyManager:
         if state.get("applied") and state.get("ok") and not state.get("verified") \
                 and state.get("profile_matches", True):
             try:
-                verification = await self.verify(shell)
+                # A layer applied moments ago may still be coming up: give it the settle window
+                # before concluding anything, and never restart a tunnel that is still bootstrapping.
+                age = time.time() - float(state.get("applied_at") or 0)
+                verification = await self._verify_while_settling(shell, max(0.0, SETTLE_SECONDS - age) or 1.0)
                 state = await self.status(shell)
                 if state.get("ready"):
                     return {"ok": True, "reason": "re-verified", "state": state}
@@ -360,6 +405,8 @@ class PrivacyManager:
             except Exception as exc:  # noqa: BLE001 - fall through to a full recovery
                 reason = f"{type(exc).__name__}: {str(exc)[:160]}"
         try:
+            # Recovery goes through the public ``ensure``: an apply that is already in progress is
+            # waited for and its fresh result reused, never restarted beside the first one.
             state = await self.ensure(shell)
         except Exception as exc:  # noqa: BLE001 - recovery failure is still a closed gate
             return {"ok": False, "reason": f"privacy recovery failed: {type(exc).__name__}: {str(exc)[:160]}",
@@ -620,6 +667,11 @@ class PrivacyManager:
         return data
 
     async def set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:
+        """Change the mode and re-verify; never beside another apply or verification."""
+        async with self._lock:
+            return await self._set_mode(shell, mode)
+
+    async def _set_mode(self, shell: Any, mode: str) -> Dict[str, Any]:
         if mode not in MODES:
             raise PrivacyError("bad_mode", f"mode must be one of {', '.join(MODES)}")
         self.mode = mode

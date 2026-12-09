@@ -909,7 +909,11 @@ class OpenHandsComputer:
         self.note_activity(f"tool:{path}")
         self._inflight += 1
         try:
-            if self._shell is None:
+            if self._shell is None or self._state != "ON":
+                # A call that arrives while the computer is still starting waits for that start and
+                # for the privacy gate it runs. It used to see the already-attached shell, skip the
+                # wait, and run a second privacy enforcement beside the first one, then refuse the
+                # call when that did not pass at once.
                 await self.ensure_running()
             # A cached "ready" is not a live proof. Probe the sockets and the kernel rule before
             # any network-facing call; a dead tunnel closes the external gate.
