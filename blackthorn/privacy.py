@@ -204,7 +204,7 @@ class PrivacyManager:
         ``check.sh`` rides along so the machine can prove its own state from a terminal without
         asking the control plane.
         """
-        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh",
+        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
                      "identity_mask.c", "README.md"):
             script = (ASSET_DIR / name).read_text()
             if not script.strip():

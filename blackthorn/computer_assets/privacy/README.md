@@ -174,3 +174,13 @@ policy — including when the deployment has no Proton profile at all.
 
 Bind mounts live in the container's mount namespace, so masking disappears with the container and is
 re-applied on the next attach. Nothing is written to the host.
+
+## The agent runtime's own connections
+
+The platform's runtime starts before this layer exists and opens its own TLS connections to its
+controller without using the proxy. The firewall sends those to a local relay (`tunnel_proxy.py`,
+port 25346), which carries each one through the tunnel's SOCKS port unchanged; nothing is
+decrypted. Connections already open when the rules are installed are closed once so the runtime
+opens them again through the relay. Only connections of the regular user are redirected: the leak
+check's direct probe runs as root and must keep measuring the firewall. Private addresses are
+never redirected, because the provider's own control channel is only reachable on its network.

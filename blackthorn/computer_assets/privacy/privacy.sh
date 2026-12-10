@@ -36,6 +36,8 @@ TOR_SOCKS_PORT=9050
 TOR_DNS_PORT=5353
 TOR_CONTROL_PORT=9051
 PRIVOXY_PORT=8118
+# Where the firewall sends the agent runtime's own TLS connections; tunnel_proxy.py carries them into the tunnel.
+TUNNEL_PROXY_PORT=25346
 BIN="$STATE_DIR/bin"
 WP_CONF="$STATE_DIR/proton.conf"
 TORRC="$STATE_DIR/torrc"
@@ -291,6 +293,32 @@ stop_privoxy() {
 }
 
 # ---------------------------------------------------------------------------- kill switch
+proxy_running() { port_up "$TUNNEL_PROXY_PORT"; }
+
+start_tunnel_proxy() {
+  proxy_running && return 0
+  setsid python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" serve --listen "127.0.0.1:$TUNNEL_PROXY_PORT" \
+    --socks "127.0.0.1:$WP_SOCKS_PORT" >> "$STATE_DIR/tunnel_proxy.log" 2>&1 < /dev/null 9>&- &
+  local i=0
+  while [ "$i" -lt 10 ]; do
+    proxy_running && return 0
+    sleep 0.5
+    i=$((i + 1))
+  done
+  log "tunnel proxy did not start"
+  return 1
+}
+
+# A connection the agent runtime opened before the rules existed keeps its route until it is
+# closed. Closing it is safe: the runtime opens it again, and this time the firewall sends it
+# through the tunnel.
+reroute_runtime_tls() {
+  local moved
+  moved="$(python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" reroute 2>/dev/null | sed -n 's/.*"closed": *\([0-9]*\).*/\1/p')"
+  if [ -n "$moved" ] && [ "$moved" != "0" ]; then log "moved $moved open TLS connection(s) of the agent runtime into the tunnel"; fi
+  return 0
+}
+
 endpoint_ip() { awk -F'Endpoint *= *' '/^Endpoint/{print $2}' "$WP_CONF" | sed 's/^\[//; s/\].*//' | cut -d: -f1 | tr -d ' '; }
 endpoint_port() { awk -F'Endpoint *= *' '/^Endpoint/{print $2}' "$WP_CONF" | awk -F: '{print $NF}' | tr -d ' '; }
 
@@ -306,6 +334,11 @@ table inet blackthorn {
     type nat hook output priority -100; policy accept;
     udp dport 53 redirect to :$TOR_DNS_PORT
     tcp dport 53 redirect to :$TOR_DNS_PORT
+    # The agent runtime starts before this layer exists and opens its own TLS to its controller
+    # without using the proxy. Those are the only connections a regular user makes unproxied, so
+    # send them through the tunnel instead of letting them leave directly. Root is not redirected:
+    # the leak check's own direct probe runs as root and must keep measuring the rule, not the relay.
+    meta skuid != 0 ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16 } tcp dport 443 redirect to :$TUNNEL_PROXY_PORT
   }
   chain in {
     type filter hook input priority 0; policy drop;
@@ -509,8 +542,8 @@ emit_status() {
       ok="true"
     fi
   fi
-  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
-    "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" \
+  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
+    "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" "$(proxy_running && echo up || echo down)" \
     "$exit_ip" "$tor_ip" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
     "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" \
     "$tundns" "$fails" "$restarts" > "$STATUS.tmp"
@@ -717,6 +750,7 @@ apply() {
   # dropping to the sandbox user, so nothing legitimate needs the agent user to own them.
   chown root:root "$STATE_DIR/profile.env" "$WP_CONF" "$TORRC" 2>/dev/null || true
   start_wp || log "tunnel is down; kill switch will still fail closed"
+  start_tunnel_proxy || log "tunnel proxy did not start; the agent runtime's own TLS stays blocked"
   # Tor is started in both modes. In vpn+tor it carries the traffic; in vpn it supplies the local
   # DNSPort only, so system lookups are answered inside the tunnel instead of the host resolver.
   # The traffic exit is what services see, and that is the WireGuard endpoint in vpn mode.
@@ -731,6 +765,7 @@ apply() {
   if [ "$KILL" = "1" ]; then
     apply_kill || log "kill switch could not be installed"
     dns_on
+    reroute_runtime_tls
   fi
   # Last, because the interface is touched: the hostname, machine-id, MAC and clock are made
   # generic for this boot. identity.sh puts the old MAC back if the tunnel stops answering.
@@ -800,6 +835,7 @@ watch() {
     # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
     # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
     tor_running || start_tor || true
+    proxy_running || start_tunnel_proxy || true
     if [ "$MODE" = "vpn+tor" ]; then
       port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
