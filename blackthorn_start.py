@@ -5,7 +5,7 @@
   credential in this file — secrets come from the Render environment (BLACKTHORN_DATABASE_URL or CLOUDFLARE_*,
   NVIDIA_API_KEY, TAVILY_*) or from the store.
 * The build command's ``hermes_cli.main pm repair`` prepares a sealed dependency environment; with PostgreSQL storage
-  the build also runs ``hermes_cli.main pm install --extra postgres`` for the database driver. This script
+  the build also syncs the ``postgres`` extra into it (``pm.install.sync_venv``) for the database driver. This script
   activates it, then serves the lean Blackthorn app (``blackthorn.app``). The server is listening within seconds,
   so a cold start after the free instance sleeps is short.
 """

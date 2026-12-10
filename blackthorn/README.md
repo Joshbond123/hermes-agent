@@ -75,9 +75,13 @@ optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_RE
 * **Start command:** `HERMES_HOME=/opt/render/project/src/.hermes_home HERMES_DISABLE_LAZY_INSTALLS=1 python3 blackthorn_start.py`
 * **Build command (recommended):**
   `export HERMES_HOME=/opt/render/project/src/.hermes_home && rm -rf tests website apps/desktop evals && python3 -m hermes_cli.main pm repair`
-  With PostgreSQL storage, append `&& python3 -m hermes_cli.main pm install --extra postgres`: the database driver is an
-  opt-in dependency of this repository (`postgres` extra), so the build installs it explicitly. Without it the service
-  starts, and every storage request answers 503 `storage` with `PostgreSQL storage needs the asyncpg package` in the log.
+  With PostgreSQL storage, append
+  `&& HERMES_HOME=/opt/render/project/src/.hermes_home python3 -c "from pm.install import sync_venv; sync_venv(extras=['postgres'], explicit=True)"`.
+  The database driver is an opt-in dependency of this repository (`postgres` extra), so the build installs it explicitly,
+  through the same lockfile-resolved sync `pm repair` uses. (`hermes pm install --extra postgres` is the developer-machine
+  form; it also requires the optional tools ffmpeg, node, npm and ripgrep to be on `PATH`, which a build host without
+  them cannot satisfy.) Without the driver the service still starts, and every storage request answers 503 `storage`
+  with `PostgreSQL storage needs the asyncpg package` in the log.
   It must **not** fetch anything from D1 or extract an archive over the checkout. (Before this repo was fixed, the build command
   downloaded a tarball from D1 and extracted it over the Git checkout, so the served UI/backend came from D1, not from Git.)
 

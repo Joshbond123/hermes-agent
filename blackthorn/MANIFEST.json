@@ -2,7 +2,7 @@
  "files": {
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
-  "blackthorn/README.md": "72bd6f2a8e85d7b8ab9c5f3a61afb3de1f657d34089c7c9b7fb46fbcae56c9d2",
+  "blackthorn/README.md": "a0ec9d60d5cf489705d5bebcca5416c59f016280a0dce7afa405dd5cd565d41c",
   "blackthorn/__init__.py": "eef6506f5cb8c4d7430b1009c9f0c8843081d27f550435111ec3d0ce3720370c",
   "blackthorn/agent.py": "428a81e41fcb58cd773a414b4edbfa76f408dec0b77dfa76f40ac4adb26c09a6",
   "blackthorn/api.py": "affb3f5d611b13dbf2ffaaa685eadad40c98888048bc7a54377c09448fc68d06",
@@ -84,7 +84,7 @@
   "blackthorn/tools/task.py": "d516e5fe82517e63ede1551b859e885766a4a2d3a144b2d3e7585792eeea9340",
   "blackthorn/tools/web.py": "e98acbf8521a9cd1492aff0eb2a35e89bc97800d0bde5e2215b40df244f084fd",
   "blackthorn/version.py": "a3e10b7f2f39b4d9374851f0c9eb11bb878f68c35925994f623db312cf433ffe",
-  "blackthorn_start.py": "8d4b2ba0f4c017a89faaa3c1e40e3d04b0316ee15c3d281b9162389e11a110a7"
+  "blackthorn_start.py": "8cff9546809f3bf65e99dae8e449d952fb370ec5ddd37dc60221089471cbccb6"
  },
  "version": "5.8.4"
 }
