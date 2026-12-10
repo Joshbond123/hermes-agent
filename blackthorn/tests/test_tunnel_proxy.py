@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import socket
 import pathlib
 import struct
 
@@ -36,6 +37,18 @@ def test_only_the_runtime_s_direct_public_tls_connections_are_selected():
     # Root's (the leak check's own probe), private destinations, other ports and closed
     # connections are left alone.
     assert tunnel_proxy.direct_tls_sockets(PROC_NET_TCP) == [("104.20.19.245", 443, 10001)]
+
+
+def test_original_destination_is_read_from_the_sockaddr_the_kernel_returns():
+    # struct sockaddr_in: family, port (network order), address.
+    raw = struct.pack("=H", 2) + struct.pack("!H", 443) + socket.inet_aton("104.20.19.245") + b"\x00" * 8
+
+    class FakeSocket:
+        def getsockopt(self, level, option, length):
+            assert (level, option, length) == (socket.SOL_IP, tunnel_proxy.SO_ORIGINAL_DST, 16)
+            return raw
+
+    assert tunnel_proxy.original_destination(FakeSocket()) == ("104.20.19.245", 443)
 
 
 def test_direct_tls_sockets_decodes_the_kernel_s_little_endian_address():

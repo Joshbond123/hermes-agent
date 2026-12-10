@@ -110,16 +110,23 @@ def reroute() -> int:
     return closed
 
 
+def original_destination(sock: socket.socket) -> tuple:
+    """Where a redirected connection was going before the firewall sent it here."""
+    raw = sock.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
+    return socket.inet_ntoa(raw[4:8]), struct.unpack("!H", raw[2:4])[0]
+
+
 async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                socks: tuple) -> None:
+                socks: tuple, listen: tuple) -> None:
     """One redirected connection: read where it was going and carry it through the tunnel."""
     try:
-        raw = writer.get_extra_info("socket").getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
-        port = struct.unpack("!H", raw[2:4])[0]
-        ip = socket.inet_ntoa(raw[4:8])
-    except OSError as exc:
-        print(f"connection without an original destination: {exc}", file=sys.stderr, flush=True)
+        ip, port = original_destination(writer.get_extra_info("socket"))
+    except OSError:
+        # Not a redirected connection (a liveness check that connected to this port itself).
         writer.close()
+        return
+    if (ip, port) == listen:
+        writer.close()  # the layer's own liveness check; nothing to carry
         return
     try:
         upstream_reader, upstream_writer = await asyncio.open_connection(*socks)
@@ -146,6 +153,7 @@ async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
             except Exception:  # noqa: BLE001
                 pass
 
+    print(f"carried {ip}:{port}", file=sys.stderr, flush=True)
     await asyncio.gather(pump(reader, upstream_writer), pump(upstream_reader, writer),
                          return_exceptions=True)
 
@@ -172,7 +180,7 @@ def main() -> int:
         listen, socks = _split(args.listen), _split(args.socks)
 
         async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            await relay(reader, writer, socks)
+            await relay(reader, writer, socks, listen)
 
         server = await asyncio.start_server(handler, listen[0], listen[1])
         print(f"carrying connections to {args.socks}", file=sys.stderr, flush=True)
