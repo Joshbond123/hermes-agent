@@ -78,6 +78,12 @@ def _throttled(request: httpx.Request) -> httpx.Response:
                                           "code": "rate_limit_exceeded"}})
 
 
+def _unfunded(request: httpx.Request) -> httpx.Response:
+    """The provider refuses this key for billing: its quota or credit is used up (HTTP 402)."""
+    return httpx.Response(402, json={"error": {"message": "Insufficient credits for this organization",
+                                                "type": "insufficient_quota", "code": "insufficient_quota"}})
+
+
 def _ok(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/event-stream"},
                           content=_sse(_reasoning_delta(), _tool_delta(), finish="tool_calls"))
@@ -164,6 +170,33 @@ async def test_a_rested_key_is_used_again_once_its_rest_has_expired(monkeypatch)
     calls.clear()
     await _run(_groq_route(), handler)
     assert calls == [KEYS[0], KEYS[1]]
+
+
+async def test_a_key_that_is_out_of_quota_moves_the_request_to_a_working_key():
+    route = _groq_route()
+    events, requests = await _run(route, lambda r: _unfunded(r) if r.headers["authorization"].endswith("BAD1") else _ok(r))
+    assert [r.headers["authorization"] for r in requests] == [f"Bearer {k}" for k in KEYS[:2]]
+    assert any(e["t"] == "tool" for e in events), "the request completed on the second key"
+    _, again = await _run(route, _ok)
+    assert [r.headers["authorization"] for r in again] == [f"Bearer {KEYS[1]}"], "the working key stays in use"
+    states = {row["id"]: row for row in route.key_ring.states()}
+    assert states[key_id(KEYS[0])]["state"] == "benched", "the unfunded key is rested, not retried on every request"
+    assert states[key_id(KEYS[0])]["retry_in_s"] > 0, "...and is tried again later"
+    assert all(key not in json.dumps(states) for key in KEYS)
+
+
+async def test_when_every_key_is_out_of_quota_the_error_is_raised_after_one_try_each():
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers["authorization"])
+        return _unfunded(request)
+
+    with pytest.raises(LLMError) as raised:
+        await _run(_groq_route(), httpx.MockTransport(handler))
+    assert raised.value.status == 402 and raised.value.retryable is False
+    assert calls == [f"Bearer {k}" for k in KEYS], "no key is tried twice: there is no endless retry"
+    assert all(key not in str(raised.value) for key in KEYS)
 
 
 async def test_when_every_key_is_rejected_the_error_is_raised_after_one_try_each():
