@@ -1,6 +1,6 @@
 export type Status = 'streaming' | 'stop' | 'length' | 'cancelled' | 'error' | 'interrupted' | ''
 
-export interface TextPart { type: 'text'; text: string }
+export interface TextPart { type: 'text'; text: string; role?: 'answer' | 'update' }
 export interface Source { title: string; url: string; domain: string; snippet?: string }
 export interface ToolPart {
   type: 'tool'
@@ -196,6 +196,8 @@ export type ServerEvent =
   | (Base & { type: 'tool.end'; id: string; name: string; status: 'ok' | 'error'; summary: string; duration_ms: number; error?: string | null; output?: string | null; sources?: Source[] | null; answer?: string | null; exit_code?: number | null; truncated?: boolean })
   | (Base & { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string })
   | (Base & { type: 'internal.compaction'; stage: string; count?: number })
+  | (Base & { type: 'internal.context'; window: number; budget: number })
+  | (Base & { type: 'text.role'; role: 'answer' | 'update' })
   | (Base & ({ type: 'error' } & RunError))
   | (Base & { type: 'run.end'; status: Status; finish_reason?: string | null; duration_ms: number; first_token_ms?: number | null; message_id: string; session_id: string; steps: number; tool_calls: number; usage?: { prompt: number; completion: number }; saved?: boolean })
 

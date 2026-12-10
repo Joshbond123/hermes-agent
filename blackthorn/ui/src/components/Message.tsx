@@ -153,10 +153,17 @@ function renderParts(parts: Part[], live: boolean) {
     if (tools.length) { out.push(<Trajectory key={`a-${key}`} tools={tools} live={live} />); tools = [] }
   }
   let lastText = -1
-  parts.forEach((p, i) => { if (p.type === 'text' && p.text.trim()) lastText = i })
+  parts.forEach((p, i) => { if (p.type === 'text' && p.text.trim() && p.role !== 'update') lastText = i })
   parts.forEach((p, i) => {
     if (p.type === 'tool') { tools.push(p); return }
     flush(String(i))
+    if (p.text.trim() && p.role === 'update') {
+      // An execution update: the model's narration of the step it was about to run, shown as a
+      // progress note and never as the answer.
+      flush(`u${i}`)
+      out.push(<div key={`u-${i}`} className="step-update" data-testid="step-update" title="Execution update: what the model said it was about to do"><Markdown text={p.text} /></div>)
+      return
+    }
     if (p.text.trim()) out.push(<Markdown key={`t-${i}`} text={p.text} streaming={live && i === lastText} />)
   })
   flush('end')
@@ -174,7 +181,9 @@ interface Props {
 
 export const MessageView = memo(function MessageView({ m, live, phase, isLast, busy, onRegenerate }: Props) {
   const [copied, setCopied] = useState(false)
-  const text = m.content || m.parts.filter((p): p is { type: 'text'; text: string } => p.type === 'text').map((p) => p.text).join('\n\n')
+  const texts = m.parts.filter((p): p is { type: 'text'; text: string; role?: 'answer' | 'update' } => p.type === 'text').filter((p) => p.text.trim())
+  const answers = texts.filter((p) => p.role !== 'update')
+  const text = m.content || (answers.length ? answers : texts).map((p) => p.text).join('\n\n')
   const copy = async () => { if (await copyText(text)) { setCopied(true); setTimeout(() => setCopied(false), 1500) } }
 
   if (m.role === 'user') {

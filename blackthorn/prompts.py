@@ -116,6 +116,16 @@ def fit_history(history: List[Dict[str, str]], budget_tokens: int, chars_per_tok
     return kept
 
 
+def _clip_tool_output(msg: Dict[str, Any], head: int = 600, tail: int = 900) -> None:
+    """Keep the start and the end of an older tool result: the command, its exit status and its
+    last lines are what the next step usually needs. Short results are left whole."""
+    content = str(msg.get("content") or "")
+    if len(content) <= head + tail + 200:
+        return
+    msg["content"] = (content[:head] + "\n[… middle of this tool output removed to fit the context window …]\n"
+                      + content[-tail:])
+
+
 def shrink_tool_messages(messages: List[Dict[str, Any]], budget_tokens: int, chars_per_token: float = 3.2,
                          protect: Sequence[int] = ()) -> bool:
     """Make ``messages`` fit without forcing the user to start a new chat.
@@ -171,12 +181,23 @@ def shrink_tool_messages(messages: List[Dict[str, Any]], budget_tokens: int, cha
 
     groups = _tool_groups(messages)
     in_progress = {id(messages[i]) for i in groups[-1][1:]} if groups else set()
-    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    for i in tool_idx[:-1]:
-        if id(messages[i]) not in in_progress:
-            messages[i]["content"] = STUB
+    # Oldest group first, one group at a time, and clip before removing. A conversation that is
+    # only a little over its budget must not lose every earlier result: the previous pass replaced
+    # them all at once, which is what emptied a long task's record after each new tool output.
+    for group in groups[:-1]:
+        if fits():
+            return True
+        for i in group[1:]:
+            if id(messages[i]) not in in_progress:
+                _clip_tool_output(messages[i])
+        if fits():
+            return True
+        for i in group[1:]:
+            if id(messages[i]) not in in_progress:
+                messages[i]["content"] = STUB
     if fits():
         return True
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
 
     if tool_idx:
         i = tool_idx[-1]

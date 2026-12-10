@@ -291,6 +291,19 @@ body { letter-spacing: -0.01em; }
 }
 .msg.assistant .md { max-width: 100%; }
 
+/* An execution update: the model's narration of a step ("Let me list the files."), kept apart from
+   the answer it finally writes. */
+.step-update {
+  margin: 2px 0 10px;
+  padding: 5px 10px 5px 12px;
+  border-left: 2px solid var(--line);
+  color: var(--muted, #8a8f98);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.step-update > *:first-child { margin-top: 0; }
+.step-update > *:last-child { margin-bottom: 0; }
+
 /* Activity — compact Replit-style collapsible */
 .activity {
   margin: 8px 0 12px;

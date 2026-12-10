@@ -110,7 +110,11 @@ async def test_model_chooses_a_tool_result_is_fed_back_as_role_tool(stack):
     parts = data["messages"][-1]["parts"]
     assert [p["type"] for p in parts] == ["text", "tool", "text"]
     assert parts[1]["status"] == "ok"
-    assert data["messages"][-1]["content"].startswith("Let me look.")
+    # "Let me look." announced the step that followed; it is kept as an execution update, and the
+    # stored answer is the answer alone.
+    assert data["messages"][-1]["content"] == "You have one file: notes.txt."
+    assert parts[0]["role"] == "update" and "role" not in parts[2]
+    assert [e["role"] for e in out.of("text.role")] == ["update"]
 
 
 async def test_multi_step_tool_use(stack):

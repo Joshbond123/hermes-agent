@@ -71,9 +71,24 @@ export function applyToMessage(msg: Message, ev: ServerEvent): Message {
     case 'text.delta': {
       const parts = msg.parts.slice()
       const last = parts[parts.length - 1]
-      if (last && last.type === 'text') parts[parts.length - 1] = { type: 'text', text: last.text + ev.text }
+      // Text after an execution update begins a new part: an update is never merged into the answer.
+      if (last && last.type === 'text' && last.role !== 'update') parts[parts.length - 1] = { type: 'text', text: last.text + ev.text }
       else parts.push({ type: 'text', text: ev.text })
       return { ...msg, parts, thinkingSince: null }
+    }
+    case 'text.role': {
+      // The server classified the text it has just streamed. An execution update is the model's
+      // own description of the step it was about to run; it stays visible, apart from the answer.
+      if (ev.role !== 'update') return msg
+      const parts = msg.parts.slice()
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const p = parts[i]
+        if (p.type === 'text') {
+          if (p.role !== 'update') parts[i] = { ...p, role: 'update' }
+          break
+        }
+      }
+      return { ...msg, parts }
     }
     case 'tool.start': {
       if (msg.parts.some((p) => p.type === 'tool' && p.id === ev.id)) return msg
@@ -103,7 +118,9 @@ export function applyToMessage(msg: Message, ev: ServerEvent): Message {
       return { ...msg, error: { code: ev.code, message: ev.message, retryable: ev.retryable } }
     case 'run.end': {
       const parts = msg.parts.map((p) => (p.type === 'tool' && p.status === 'running' ? ({ ...p, status: ev.status === 'cancelled' ? 'cancelled' : 'error' } as ToolPart) : p))
-      const content = parts.filter((p): p is { type: 'text'; text: string } => p.type === 'text').map((p) => p.text).filter((p) => p.length > 0).join('\n\n')
+      const texts = parts.filter((p): p is { type: 'text'; text: string; role?: 'answer' | 'update' } => p.type === 'text').filter((p) => p.text.length > 0)
+      const answers = texts.filter((p) => p.role !== 'update')
+      const content = (answers.length ? answers : texts).map((p) => p.text).join('\n\n')
       return { ...msg, parts, content, status: ev.status, thinkingSince: null, id: ev.message_id || msg.id,
         meta: { ...(msg.meta ?? {}), duration_ms: ev.duration_ms, first_token_ms: ev.first_token_ms, steps: ev.steps, tool_calls: ev.tool_calls, usage: ev.usage, error: msg.error } }
     }

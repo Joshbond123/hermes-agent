@@ -55,6 +55,11 @@ PROVIDER_LABELS = {"horde": "AI Horde", "abliterator": "Abliterator", "freellm":
 UNCENSORED_RE = re.compile(r"uncensor|heretic|abliter", re.I)
 # Nemotron 3 Ultra is documented at a 1M-token window; the agent's budget is deliberately far
 # below it so a long tool-heavy run stays cheap, and overflow is still handled gracefully.
+# Context windows the providers document for these models. Used for planning only: a request is
+# still limited by the provider. A model whose window is not documented keeps the configured budget.
+NVIDIA_ULTRA_CONTEXT_TOKENS = 262_144   # nvidia/nemotron-3-ultra-550b-a55b, native context
+FREELLM_CONTEXT_TOKENS = 32_768         # APIsFreeLLM: 32k context
+
 DEFAULT_CONTEXT_TOKENS = 131_072
 
 
@@ -166,6 +171,7 @@ class Route:
     key_ring: Optional[ApiKeyRing] = field(default=None, compare=False, repr=False)
     wire: str = "openai"      # "openai" (chat/completions SSE) or "horde" (async generate + poll)
     tools: bool = True        # does the model support native function calling?
+    context_window: int = 0   # the model's real context window in tokens (0: not known; the configured value is used)
 
 
 class RouteError(RuntimeError):
@@ -254,6 +260,7 @@ class ModelOption:
     wire: str = "openai"
     tools: bool = True
     anonymous: bool = False   # the provider serves an anonymous key when no personal one is set
+    context_window: int = 0   # the model's real context window in tokens (0: not known; the configured value is used)
 
     @property
     def available(self) -> bool:
@@ -271,7 +278,7 @@ class ModelOption:
         return {"id": self.key, "label": self.label, "provider": self.provider, "model": self.model,
                 "available": self.available, "reason": self.reason, "detail": self.detail,
                 "active": active, "key_rotation": len(self.api_keys) or (1 if self.api_key else 0),
-                "wire": self.wire, "tools": self.tools}
+                "wire": self.wire, "tools": self.tools, "context_window": self.context_window}
 
 
 def _env_or(name: str, default: str = "") -> str:
@@ -324,6 +331,9 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
         base_url=(_env_or("NVIDIA_BASE_URL", DEFAULT_BASE_URL) or DEFAULT_BASE_URL).rstrip("/"),
         api_key=_env_or("NVIDIA_API_KEY"),
         detail="NVIDIA hosted API · long context · tool calling",
+        # NVIDIA documents a 262,144-token context for this model. Other model ids keep the
+        # configured value: their window is not known here and must not be assumed.
+        context_window=NVIDIA_ULTRA_CONTEXT_TOKENS if primary == DEFAULT_MODEL else 0,
     )
     inferway_keys = _inferway_keys()
     inferway = ModelOption(
@@ -392,6 +402,7 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
         detail="APIsFreeLLM hosted endpoint · no key needed · OpenAI-compatible · tool calling"
                " · about 1 request/s and 2 in parallel per address",
         anonymous=True,
+        context_window=FREELLM_CONTEXT_TOKENS,
     )
     options = [nvidia]
     alt = fallback_model(primary)
@@ -729,14 +740,15 @@ class RouteResolver:
                          model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key,
                          api_keys=option.api_keys or ((option.api_key,) if option.api_key else ()),
-                         key_ring=self._ring(option), wire=option.wire, tools=option.tools)
+                         key_ring=self._ring(option), wire=option.wire, tools=option.tools,
+                         context_window=option.context_window)
         if getattr(self._live, "colab_live", False):
             option = self.find("")
             if option and option.base_url:
                 return Route(url=option.base_url, api_key=option.api_key, model=option.model,
                              status="ONLINE", provider=option.provider, label=option.label, key=option.key,
                              api_keys=option.api_keys or ((option.api_key,) if option.api_key else ()),
-                             key_ring=self._ring(option))
+                             key_ring=self._ring(option), context_window=option.context_window)
         now = time.monotonic()
         if not force and self._cached and (now - self._cached[0]) < self._ttl:
             return self._cached[1]
@@ -748,7 +760,8 @@ class RouteResolver:
         label = _env("BLACKTHORN_MODEL_LABEL") or ("Nemotron 3 Ultra" if model_id == DEFAULT_MODEL else model_id)
         route = Route(url=self.base_url(), api_key=key, model=model_id, status="ONLINE",
                       provider="nvidia", label=label, key=model_id,
-                      api_keys=(key,), key_ring=ApiKeyRing((key,)))
+                      api_keys=(key,), key_ring=ApiKeyRing((key,)),
+                      context_window=NVIDIA_ULTRA_CONTEXT_TOKENS if model_id == DEFAULT_MODEL else 0)
         self._cached = (now, route)
         return route
 

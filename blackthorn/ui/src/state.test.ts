@@ -147,3 +147,49 @@ describe('history list reducer', () => {
     expect(s.sessions.map((x) => x.id)).toEqual(['b'])
   })
 })
+
+describe('execution updates are kept apart from the answer', () => {
+  const tool = (id: string, seq: number) => [
+    E({ type: 'tool.start', id, name: 'run_command', summary: '$ ls', step: 1 }, seq),
+    E({ type: 'tool.end', id, name: 'run_command', status: 'ok', summary: '3 files', duration_ms: 5, step: 1 }, seq + 1),
+  ]
+
+  it('labels the narration of a step as an update and keeps the final answer separate', () => {
+    let s = started()
+    s = run(s, E({ type: 'text.delta', text: 'Let me list the files.' }, 2))
+    s = run(s, E({ type: 'text.role', role: 'update' }, 3))
+    for (const e of tool('t1', 4)) s = run(s, e)
+    s = run(s, E({ type: 'text.delta', text: 'There are three files.' }, 6))
+    let m = s.chat.messages.filter((x) => x.role === 'assistant')[0]
+    expect(m.parts[0]).toMatchObject({ type: 'text', role: 'update', text: 'Let me list the files.' })
+    expect(m.parts[2]).toMatchObject({ type: 'text', text: 'There are three files.' })
+    expect(m.parts[2]).not.toHaveProperty('role')
+    s = run(s, E({ type: 'run.end', status: 'stop', duration_ms: 900, message_id: 'A1', session_id: 'S1', steps: 2, tool_calls: 1 }, 7))
+    m = s.chat.messages.filter((x) => x.role === 'assistant')[0]
+    expect(m.content).toBe('There are three files.')
+  })
+
+  it('never joins later text onto an update, and never labels the answer', () => {
+    let s = started()
+    s = run(s, E({ type: 'text.delta', text: 'Now I will check the folder.' }, 2))
+    s = run(s, E({ type: 'text.role', role: 'update' }, 3))
+    s = run(s, E({ type: 'text.delta', text: 'The folder is empty.' }, 4))
+    s = run(s, E({ type: 'text.role', role: 'answer' }, 5))
+    s = run(s, E({ type: 'text.delta', text: ' Nothing else was found.' }, 6))
+    const m = s.chat.messages.filter((x) => x.role === 'assistant')[0]
+    expect(m.parts).toEqual([
+      { type: 'text', text: 'Now I will check the folder.', role: 'update' },
+      { type: 'text', text: 'The folder is empty. Nothing else was found.' },
+    ])
+  })
+
+  it('context events stay internal and are never shown as a reply', () => {
+    let s = started()
+    s = run(s, E({ type: 'internal.context', window: 262144, budget: 260096 }, 2))
+    s = run(s, E({ type: 'internal.compaction', stage: 'mid_task' }, 3))
+    s = run(s, E({ type: 'text.delta', text: 'Done.' }, 4))
+    const m = s.chat.messages.filter((x) => x.role === 'assistant')[0]
+    expect(m.parts).toEqual([{ type: 'text', text: 'Done.' }])
+    expect(m.notices).toBeUndefined()
+  })
+})

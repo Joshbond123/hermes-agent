@@ -34,6 +34,15 @@ LENGTH_CONTINUE_NOTE = ("Your reply was cut off by the model's output token limi
                         "where it stopped, without repeating anything already said. If you were about to call "
                         "tools, call them now and keep working until every item is complete. Keep updates brief.")
 
+NARRATION_NOTE = ("[server] Your last message only described the next step (\"Let me …\") and no tool was "
+                  "called, so nothing ran. Call the tool now, through the tool-call mechanism. Do not "
+                  "describe the step again: execute it. If the task is already finished, give the final answer "
+                  "with what was actually done.")
+# How many times a reply that only narrates the next step may be answered with NARRATION_NOTE before the
+# run stops. One correction catches a model that forgot the tool call; a second narration is the loop the
+# operator reported ("Let me run the listing." again and again), so the run ends with a plain notice.
+MAX_NARRATION_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_NARRATION_ROUNDS", "2") or 2)
+
 CONTINUE_NOTE = ("Your previous reply was cut off by a network error before it finished. Continue exactly from the "
                  "end of that reply: do not repeat any text that was already written, just finish the thought.")
 
@@ -79,6 +88,7 @@ RESUME_NOTE = ("[server] The earliest part of this turn was compacted to fit the
                "Keep working from the tool results above until the user's request is genuinely complete, then "
                "report only what the recorded results show.")
 NOTE_PREFIXES = (FINALIZE_NOTE[:40], LENGTH_CONTINUE_NOTE[:40], CONTINUE_NOTE[:40], GATE_NOTE[:40], RESUME_NOTE[:40],
+                 NARRATION_NOTE[:40],
                  STRATEGY_NOTE[:40], PLAN_ONLY_NOTE[:40], CLAIM_NOTE[:40], EVIDENCE_NOTE[:40], PLAN_NOTE[:40],
                  COMPLETION_EVIDENCE_NOTE[:40], FAILURE_NOTE[:40],
                  prompts.COMPACT_HEADER[:40])
@@ -247,6 +257,8 @@ class AgentRun:
         self._produced = False
         self._history_len = 0
         self._last_step_text = ""
+        self._narration_rounds = 0        # replies this run that only announced the next step
+        self._last_bare_text = ""         # the previous reply that called no tool (loop detection)
         self._recoveries = 0
         s = deps.settings
         self._budget = prompts.prompt_budget(s.context_tokens, s.completion_reserve_tokens)
@@ -333,7 +345,11 @@ class AgentRun:
 
     # ------------------------------------------------------------------ helpers
     def text(self) -> str:
-        return "\n\n".join(p["text"] for p in self.parts if p["type"] == "text" and p["text"])
+        texts = [p for p in self.parts if p["type"] == "text" and p["text"]]
+        # Execution updates ("Let me list the files.") are the model's narration of a step, not its
+        # answer: they are left out of the stored answer whenever a real answer was written.
+        answers = [p for p in texts if p.get("role") != "update"]
+        return "\n\n".join(p["text"] for p in (answers or texts))
 
     def _elapsed_ms(self) -> int:
         return int((time.monotonic() - self._t0) * 1000)
@@ -349,13 +365,27 @@ class AgentRun:
             return
         if self.first_token_ms is None:
             self.first_token_ms = self._elapsed_ms()
-        if self.parts and self.parts[-1]["type"] == "text":
+        if self.parts and self.parts[-1]["type"] == "text" and self.parts[-1].get("role") != "update":
             self.parts[-1]["text"] += text
         else:
             self.parts.append({"type": "text", "text": text})
         self._produced = True
         self.run.emit("text.delta", text=text)
         self._maybe_flush()
+
+    def _mark_text_update(self) -> None:
+        """Classify the text just streamed as an execution update, not as the answer.
+
+        The model writes "Let me list the files." and then calls the tool. The words were already
+        displayed as they arrived, so the step is labelled once it is known to have continued with a
+        tool call: the UI shows it as a progress note apart from the answer, and it is left out of
+        the stored answer text. Reasoning is never streamed at all; only this narration is.
+        """
+        for part in reversed(self.parts):
+            if part["type"] == "text":
+                part["role"] = "update"
+                break
+        self.run.emit("text.role", role="update")
 
     def _meta(self, status: str, error: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         meta: Dict[str, Any] = {"model": self.model, "duration_ms": self._elapsed_ms(), "first_token_ms": self.first_token_ms,
@@ -513,6 +543,26 @@ class AgentRun:
         question_only = text.endswith("?") and len(actions) == 1 and not re.search(
             r"\b(?:please|then|and|after|before|using|with)\b", text, re.I)
         return not question_only
+
+    NARRATION_RE = re.compile(
+        r"^(?:ok(?:ay)?|alright|now|next|then|first|second|finally|let me|let's|i'll|i will|i am going to|i'm going to|"
+        r"going to)\b", re.I)
+
+    def _is_narration(self, text: str) -> bool:
+        """A short reply that announces a step ("Let me run the listing.") while work is still open.
+
+        It is narration, not an answer: nothing ran in this step, and the task has open items or no
+        action result yet. A reply written after the work is done is a final answer, whatever it starts with.
+        """
+        text = (text or "").strip()
+        if not text or len(text) > 400 or not self.NARRATION_RE.match(text):
+            return False
+        if self.board is not None and self.board.pending():
+            return True
+        return self._action_evidence() == 0 and self._is_action_request()
+
+    def _normalized(self, text: str) -> str:
+        return " ".join((text or "").lower().split())
 
     def _needs_plan(self) -> bool:
         """A long request with several actions benefits from an explicit, verifiable plan."""
@@ -948,9 +998,34 @@ class AgentRun:
             self.run.emit("notice", level="info", text="Resuming the task from its last checkpoint.")
             self._messages = messages
         else:
+            # The earlier conversation is compiled against the window of the model this run uses.
+            try:
+                self._adopt_model_context(await self.deps.resolver.get(model=self.requested_model))
+            except Exception:  # noqa: BLE001 - the step loop reports an unusable route itself
+                pass
             messages = self._build_messages(cpt)
         self._messages = messages
         return await self._step_loop(messages)
+
+    def _adopt_model_context(self, route: Any) -> None:
+        """Plan with the window of the model actually in use when that window is known.
+
+        The configured budget was one number for every model: 16k by default, 32k on this
+        deployment, against windows of 256k (NVIDIA Nemotron 3 Ultra) or 32k (APIsFreeLLM). With a
+        budget far below the real window every long task compacted after a few tool results. A
+        window comes from the model catalogue entry (documented for the model, or published by the
+        provider); the configured number stays the fallback, and an engine that reports a smaller
+        window still wins.
+        """
+        limit = getattr(route, "context_window", 0) or 0
+        if not limit:
+            return
+        if self._server_ctx:
+            limit = min(int(limit), int(self._server_ctx))
+        budget = prompts.prompt_budget(int(limit), self.deps.settings.completion_reserve_tokens)
+        if budget != self._budget:
+            self._budget = budget
+            self.run.emit("internal.context", window=int(limit), budget=budget)
 
     def _build_messages(self, cpt: float) -> List[Dict[str, Any]]:
         messages: List[Dict[str, Any]] = [{"role": "system", "content": self._system_content()}]
@@ -1017,6 +1092,8 @@ class AgentRun:
                     stalled=self.strikes >= MAX_STRIKES and bool(self._stalled_key))})
             result = await self._model_step(self._messages, None if force_final else self._tools_for_step(self.steps))
             if result.calls and not force_final:
+                if result.text.strip():
+                    self._mark_text_update()
                 # Structured planning comes before action on a genuinely multi-step request. The
                 # model's first attempt is not executed: no tool has run yet, so asking it to write
                 # the plan costs one round trip and prevents a long, unverifiable chain.
@@ -1044,6 +1121,37 @@ class AgentRun:
                 if result.text.strip():
                     self._messages.append({"role": "assistant", "content": result.text})
                 self._messages.append({"role": "user", "content": LENGTH_CONTINUE_NOTE})
+                continue
+            # A reply that only announces the next step ("Let me run the listing.") while work is open is
+            # narration, not an answer. It is shown as an execution update, never as the task's result;
+            # the model is told to make the tool call itself; and two narration rounds without a single
+            # tool call (or the same sentence twice) end the run with a plain notice instead of a loop.
+            bare = self._normalized(result.text)
+            # The same announcement twice in a row is a loop even when earlier steps did run tools.
+            same = bool(bare) and bare == self._last_bare_text
+            self._last_bare_text = bare
+            announces = bool(self.NARRATION_RE.match((result.text or "").strip())) and len(bare) <= 400
+            if not force_final and announces and (same or self._is_narration(result.text)):
+                self._narration_rounds += 1
+                self._mark_text_update()
+                if self._narration_rounds > MAX_NARRATION_ROUNDS or same:
+                    text = ("I stopped here: the model described the next step "
+                            f"{self._narration_rounds} time(s) without running it, so nothing further was "
+                            "executed. Say \"continue\" to try again.")
+                    self._emit_text(text)
+                    self.run.emit("notice", level="warn",
+                                  text="The model kept describing the next step instead of running it; the run "
+                                       "was stopped instead of repeating the same reply.")
+                    self._last_step_text = text
+                    self.finish_reason = "stop"
+                    break
+                if result.text.strip():
+                    self._messages.append({"role": "assistant", "content": result.text})
+                self._messages.append({"role": "user", "content": NARRATION_NOTE})
+                self.steps += 1
+                self.run.emit("notice", level="info",
+                              text="The reply only described the next step and no tool ran; asking for the "
+                                   "tool call itself.")
                 continue
             # Completion gate: a stop with open tasks is not a finished task. Give the model a bounded
             # number of chances to continue instead of letting it declare victory over a half-done plan.
@@ -1152,6 +1260,7 @@ class AgentRun:
             budget = self._budget - (self._schema_cost if tools else 0)
             self._sync_state()
             before = len(messages)
+            before_chars = sum(len(str(m.get("content") or "")) for m in messages)
             if not prompts.shrink_tool_messages(messages, budget, s.chars_per_token,
                                                 protect=self._protected_indices()):
                 # Unreachable while the request itself can be elided, but kept as a hard guard:
@@ -1170,10 +1279,13 @@ class AgentRun:
                 if len(messages) < 2:
                     raise RunFailure("context_full", "The request could not be reduced to fit the model window.", True)
                 continue
-            if len(messages) < before:
-                self.run.emit("internal.compaction", stage="mid_task")
+            shortened = sum(len(str(m.get("content") or "")) for m in messages) < before_chars
+            if len(messages) < before or shortened:
+                # Shortened tool results are a compaction too: the event used to be sent only when whole
+                # messages were dropped, so a run could lose most of its record without a trace.
+                self.run.emit("internal.compaction", stage="mid_task", count=before - len(messages))
                 # Mid-task resume after compaction (Hermes-style): the model must not answer from a hole.
-                if messages[-1].get("role") == "tool" and (
+                if (messages[-1].get("role") == "tool" or shortened) and (
                     prompts.estimate_messages(messages, s.chars_per_token)
                     + prompts.estimate_tokens(RESUME_NOTE, s.chars_per_token) + 3 <= budget
                 ):
@@ -1181,6 +1293,7 @@ class AgentRun:
             route_started = time.monotonic()
             route = await self.deps.resolver.get(model=self.requested_model)
             self.timings_ms["route"] += int((time.monotonic() - route_started) * 1000)
+            self._adopt_model_context(route)
             self.model = route.model
             self._produced = False
 
