@@ -1434,9 +1434,9 @@ class AgentRun:
             text_chunks.append(text)
             self._emit_text(text)
 
-        # chat_template_kwargs is a llama.cpp/Qwen parameter. The AI Horde front refuses unknown
-        # top-level keys with HTTP 400 UnsupportedChatParameter, so it is not sent there.
-        extra = None if (s.thinking or getattr(route, "provider", "") == "horde") \
+        # chat_template_kwargs is a llama.cpp/Qwen parameter that the NVIDIA endpoint accepts too.
+        # GroqCloud's API does not define it, so it is not sent there.
+        extra = None if (s.thinking or getattr(route, "provider", "") == "groq") \
             else {"chat_template_kwargs": {"enable_thinking": False}}
         # The tool schemas belong to the agent, not to the model: a switch never drops them. The
         # one exception is a model that has no native function calling (route.tools is False): it

@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import random
-import re
 import time
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -43,54 +42,6 @@ class LLMError(RuntimeError):
 
 class ContextOverflow(LLMError):
     pass
-
-
-# The most AI Horde's online workers will serve this account without kudos held upfront, per model.
-# The front states it only when it refuses a request (HTTP 403 KudosUpfront); it depends on the
-# account's kudos and on which workers are online, so it is remembered per model and re-learned.
-_HORDE_ALLOWANCE: Dict[str, int] = {}
-# The front's own count of a prompt (its usage report) over Blackthorn's estimate of the same
-# request. The estimate errs high on JSON-heavy tool definitions; the fit must use real numbers.
-_HORDE_CALIBRATION: Dict[str, float] = {}
-HORDE_FIT_MIN = 64  # a completion allowance smaller than this is not worth a request
-
-
-def _horde_need(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]) -> int:
-    """Tokens this request needs before the model may answer: the conversation and the tool schemas."""
-    from .prompts import estimate_messages, estimate_tokens
-    return estimate_messages(messages) + estimate_tokens(json.dumps(tools or [])) + 32
-
-
-def _horde_capacity_error(route: Route, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
-                          detail: str) -> LLMError:
-    """The Horde front refused the request because its workers serve only so much without kudos.
-
-    That is a capacity limit of the account and the online workers, not a key problem: it is
-    reported as such, with the limit and the need, so the caller can fit under it or tell the user.
-    """
-    found = re.search(r"serve up to (\d+) tokens", detail)
-    limit = int(found.group(1)) if found else None
-    need = int(_horde_need(messages, tools) * _HORDE_CALIBRATION.get(route.model, 1.0))
-    if limit:
-        _HORDE_ALLOWANCE[route.model] = limit
-    stated = f"up to {limit} tokens" if limit else "less than this request"
-    exc = LLMError("model_capacity",
-                   f"{route.label or route.model}: AI Horde's online workers serve {stated} for this account "
-                   f"without kudos held upfront, and this request needs about {need} tokens (conversation and tool "
-                   f"definitions). Add kudos to the AI Horde account at https://stablehorde.net, or choose a model "
-                   f"with a larger allowance.", status=403)
-    exc.limit, exc.need = limit, need
-    return exc
-
-
-def _horde_fit(exc: LLMError, emitted: bool, max_tokens: Optional[int]) -> Optional[int]:
-    """The completion allowance that fits under a stated limit, or None when it cannot be done."""
-    if exc.code != "model_capacity" or emitted or not exc.limit or not exc.need:
-        return None
-    fit = exc.limit - exc.need
-    if fit < HORDE_FIT_MIN or fit >= int(max_tokens or 8192):
-        return None
-    return fit
 
 
 def _error_text(body: bytes) -> str:
@@ -360,17 +311,6 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
                 yield event
             return
         except LLMError as exc:
-            # The Horde front states the most its workers will serve this account. When the
-            # conversation fits under it, the same request is repeated once with the completion
-            # allowance fitted under that limit. Nothing was accepted yet, so nothing is replayed.
-            fit = _horde_fit(exc, emitted, max_tokens)
-            if fit is not None:
-                yield {"t": "notice", "v": (f"AI Horde serves up to {exc.limit} tokens for this account on this model; "
-                                            f"the completion allowance was reduced to {fit} tokens.")}
-                async for event in send(fit):
-                    emitted = True
-                    yield event
-                return
             last = exc
             if exc.code == "model_rate_limited":
                 throttle = exc
@@ -405,28 +345,25 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     * ``usage``     {"prompt": n, "completion": n}
     """
     provider = getattr(route, "provider", "nvidia") or "nvidia"
-    if provider == "horde":
-        # The Horde front holds the request while it waits for a volunteer worker; the first byte
-        # of a queued model can take minutes (measured: 134-250s for a one-worker model). The
-        # generic first-byte watchdog would abandon and re-queue the request, so the Horde gets a
-        # floor on both clocks instead of a tighter limit.
-        first_byte_timeout = max(first_byte_timeout, 900.0)
-        idle_timeout = max(idle_timeout, 300.0)
-    horde_need = _horde_need(messages, tools) if provider == "horde" else 0
     body: Dict[str, Any] = {"model": route.model, "messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
     body["max_tokens"] = int(max_tokens or 8192)
-    if provider == "horde" and max_tokens is None and _HORDE_ALLOWANCE.get(route.model):
-        # A limit learned from an earlier refusal: ask for what fits instead of being refused again.
-        fit = _HORDE_ALLOWANCE[route.model] - _horde_need(messages, tools)
-        if HORDE_FIT_MIN <= fit < body["max_tokens"]:
-            body["max_tokens"] = fit
     if provider == "llamacpp":
         # llama.cpp keeps a model resident between requests; other providers reject the field.
         body.setdefault("keep_alive", "30m")
+    if provider == "groq":
+        # GroqCloud reasons about the request before it answers. "parsed" keeps that reasoning in
+        # its own stream field, never inside the visible text ("raw" would put <think> tags in the
+        # answer and is refused anyway when tools are used). The effort is configurable; only
+        # low, medium and high are valid for openai/gpt-oss-120b.
+        from .route import groq_reasoning_effort
+        body.pop("max_tokens", None)
+        body["max_completion_tokens"] = int(max_tokens or 8192)
+        body["reasoning_effort"] = groq_reasoning_effort()
+        body["reasoning_format"] = "parsed"
     if temperature is not None:
         body["temperature"] = temperature
     if extra:
@@ -456,8 +393,6 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
             detail = _error_text(await resp.aread())
             if resp.status_code == 400 and _is_overflow(detail):
                 raise ContextOverflow("context_overflow", detail, status=400)
-            if resp.status_code == 403 and provider == "horde" and "kudos" in detail.lower():
-                raise _horde_capacity_error(route, messages, tools, detail)
             if resp.status_code in (401, 403):
                 # No model output has been accepted on a non-200 response. The caller may
                 # refresh the D1 route and retry this model step (never its earlier tools).
@@ -517,8 +452,6 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
                 raise LLMError("model_stream", message, retryable=False)
             usage = obj.get("usage") if isinstance(obj, dict) else None
             if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
-                if horde_need and int(usage.get("prompt_tokens") or 0) > 0:
-                    _HORDE_CALIBRATION[route.model] = max(0.5, min(1.5, int(usage["prompt_tokens"]) / horde_need))
                 yield {"t": "usage", "prompt": int(usage.get("prompt_tokens") or 0),
                        "completion": int(usage.get("completion_tokens") or 0)}
             choices = obj.get("choices") or []

@@ -100,10 +100,16 @@ answer is saved progressively and finalised exactly once (`stop | length | cance
 
 ## Model context budget
 
-The agent plans against `BLACKTHORN_CONTEXT_TOKENS` (default 131 072, well inside Nemotron 3 Ultra's window). The
-system prompt is small, tool schemas are counted separately, history is trimmed to fit and tool output is clipped;
-older tool output is stubbed when the window fills. There is no engine to reconfigure — the number is a planning
-budget, and the provider enforces its own hard limit.
+The agent plans against the context window of the model it is actually using: NVIDIA Nemotron 3 Ultra 262 144
+tokens, GPT-OSS 120B on GroqCloud 131 072, APIsFreeLLM 32 768 (all as documented by the provider). A model whose
+window is not documented uses `BLACKTHORN_CONTEXT_TOKENS` (default 16 384), and an engine that reports a smaller
+window still wins. One number for every model was the cause of compaction after every tool result on long tasks.
+
+Compaction happens only when a request really does not fit, and then as gently as possible: the head and tail of
+the oldest tool result are kept and its middle removed, then results are replaced by a stub marker oldest first,
+one group at a time, stopping as soon as the request fits. The newest result, the request and the task state are
+never cut. Each shortening is reported as an `internal.compaction` event and followed by a note that tells the
+model to keep working from the record instead of starting over. The provider enforces its own hard limit.
 
 ## Codespaces: the agent's computer
 
@@ -204,3 +210,20 @@ Operational notes learned from the live run:
 | `CODESPACE_IDLE_STOP_SECONDS` / `CODESPACE_POWER_INTERVAL_SECONDS` | Idle window before an automatic stop (300) and how often the power loop checks (30) |
 | `PANDASTACK_LAB_API_KEY` | Only for the separate malware lab; the computer no longer uses PandaStack |
 | `BLACKTHORN_MAX_STRIKES` / `BLACKTHORN_MAX_RECOVERY_ROUNDS` / `BLACKTHORN_TOOL_ATTEMPTS` | Execution-continuity bounds |
+| `BLACKTHORN_MAX_NARRATION_ROUNDS` | How many times a reply that only announces the next step is corrected before the run stops (default 2) |
+| `GROQ_API_KEYS` / `GROQ_API_KEY` | GroqCloud keys for GPT-OSS 120B: a comma/semicolon/newline separated list, no limit on the count. Keys added in Settings are stored in the service's settings store and take precedence |
+| `GROQ_BASE_URL` / `GROQ_MODEL` / `GROQ_REASONING_EFFORT` | GroqCloud endpoint (`https://api.groq.com/openai`), model id (`openai/gpt-oss-120b`) and reasoning effort (`low`, `medium`, `high`) |
+| `BLACKTHORN_CONTEXT_TOKENS` | Planning budget for a model whose context window is not documented (default 16 384) |
+
+### GroqCloud (GPT-OSS 120B)
+
+`openai/gpt-oss-120b` on GroqCloud is a real OpenAI-compatible provider: server-sent-event streaming, native tool
+calling, and reasoning kept in its own stream field (`reasoning_format: parsed`), never in the visible answer. The
+reasoning effort is chosen in Settings or with `GROQ_REASONING_EFFORT`.
+
+Keys are managed in Settings → *GroqCloud API keys*: add one at a time, see each by a masked label and its health,
+check one with a real completion, remove it. There is no limit on how many keys may be saved. The model keeps using
+one key and moves to the next only when a key is rejected (401), reports no credit (402), is refused (403) or is
+rate-limited (429); a failing key is rested for the provider's `Retry-After` (at least 60 s, 10 minutes for a
+rejected key), skipped meanwhile, and picked up again afterwards. When every key has failed, the provider's last
+error is raised once — the run is never retried endlessly. A key is never written to a log, an answer or an error.

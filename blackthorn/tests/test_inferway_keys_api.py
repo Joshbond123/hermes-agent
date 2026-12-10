@@ -29,7 +29,9 @@ async def test_keys_added_in_settings_drive_the_inferway_route_and_are_never_ret
 
         after = (await c.get(f"{stack.url}/api/inferway/keys")).json()
         assert [(k["source"], k["label"]) for k in after["keys"]] == [
-            ("settings", "inferway_live_s…0002"), ("environment", "inferway_live_e…0001")]
+            # Only the provider's constant format prefix and the last four characters are shown
+            # ("Key labels show the format prefix and four characters, not fifteen").
+            ("settings", "infe…0002"), ("environment", "infe…0001")]
         assert after["active"] == after["keys"][0]["id"], "a saved key is the one in use"
         assert "savedkey" not in json.dumps(after) and "envkey" not in json.dumps(after)
 
@@ -49,8 +51,7 @@ async def test_keys_added_in_settings_drive_the_inferway_route_and_are_never_ret
                               json={"key": "inferway_live_thirdkey_00000003"})).json()
         assert third["total"] == 2, "there is no limit on how many keys can be added"
         listing = (await c.get(f"{stack.url}/api/inferway/keys")).json()
-        assert [k["label"] for k in listing["keys"]] == ["inferway_live_t…0003", "inferway_live_s…0002",
-                                                         "inferway_live_e…0001"]
+        assert [k["label"] for k in listing["keys"]] == ["infe…0003", "infe…0002", "infe…0001"]
 
         bad = await c.post(f"{stack.url}/api/inferway/keys", json={"key": "inferway_live_a inferway_live_b"})
         assert bad.status_code == 400 and bad.json()["detail"]["code"] == "invalid_key"

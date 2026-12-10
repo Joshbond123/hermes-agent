@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
@@ -33,15 +32,6 @@ INFERWAY_MODEL = "inferway/qwen3.8-27b-uncensored"
 ABLITERATOR_BASE_URL = "https://abliterator.ai/v1"
 ABLITERATOR_MODEL = "kimi-k3.1-pro-abliterated"
 ABLITERATOR_KEY = "abliterator/" + ABLITERATOR_MODEL
-# AI Horde: the volunteer cluster's OpenAI-compatible front (oai.stablehorde.net/docs). The front
-# performs the Horde's own asynchronous submit-and-poll; chat/completions streams like OpenAI. The
-# anonymous key is the service's public convention (lowest queue priority); a personal key adds
-# priority. The native API (stablehorde.net) is used only to read the live model catalogue.
-AI_HORDE_BASE_URL = "https://oai.stablehorde.net"
-AI_HORDE_API_URL = "https://stablehorde.net"
-AI_HORDE_MODEL = "koboldcpp/Gemma-4-E4B-it-Ultra-Uncensored-Heretic"
-AI_HORDE_ANON_KEY = "0000000000"
-AI_HORDE_KEY = "horde/" + AI_HORDE_MODEL
 # APIsFreeLLM: a keyless OpenAI-compatible endpoint. The model id below is the one its live
 # catalogue publishes (GET /v1/models on 2026-12-09), never a guessed spelling. There is no key,
 # signup or payment; the service limits each address to about 1 request/s and 2 in parallel with a
@@ -49,16 +39,23 @@ AI_HORDE_KEY = "horde/" + AI_HORDE_MODEL
 FREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 FREELLM_MODEL = "free-ai"
 FREELLM_KEY = "freellm/" + FREELLM_MODEL
-PROVIDER_LABELS = {"horde": "AI Horde", "abliterator": "Abliterator", "freellm": "APIsFreeLLM"}
-# Model names from the live Horde catalogue the picker shows by default (the rest stay discoverable
-# through /api/providers/horde/models).
-UNCENSORED_RE = re.compile(r"uncensor|heretic|abliter", re.I)
+PROVIDER_LABELS = {"groq": "GroqCloud", "abliterator": "Abliterator", "freellm": "APIsFreeLLM"}
 # Nemotron 3 Ultra is documented at a 1M-token window; the agent's budget is deliberately far
 # below it so a long tool-heavy run stays cheap, and overflow is still handled gracefully.
 # Context windows the providers document for these models. Used for planning only: a request is
 # still limited by the provider. A model whose window is not documented keeps the configured budget.
 NVIDIA_ULTRA_CONTEXT_TOKENS = 262_144   # nvidia/nemotron-3-ultra-550b-a55b, native context
 FREELLM_CONTEXT_TOKENS = 32_768         # APIsFreeLLM: 32k context
+
+# ---- GroqCloud: OpenAI-compatible API, real streaming and tool calling.
+# The client appends /v1/chat/completions, so the base has no /v1.
+GROQ_BASE_URL = "https://api.groq.com/openai"
+GROQ_MODEL_ID = "openai/gpt-oss-120b"
+GROQ_MODEL = "groq/" + GROQ_MODEL_ID     # the catalogue id the picker shows
+GROQ_KEYS_SETTING = "groq_api_keys"      # state_meta: keys added in Settings, newest first, no limit
+GROQ_REASONING_SETTING = "groq_reasoning_effort"
+GROQ_REASONING_EFFORTS = ("low", "medium", "high")   # what openai/gpt-oss-120b accepts
+GROQ_CONTEXT_TOKENS = 131_072            # documented context window; max output 65,536
 
 DEFAULT_CONTEXT_TOKENS = 131_072
 
@@ -112,6 +109,24 @@ class ApiKeyRing:
 
     def ids(self) -> List[str]:
         return [key_id(k) for k in self._keys]
+
+    def states(self) -> List[Dict[str, object]]:
+        """Health of every key, by public id only: ``in_use``, ``ready`` or ``benched``.
+
+        A benched key is one that was rejected or throttled recently; it is skipped until its bench
+        expires, and it returns to ``ready`` on its own. The key itself is never included.
+        """
+        now = _now()
+        rows: List[Dict[str, object]] = []
+        for index, key in enumerate(self._keys):
+            until = self._benched_until.get(index)
+            benched = until is not None and until > now
+            state = "benched" if benched else ("in_use" if index == self._index else "ready")
+            row: Dict[str, object] = {"id": key_id(key), "state": state}
+            if benched:
+                row["retry_in_s"] = int(until - now) + 1
+            rows.append(row)
+        return rows
 
     def current_id(self) -> str:
         """Public id of the key in use ('' for an empty ring); never the key itself."""
@@ -169,7 +184,7 @@ class Route:
     key_id: str = ""         # non-secret identifier of the key used for this request
     api_keys: Tuple[str, ...] = ()
     key_ring: Optional[ApiKeyRing] = field(default=None, compare=False, repr=False)
-    wire: str = "openai"      # "openai" (chat/completions SSE) or "horde" (async generate + poll)
+    wire: str = "openai"      # request format: "openai" (chat/completions, server-sent events)
     tools: bool = True        # does the model support native function calling?
     context_window: int = 0   # the model's real context window in tokens (0: not known; the configured value is used)
 
@@ -377,21 +392,8 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
         detail="Abliterator hosted API · OpenAI-compatible · tool calling"
                + (f" · {len(abliterator_keys)} key(s)" if abliterator_keys else ""),
     )
-    horde_keys = _provider_keys("horde", ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY"))
-    horde = ModelOption(
-        key=AI_HORDE_KEY,
-        label="Gemma 4 E4B Ultra Uncensored Heretic (AI Horde)",
-        provider="horde",
-        model=_env_or("AI_HORDE_MODEL", AI_HORDE_MODEL) or AI_HORDE_MODEL,
-        base_url=(_env_or("AI_HORDE_BASE_URL", AI_HORDE_BASE_URL) or AI_HORDE_BASE_URL).rstrip("/"),
-        api_key=horde_keys[0] if horde_keys else "",
-        api_keys=horde_keys,
-        detail="AI Horde volunteer cluster · OpenAI-compatible front · queued, slow first byte"
-               + ("" if horde_keys else " · anonymous key (add one in Settings for priority)"),
-        anonymous=not horde_keys,
-    )
-    # Keyless: ``anonymous`` here means the endpoint serves requests with no key at all, so no
-    # Authorization header is sent for it (the Horde's anonymous key is the Horde's convention only).
+    # Keyless: ``anonymous`` means the endpoint serves requests with no key at all, so no
+    # Authorization header is sent for it.
     freellm = ModelOption(
         key=FREELLM_KEY,
         label="Free AI (APIsFreeLLM)",
@@ -416,8 +418,42 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
             api_key=nvidia.api_key,
             detail="NVIDIA hosted API · automatic fallback when the primary model stalls",
         ))
-    options.extend([qwen, inferway, abliterator, horde, freellm])
+    groq_keys = _provider_keys("groq", ("GROQ_API_KEYS", "GROQ_API_KEY"))
+    groq = ModelOption(
+        key=GROQ_MODEL,
+        label="GPT-OSS 120B (GroqCloud)",
+        provider="groq",
+        model=_env_or("GROQ_MODEL", GROQ_MODEL_ID) or GROQ_MODEL_ID,
+        base_url=_openai_base(_env_or("GROQ_BASE_URL", GROQ_BASE_URL)),
+        api_key=groq_keys[0] if groq_keys else "",
+        api_keys=groq_keys,
+        detail="GroqCloud · OpenAI-compatible · streaming · tool calling · reasoning effort "
+               + groq_reasoning_effort(),
+        context_window=GROQ_CONTEXT_TOKENS,
+    )
+    options.extend([qwen, inferway, abliterator, freellm, groq])
     return options
+
+
+_GROQ_REASONING_EFFORT = ""   # the effort saved in Settings ("" = the environment's, or medium)
+
+
+def groq_reasoning_effort() -> str:
+    """The reasoning effort asked of Groq: the Settings value, else the environment's, else medium.
+
+    Only low, medium and high are valid for ``openai/gpt-oss-120b``; anything else is refused by
+    Groq with HTTP 400, so an unknown value falls back instead of being sent.
+    """
+    for value in (_GROQ_REASONING_EFFORT, _env_or("GROQ_REASONING_EFFORT")):
+        value = (value or "").strip().lower()
+        if value in GROQ_REASONING_EFFORTS:
+            return value
+    return "medium"
+
+
+def set_groq_reasoning_effort(value: str) -> None:
+    global _GROQ_REASONING_EFFORT
+    _GROQ_REASONING_EFFORT = value.strip().lower() if value and value.strip().lower() in GROQ_REASONING_EFFORTS else ""
 
 
 def _provider_keys(provider: str, env_names: Tuple[str, ...]) -> Tuple[str, ...]:
@@ -475,7 +511,8 @@ class RouteResolver:
         # honest between reads.
         self._stored_inferway: Tuple[str, ...] = ()
         self._stored_inferway_at = 0.0
-        # Live model catalogues of the two extra providers (Abliterator, AI Horde), refreshed from
+        self._stored_groq: Tuple[str, ...] = ()      # GroqCloud keys added in Settings, newest first
+        # Live model catalogues of the extra providers (Abliterator), refreshed from
         # their own /models endpoints at most every ten minutes and never on the request path.
         self._catalogues: Dict[str, Dict[str, Any]] = {}
         self._catalogue_at = 0.0
@@ -521,6 +558,14 @@ class RouteResolver:
             return self._stored_inferway
         self.set_inferway_keys(parse_key_list(raw))
         try:
+            self.set_groq_keys(parse_key_list(await self._store.get_setting(GROQ_KEYS_SETTING)))
+        except Exception:  # noqa: BLE001 - a storage fault must not break model routing
+            pass
+        try:
+            self.set_groq_reasoning_effort(await self._store.get_setting(GROQ_REASONING_SETTING) or "")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             providers_raw = await self._store.get_setting(PROVIDER_KEYS_SETTING)
             set_stored_provider_keys({k: tuple(v) for k, v in (json.loads(providers_raw) if providers_raw else {}).items()
                                      if isinstance(v, list)})
@@ -542,6 +587,33 @@ class RouteResolver:
         merged = list(self._stored_inferway)
         merged += [k for k in env if k not in merged]
         return tuple(merged)
+
+    # -- GroqCloud keys from Settings ----------------------------------------------------
+    def set_groq_keys(self, keys: Tuple[str, ...]) -> None:
+        """Adopt the stored Groq keys now; the Settings endpoints call this right after a save."""
+        keys = tuple(keys)
+        if keys != self._stored_groq:
+            self._stored_groq = keys
+            self._rings.pop(GROQ_MODEL, None)      # a different key set means a different ring
+
+    def groq_keys(self) -> Tuple[str, ...]:
+        """Every Groq key the deployment has: the ones added in Settings first, then the environment's."""
+        option = next((o for o in model_options(self._default_model) if o.key == GROQ_MODEL), None)
+        env = tuple(option.api_keys or ((option.api_key,) if option.api_key else ())) if option else ()
+        merged = list(self._stored_groq)
+        merged += [k for k in env if k not in merged]
+        return tuple(merged)
+
+    def _with_groq_keys(self, option: ModelOption) -> ModelOption:
+        merged = self.groq_keys()
+        if not merged or (option.api_keys or (option.api_key,)) == merged:
+            return option
+        return replace(option, api_keys=merged, api_key=merged[0])
+
+    def groq_ring(self) -> ApiKeyRing:
+        """The ring the Groq model's requests go through (rebuilt when the key set changes)."""
+        option = self.find(GROQ_MODEL)
+        return self._ring(option) if option is not None else ApiKeyRing(())
 
     def _with_inferway_keys(self, option: ModelOption) -> ModelOption:
         merged = self.inferway_keys()
@@ -578,6 +650,8 @@ class RouteResolver:
         options = model_options(self._default_model) + self._discovered_options()
         if self._stored_inferway:
             options = [self._with_inferway_keys(o) if o.key == INFERWAY_MODEL else o for o in options]
+        if self._stored_groq:
+            options = [self._with_groq_keys(o) if o.key == GROQ_MODEL else o for o in options]
         live = dict(getattr(self._live, "live_endpoints", {}) or {})
         if not live:
             return options
@@ -632,9 +706,7 @@ class RouteResolver:
     async def discover(self, provider: str, *, force: bool = False) -> Dict[str, Any]:
         """Ask a provider for the models it serves right now. Cached; never raises.
 
-        Abliterator publishes an OpenAI-style ``/v1/models`` list. AI Horde publishes
-        ``/api/v2/status/models?type=text`` with worker counts and queue depth, which is what
-        tells whether a model is actually available.
+        A provider that publishes an OpenAI-style ``/v1/models`` list is asked for it.
         """
         now = time.monotonic()
         if not force and provider in self._catalogues and now - self._catalogue_at < self.CATALOGUE_TTL:
@@ -643,24 +715,12 @@ class RouteResolver:
         option = next((o for o in self.options() if o.provider == provider), None)
         if option is None or not option.base_url:
             return {"ok": False, "error": f"{provider} is not configured on this server", "models": []}
-        headers = {"Client-Agent": "Blackthorn:5.8:(https://blackthorn.onrender.com)"}
-        key = option.api_key or (AI_HORDE_ANON_KEY if option.anonymous and provider == "horde" else "")
-        if key:
-            headers["apikey" if provider == "horde" else "Authorization"] = (
-                key if provider == "horde" else f"Bearer {key}")
+        headers = {"Authorization": f"Bearer {option.api_key}"} if option.api_key else {}
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=30.0)) as client:
-                if provider == "horde":
-                    resp = await client.get(f"{AI_HORDE_API_URL}/api/v2/status/models",
-                                            params={"type": "text"}, headers=headers)
-                    data = resp.json() if resp.status_code == 200 else []
-                    models = [{"id": str(m.get("name") or "").strip(), "label": str(m.get("name") or "").strip().split("/")[-1],
-                               "count": int(m.get("count") or 0), "queued": float(m.get("queued") or 0),
-                               "performance": m.get("performance")} for m in data if m.get("name")]
-                else:
-                    resp = await client.get(f"{option.base_url}/v1/models", headers=headers)
-                    data = resp.json().get("data", []) if resp.status_code == 200 else []
-                    models = [{"id": str(m.get("id") or "")} for m in data if m.get("id")]
+                resp = await client.get(f"{option.base_url}/v1/models", headers=headers)
+                data = resp.json().get("data", []) if resp.status_code == 200 else []
+                models = [{"id": str(m.get("id") or "")} for m in data if m.get("id")]
                 result = {"ok": resp.status_code == 200, "status": resp.status_code,
                           "models": models, "checked_at": int(time.time()),
                           "error": None if resp.status_code == 200 else f"HTTP {resp.status_code}"}
@@ -679,16 +739,13 @@ class RouteResolver:
                 continue
             known = {o.model for o in model_options(self._default_model) if o.provider == provider}
             for m in result.get("models") or []:
-                # The Horde catalogue carries ids with stray whitespace (" koboldcpp/…"); the model
-                # id sent upstream must be the trimmed one, and one model must not appear twice.
+                # The id sent upstream must be the trimmed one, and a model must not appear twice.
                 mid = str(m.get("id") or "").strip()
                 if not mid or mid in known:
                     continue
                 known.add(mid)
-                if provider == "horde" and not UNCENSORED_RE.search(mid):
-                    continue
-                out.append(replace(base, key=f"{provider}/{mid}", model=mid, label=f"{m.get('label') or mid} ({PROVIDER_LABELS.get(provider, provider)})",
-                                   detail=base.detail + (f" · {m.get('count')} worker(s), queue {int(m.get('queued') or 0)}" if provider == "horde" else "")))
+                out.append(replace(base, key=f"{provider}/{mid}", model=mid,
+                                   label=f"{m.get('label') or mid} ({PROVIDER_LABELS.get(provider, provider)})"))
         return out
 
     def describe_all(self, *, active: str = "") -> dict:
@@ -735,8 +792,7 @@ class RouteResolver:
                 # A real inference request keeps the GPU's idle clock from expiring mid-task.
                 await note(f"{option.label} inference")
             return Route(url=option.base_url,
-                         api_key=(option.api_key or (AI_HORDE_ANON_KEY if option.provider == "horde" else ""))
-                         if option.anonymous and not option.api_key else option.api_key,
+                         api_key=option.api_key,
                          model=option.model,
                          status="ONLINE", provider=option.provider, label=option.label, key=option.key,
                          api_keys=option.api_keys or ((option.api_key,) if option.api_key else ()),

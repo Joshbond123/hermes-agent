@@ -205,10 +205,18 @@ export type ServerEvent =
 export type InferwayKey = { id: string; label: string; source: 'settings' | 'environment' }
 export type InferwayKeys = { keys: InferwayKey[]; active: string; rotation: 'on-failure' }
 
-/** Abliterator and AI Horde: one row per provider, keys by public id only (never the key). */
+/** One GroqCloud API key as the server shows it: a public id, a masked label and its health. Never the key. */
+export type GroqKey = { id: string; label: string; source: 'settings' | 'environment'; state: 'in_use' | 'ready' | 'benched'; retry_in_s?: number }
+export type GroqKeys = {
+  keys: GroqKey[]; active: string; rotation: 'on-failure'; provider: string; model: string
+  reasoning_effort: 'low' | 'medium' | 'high'; reasoning_efforts: string[]
+}
+export type GroqKeyTest = { ok: boolean; latency_ms: number; model?: string; provider?: string; error?: string; code?: string; status?: number }
+
+/** Abliterator and APIsFreeLLM: one row per provider, keys by public id only (never the key). */
 export type ProviderKey = { id: string; label: string; source: 'settings' | 'environment' }
 export type ProviderInfo = {
-  id: 'abliterator' | 'horde' | 'freellm'; label: string; model: string; base_url: string
+  id: 'abliterator' | 'freellm'; label: string; model: string; base_url: string
   anonymous: boolean; available: boolean; reason: string; tools: boolean
   keys: ProviderKey[]; key_source: 'settings+environment' | 'settings' | 'environment' | 'none'
 }

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
-import type { InferwayKey, ProviderInfo, ProviderModels, ProviderTest } from '../types'
+import type { GroqKey, GroqKeys as GroqKeysInfo, InferwayKey, ProviderInfo, ProviderModels, ProviderTest } from '../types'
 import { Dialog } from './Dialog'
 import { SystemPromptDialog } from './SystemPrompt'
 
 const INFERWAY_KEY_MIN = 16
+const GROQ_KEY_MIN = 16
 
 /** Inferway API keys saved on the server. Keys are added one at a time, with no limit. */
 function InferwayKeys() {
@@ -81,13 +82,125 @@ function InferwayKeys() {
   )
 }
 
+/** GroqCloud keys for GPT-OSS 120B: added one at a time with no limit, each shown with its health. */
+function GroqKeys() {
+  const [info, setInfo] = useState<GroqKeysInfo | null>(null)
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [checks, setChecks] = useState<Record<string, string>>({})
+
+  const load = async () => {
+    const r = await api.groq.keys()
+    setInfo(r); setPhase('ready')
+  }
+  useEffect(() => {
+    load().catch((e) => { setError(e instanceof ApiError ? e.message : 'Could not load the GroqCloud keys.'); setPhase('error') })
+  }, [])
+
+  const add = async () => {
+    const key = value.trim()
+    setMessage(''); setError(null)
+    if (key.length < GROQ_KEY_MIN) { setError('Paste the whole key; it is longer than that.'); return }
+    setBusy(true)
+    try {
+      const r = await api.groq.add(key)
+      setValue('')
+      setMessage(r.added ? `Key saved (${r.total} saved here). Blackthorn moves to another key only when the one in use fails.` : 'That key is already saved.')
+      await load()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not add the key.')
+    } finally { setBusy(false) }
+  }
+  const remove = async (id: string) => {
+    setBusy(true); setMessage(''); setError(null)
+    try {
+      await api.groq.remove(id)
+      setMessage('Key removed.')
+      await load()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not remove the key.')
+    } finally { setBusy(false) }
+  }
+  const test = async (k: GroqKey) => {
+    setBusy(true); setError(null)
+    setChecks((c) => ({ ...c, [k.id]: 'Checking…' }))
+    try {
+      const r = await api.groq.test(k.id)
+      const text = r.ok
+        ? `Working: GroqCloud answered in ${(r.latency_ms / 1000).toFixed(1)} s.`
+        : `Not working: ${r.code === 'invalid_key' ? 'GroqCloud rejected this key.' : r.code === 'rate_limited' ? 'GroqCloud is rate-limiting this key right now.' : r.code === 'unreachable' ? 'GroqCloud did not answer.' : r.error || r.code || 'request failed'}`
+      setChecks((c) => ({ ...c, [k.id]: text }))
+      await load()
+    } catch (e) {
+      setChecks((c) => ({ ...c, [k.id]: e instanceof ApiError ? e.message : 'Could not check the key.' }))
+    } finally { setBusy(false) }
+  }
+  const setEffort = async (effort: string) => {
+    setBusy(true); setError(null)
+    try {
+      await api.groq.setReasoning(effort)
+      await load()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not save the reasoning setting.')
+    } finally { setBusy(false) }
+  }
+
+  const state = (k: GroqKey) => k.state === 'in_use' ? 'in use' : k.state === 'benched' ? `resting (retries in ${k.retry_in_s ?? 0} s)` : 'ready'
+
+  return (
+    <>
+      <p className="muted small">
+        Keys for GPT-OSS 120B on GroqCloud. Blackthorn keeps using one key and moves to the next only when a key is rejected,
+        rate-limited or out of quota; a failing key is rested and picked up again later. Add as many as you like: nothing here
+        increases GroqCloud's own limits for a key. Keys are stored on the server and are never shown or sent to the browser.
+      </p>
+      <ul className="key-list" data-testid="groq-key-list">
+        {(info?.keys ?? []).map((k) => (
+          <li key={k.id} className="key-row" data-testid="groq-key" data-source={k.source} data-state={k.state}>
+            <code className="key-label">{k.label}</code>
+            <span className="muted small">{k.source === 'settings' ? 'added here' : 'server environment'}</span>
+            <span className={k.state === 'benched' ? 'error-text small' : 'ok-text small'} data-testid="groq-key-state">{state(k)}</span>
+            <button type="button" className="btn small" disabled={busy} onClick={() => void test(k)} aria-label={`Check key ${k.label}`}>Check</button>
+            {k.source === 'settings' && (
+              <button type="button" className="btn small" disabled={busy} onClick={() => void remove(k.id)} aria-label={`Remove key ${k.label}`}>Remove</button>
+            )}
+            {checks[k.id] && <span className="muted small" data-testid="groq-key-check">{checks[k.id]}</span>}
+          </li>
+        ))}
+      </ul>
+      {phase === 'ready' && info && info.keys.length === 0 && <li className="muted small" data-testid="groq-key-empty">No GroqCloud keys yet.</li>}
+      <form className="key-add" onSubmit={(e) => { e.preventDefault(); void add() }}>
+        <label className="field">GroqCloud API key
+          <input type="password" autoComplete="off" spellCheck={false} value={value} data-testid="groq-key-input"
+            placeholder="gsk_…" disabled={busy || phase !== 'ready'}
+            onChange={(e) => { setValue(e.target.value); setMessage('') }} />
+        </label>
+        <button className="btn" type="submit" disabled={busy || phase !== 'ready' || value.trim().length < GROQ_KEY_MIN} data-testid="groq-key-add">
+          {busy ? 'Working…' : 'Add key'}
+        </button>
+      </form>
+      {info && (
+        <label className="field small">Reasoning effort before answering
+          <select value={info.reasoning_effort} disabled={busy} onChange={(e) => void setEffort(e.target.value)} data-testid="groq-reasoning">
+            {info.reasoning_efforts.map((e) => <option key={e} value={e}>{e}</option>)}
+          </select>
+        </label>
+      )}
+      {error && <p className="error-text small" role="alert" data-testid="groq-key-error">{error}</p>}
+      {message && <p className="ok-text small" role="status" data-testid="groq-key-status">{message}</p>}
+    </>
+  )
+}
+
 const PROVIDER_BLURB: Record<string, string> = {
   abliterator: 'Uncensored hosted models over an OpenAI-compatible API. Native tool calling; the agent keeps its computer and skills on this model.',
-  horde: 'Volunteer-run models through the Horde\'s OpenAI-compatible front. Requests are queued: the first word can take minutes, shown by the queue depth of the model.',
   freellm: 'APIsFreeLLM: a free hosted model over an OpenAI-compatible API, with no key, signup or payment. Native tool calling, so the agent keeps its computer and skills on this model. About one request per second and two in parallel per address.',
 }
 
-/** Abliterator and AI Horde: keys by id, a real connection test, and the live model catalogue. */
+/** Abliterator and APIsFreeLLM: keys by id, a real connection test, and the live model catalogue. */
 function Providers() {
   const [rows, setRows] = useState<ProviderInfo[]>([])
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -162,7 +275,7 @@ function Providers() {
           {p.id !== 'freellm' && (<form className="provider-add" onSubmit={(e) => { e.preventDefault(); if (!busy && (value[p.id] || '').trim().length >= 8) add(p.id) }}>
             <label className="field">{p.label} API key
               <input type="password" autoComplete="off" spellCheck={false} value={value[p.id] || ''} data-testid={`provider-${p.id}-key-input`}
-                placeholder={p.id === 'horde' ? '0000000000 (anonymous) or your Horde key' : 'sk-abl-v1-…'}
+                placeholder="sk-abl-v1-…"
                 disabled={!!busy} onChange={(e) => setValue({ ...value, [p.id]: e.target.value })} />
             </label>
             <button className="btn" type="submit" disabled={!!busy || (value[p.id] || '').trim().length < 8} data-testid={`provider-${p.id}-add`}>Save key</button>
@@ -248,7 +361,11 @@ export function SettingsDialog({
             <InferwayKeys />
           </section>
           <section className="settings-section">
-            <h3 className="settings-h">Abliterator, AI Horde &amp; APIsFreeLLM</h3>
+            <h3 className="settings-h">GroqCloud API keys · GPT-OSS 120B</h3>
+            <GroqKeys />
+          </section>
+          <section className="settings-section">
+            <h3 className="settings-h">Abliterator &amp; APIsFreeLLM</h3>
             <Providers />
           </section>
           <section className="settings-section">

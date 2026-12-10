@@ -17,6 +17,7 @@ Design notes
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -27,6 +28,8 @@ KIND = "bt.v1"
 STREAMING = "streaming"
 TERMINAL = ("stop", "length", "cancelled", "error", "interrupted")
 TODO_KEY = "bt_todo:"          # state_meta key prefix for a session's persisted task list
+
+log = logging.getLogger("blackthorn.store")
 
 SQLITE_SCHEMA: Tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS sessions (
@@ -39,11 +42,21 @@ SQLITE_SCHEMA: Tuple[str, ...] = (
         tool_calls TEXT, tool_name TEXT, timestamp REAL, token_count INTEGER, finish_reason TEXT, reasoning TEXT,
         active INTEGER DEFAULT 1, _compressed_summary INTEGER DEFAULT 0, message_uid TEXT,
         display_kind TEXT, display_metadata TEXT)""",
-    "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)",
     "CREATE TABLE IF NOT EXISTS state_meta (key TEXT, value TEXT)",
     """CREATE TABLE IF NOT EXISTS hermes_memories (
         id TEXT PRIMARY KEY, target TEXT, content TEXT, memory_type TEXT, importance REAL, user_id TEXT,
         session_id TEXT, profile TEXT, created_at REAL, updated_at REAL)""",
+)
+
+# Indexes the store's lookups depend on. They are verified on every start, on an existing database
+# as well as a new one: the column check below used to run for an older database, the index check
+# never did. Every streamed save updates one message by ``message_uid``; without that index each
+# save read the whole messages table, which on Cloudflare D1's free tier used 6.5 million row reads
+# in one day and locked the owner out with "Login storage unavailable".
+INDEX_SCHEMA: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_uid ON messages(message_uid)",
 )
 
 # Columns the store relies on; added with ALTER TABLE when an older database lacks them.
@@ -190,7 +203,7 @@ class ChatStore:
         if self._ready:
             return
         if self.backend == "sqlite":
-            await self.db.batch([(sql, ()) for sql in SQLITE_SCHEMA])
+            await self.db.batch([(sql, ()) for sql in (*SQLITE_SCHEMA, *INDEX_SCHEMA)])
         else:
             existing = await self.db.batch([("PRAGMA table_info(sessions)", ()), ("PRAGMA table_info(messages)", ())])
             have_sessions = {r["name"] for r in existing[0].rows}
@@ -209,6 +222,14 @@ class ChatStore:
                 except SqlError as exc:
                     if "duplicate column" not in str(exc).lower():
                         raise
+            for sql in INDEX_SCHEMA:
+                try:
+                    await self.db.query(sql)
+                except SqlError as exc:
+                    # Refused for now (seen: D1's daily read limit). The store stays usable for
+                    # what the database still accepts, and the index is retried on the next use.
+                    log.warning("index not created yet, will retry: %s", str(exc)[:200])
+                    return
         self._ready = True
 
     # ------------------------------------------------------------------ sessions

@@ -124,6 +124,13 @@ export const api = {
     add: (key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/inferway/keys', { method: 'POST', ...json({ key }) }),
     remove: (id: string) => request<{ ok: boolean; total: number }>(`/api/inferway/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
+  groq: {
+    keys: () => request<import('./types').GroqKeys>('/api/groq/keys'),
+    add: (key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/groq/keys', { method: 'POST', ...json({ key }) }),
+    remove: (id: string) => request<{ ok: boolean; total: number }>(`/api/groq/keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    test: (id: string) => request<import('./types').GroqKeyTest>(`/api/groq/keys/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+    setReasoning: (effort: string) => request<{ ok: boolean; reasoning_effort: string }>('/api/groq/reasoning', { method: 'PUT', ...json({ effort }) }),
+  },
   providers: {
     list: () => request<{ providers: import('./types').ProviderInfo[] }>('/api/providers').then((r) => r.providers),
     addKey: (provider: string, key: string) => request<{ ok: boolean; added: boolean; total: number }>('/api/providers/keys', { method: 'POST', ...json({ provider, key }) }),

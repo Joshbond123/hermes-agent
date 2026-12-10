@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,8 +20,10 @@ from pydantic import BaseModel, Field
 from . import prompts
 from .agent import AgentRun, Deps
 from .colab_accounts import ColabError
-from .route import (INFERWAY_KEYS_SETTING, INFERWAY_MODEL, PROVIDER_KEYS_SETTING, RouteError, RouteResolver,
-                    key_id as public_key_id, parse_key_list, set_stored_provider_keys)
+from .route import (GROQ_KEYS_SETTING, GROQ_MODEL, GROQ_MODEL_ID, GROQ_REASONING_EFFORTS, GROQ_REASONING_SETTING,
+                    INFERWAY_KEYS_SETTING, INFERWAY_MODEL, PROVIDER_KEYS_SETTING, RouteError, RouteResolver,
+                    groq_reasoning_effort, key_id as public_key_id, parse_key_list,
+                    set_groq_reasoning_effort, set_stored_provider_keys)
 from .runs import Run, RunManager
 from .store import ChatStore, NotFound
 from .tools import TaskBoard, ToolError, ToolRegistry
@@ -220,7 +223,7 @@ async def list_models(request: Request):
             active = ""
     await s.resolver.refresh_inferway_keys()      # a key added in Settings shows in the picker at once
     # The extra providers publish their catalogues themselves; refresh them off the request path
-    # so the picker lists what they serve right now (Abliterator models, live Horde workers).
+    # so the picker lists what they serve right now.
     for provider in PROVIDERS:
         try:
             loop = asyncio.get_running_loop()
@@ -511,9 +514,8 @@ async def put_prompt(body: PromptBody, request: Request):
 
 # --------------------------------------------------------------------------- Inferway API keys
 INFERWAY_KEY_MIN_LEN = 16
-PROVIDERS = ("abliterator", "horde", "freellm")
+PROVIDERS = ("abliterator", "freellm")
 _PROVIDER_ENV = {"abliterator": ("ABLITERATOR_API_KEYS", "ABLITERATOR_API_KEY"),
-                 "horde": ("AI_HORDE_API_KEYS", "AI_HORDE_API_KEY"),
                  # APIsFreeLLM needs no key; an optional one would still be honoured.
                  "freellm": ("FREELLM_API_KEYS", "FREELLM_API_KEY")}
 
@@ -595,9 +597,130 @@ async def remove_inferway_key(ident: str, request: Request):
     return {"ok": True, "total": len(remaining)}
 
 
-# --------------------------------------------------------------------------- Abliterator and AI Horde
+# --------------------------------------------------------------------------- GroqCloud API keys
+GROQ_KEY_MIN_LEN = 16
+_GROQ_KEY_IN_TEXT = re.compile(r"gsk_[A-Za-z0-9_\-]+")
+
+
+class GroqKeyBody(BaseModel):
+    key: str = Field(min_length=GROQ_KEY_MIN_LEN, max_length=512)
+
+
+class GroqReasoningBody(BaseModel):
+    effort: str = Field(pattern="^(low|medium|high)$")
+
+
+def _groq_key_rows(s: Any, stored: Tuple[str, ...]) -> List[Dict[str, Any]]:
+    """The Groq keys by public id and masked label, each with its health. Never the key itself."""
+    health = {row["id"]: row for row in s.resolver.groq_ring().states()}
+    rows: List[Dict[str, Any]] = []
+    for key in s.resolver.groq_keys():
+        row: Dict[str, Any] = {"id": public_key_id(key), "label": _key_label(key),
+                               "source": "settings" if key in stored else "environment"}
+        row.update(health.get(row["id"], {"state": "ready"}))
+        rows.append(row)
+    return rows
+
+
+@router.get("/api/groq/keys")
+async def list_groq_keys(request: Request):
+    """The GroqCloud keys in use, by public id only, with the health of each one."""
+    s = svc(request)
+    await s.resolver.refresh_inferway_keys(force=True)
+    stored = s.resolver._stored_groq
+    return {"keys": _groq_key_rows(s, stored), "active": s.resolver.active_key_id(GROQ_MODEL),
+            "rotation": "on-failure", "provider": "GroqCloud", "model": GROQ_MODEL_ID,
+            "reasoning_effort": groq_reasoning_effort(), "reasoning_efforts": list(GROQ_REASONING_EFFORTS)}
+
+
+async def _write_groq_setting(s: Any, name: str, value: str) -> None:
+    try:
+        await s.store.set_setting(name, value)
+    except Exception:
+        raise _err(502, "storage_unavailable", "Could not save the setting (storage unavailable).")
+
+
+def _validate_key(key: str) -> None:
+    if any(ch.isspace() for ch in key) or "," in key or ";" in key:
+        raise _err(400, "invalid_key", "An API key is a single token: paste one key, without spaces.")
+
+
+@router.post("/api/groq/keys")
+async def add_groq_key(body: GroqKeyBody, request: Request):
+    """Add one GroqCloud key. There is no limit: every key is one more fallback for the model."""
+    s = svc(request)
+    key = body.key.strip()
+    _validate_key(key)
+    stored = list(parse_key_list(await _read_setting(s, GROQ_KEYS_SETTING)))
+    added = key not in stored
+    if added:
+        stored.insert(0, key)                      # newest first
+        await _write_groq_setting(s, GROQ_KEYS_SETTING, json.dumps(stored))
+    s.resolver.set_groq_keys(tuple(stored))
+    return {"ok": True, "added": added, "id": public_key_id(key), "label": _key_label(key), "total": len(stored)}
+
+
+@router.delete("/api/groq/keys/{ident}")
+async def remove_groq_key(ident: str, request: Request):
+    """Remove one key added in Settings (by its public id). Environment keys are managed on the host."""
+    s = svc(request)
+    stored = list(parse_key_list(await _read_setting(s, GROQ_KEYS_SETTING)))
+    remaining = [k for k in stored if public_key_id(k) != ident]
+    if len(remaining) == len(stored):
+        raise _err(404, "unknown_key", "That key is not in the saved list.")
+    await _write_groq_setting(s, GROQ_KEYS_SETTING, json.dumps(remaining))
+    s.resolver.set_groq_keys(tuple(remaining))
+    return {"ok": True, "total": len(remaining)}
+
+
+@router.put("/api/groq/reasoning")
+async def set_groq_reasoning(body: GroqReasoningBody, request: Request):
+    """How much reasoning the Groq model does before it answers: low, medium or high."""
+    s = svc(request)
+    await _write_groq_setting(s, GROQ_REASONING_SETTING, body.effort)
+    set_groq_reasoning_effort(body.effort)
+    return {"ok": True, "reasoning_effort": groq_reasoning_effort()}
+
+
+@router.post("/api/groq/keys/{ident}/test")
+async def test_groq_key(ident: str, request: Request):
+    """Check one key against GroqCloud with a real, tiny completion.
+
+    Listing models proves nothing about a key; only a completion does. The key is sent to Groq and
+    nowhere else, and the answer never carries it: Groq's own refusal text can quote part of a key,
+    so only a classification of the outcome is returned for an authentication failure.
+    """
+    s = svc(request)
+    key = next((k for k in s.resolver.groq_keys() if public_key_id(k) == ident), None)
+    if key is None:
+        raise _err(404, "unknown_key", "That key is not in the list.")
+    option = s.resolver.find(GROQ_MODEL)
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(
+                f"{option.base_url}/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                json={"model": option.model, "messages": [{"role": "user", "content": "Reply with the word ok."}],
+                      "max_completion_tokens": 64, "reasoning_effort": "low", "reasoning_format": "parsed",
+                      "stream": False})
+    except httpx.HTTPError:
+        return {"ok": False, "code": "unreachable", "error": "GroqCloud did not answer.",
+                "latency_ms": int((time.monotonic() - started) * 1000), "model": option.model}
+    latency = int((time.monotonic() - started) * 1000)
+    if resp.status_code == 200:
+        return {"ok": True, "latency_ms": latency, "model": option.model, "provider": "GroqCloud"}
+    code = {401: "invalid_key", 403: "key_forbidden", 429: "rate_limited"}.get(resp.status_code,
+                                                                              f"http_{resp.status_code}")
+    detail = ""
+    if resp.status_code not in (401, 403):
+        detail = _GROQ_KEY_IN_TEXT.sub("gsk_…", resp.text)[:160]
+    return {"ok": False, "code": code, "status": resp.status_code, "error": detail,
+            "latency_ms": latency, "model": option.model}
+
+
+# --------------------------------------------------------------------------- Abliterator and APIsFreeLLM
 class ProviderKeyBody(BaseModel):
-    provider: str = Field(pattern="^(abliterator|horde)$")
+    provider: str = Field(pattern="^(abliterator|freellm)$")
     key: str = Field(min_length=8, max_length=512)
 
 
@@ -654,7 +777,7 @@ def _provider_rows(s: Any, mapping: Dict[str, List[str]]) -> List[Dict[str, Any]
 
 @router.get("/api/providers")
 async def list_providers(request: Request):
-    """Abliterator and AI Horde: configured state, keys by public id only, never the keys."""
+    """Abliterator and APIsFreeLLM: configured state, keys by public id only, never the keys."""
     s = svc(request)
     await s.resolver.refresh_inferway_keys()
     return {"providers": _provider_rows(s, await _provider_key_map(s))}
@@ -707,8 +830,7 @@ async def provider_test(provider: str, request: Request):
     """Prove the key works with a real 16-token completion.
 
     A model list is public on these providers (Abliterator answers it for a wrong key too), so
-    listing models proves nothing about the key. Only a completion does. The Horde front can hold
-    a request for minutes while it waits for a volunteer worker; that is reported, not hidden.
+    listing models proves nothing about the key. Only a completion does.
     """
     if provider not in PROVIDERS:
         raise _err(404, "unknown_provider", "Unknown provider.")
@@ -717,9 +839,8 @@ async def provider_test(provider: str, request: Request):
     option = next((o for o in s.resolver.options() if o.provider == provider), None)
     if option is None or not option.base_url:
         raise _err(409, "not_configured", f"{provider} has no endpoint configured on this server.")
-    # The Horde's anonymous key is that service's convention; a keyless endpoint (APIsFreeLLM) is
-    # called with no Authorization header at all.
-    key = option.api_key or ("0000000000" if option.anonymous and provider == "horde" else "")
+    # A keyless endpoint (APIsFreeLLM) is called with no Authorization header at all.
+    key = option.api_key or ""
     if not key and not option.anonymous:
         raise _err(409, "no_key", f"Add a {option.label} key in Settings before testing it.")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
