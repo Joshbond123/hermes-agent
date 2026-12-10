@@ -21,7 +21,7 @@ from .config import Settings, get_settings
 from .llm import new_http_client
 from .route import RouteResolver
 from .runs import RunManager
-from .sql import D1Executor, SqliteExecutor
+from .sql import D1Executor, PostgresExecutor, SqliteExecutor
 from .store import ChatStore
 from .tools import default_registry
 from .tools.web import TavilyKeys
@@ -52,6 +52,8 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         if backend == "d1":
             executor = D1Executor(os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""), os.environ.get("CLOUDFLARE_D1_DATABASE_ID", ""),
                                   os.environ.get("CLOUDFLARE_API_TOKEN", ""))
+        elif backend == "postgres":
+            executor = PostgresExecutor(settings.database_url)
         else:
             executor = SqliteExecutor(settings.sqlite_path)
     store = ChatStore(executor, source=settings.session_source, backend=backend)

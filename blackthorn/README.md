@@ -9,7 +9,7 @@ browser ──SSE──▶ blackthorn.app (Render) ──OpenAI-compatible strea
                   │    ▲
                   │    └── tools: web_search (Tavily) · run_command · read/write/list files · fetch_url · computer_info · skills · lab
                   │
-                  ├── Cloudflare D1: sessions, messages, memories, settings, Codespaces usage intervals
+                  ├── storage: sessions, messages, memories, settings, run state (PostgreSQL on hostless.cloud, or Cloudflare D1)
                   └── command channel (outbound long-poll) ──▶ agent inside the codespace ──▶ /workspace on its persistent disk
 ```
 
@@ -29,7 +29,7 @@ is no overlay, no download-and-extract step, and no credential in the repository
 | `blackthorn/agent.py` | the agent loop (native tool calls, bounded, cancellable, never stores reasoning) |
 | `blackthorn/tools/` | tool registry: JSON-schema validation, timeouts, output budgets, redaction, permissions |
 | `blackthorn/llm.py`, `route.py` | streaming client; the route is NVIDIA's base URL + API key + model id (environment only) |
-| `blackthorn/store.py`, `sql.py` | history on the real `sessions`/`messages` tables (D1 in prod, SQLite in tests) |
+| `blackthorn/store.py`, `sql.py`, `migrate.py` | history on the real `sessions`/`messages` tables (PostgreSQL or D1 in production, SQLite in tests) |
 | `blackthorn/runs.py` | detached, resumable runs (refresh / reconnect never loses or duplicates events) |
 | `blackthorn/codespaces.py` | GitHub Codespaces API (create/start/stop/find/duplicates) + the measured usage ledger |
 | `blackthorn/codespace_channel.py` | the job channel: long-poll queue, presence, registration tokens, one re-queue on a restart |
@@ -64,7 +64,9 @@ in `blackthorn/computer_assets/privacy/README.md`.
 ## Deployment contract (Render)
 
 Render builds `main` from GitHub automatically. Required environment variables (Render → Environment):
-`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`, `NVIDIA_API_KEY`,
+storage — `BLACKTHORN_STORE=postgres` with `BLACKTHORN_DATABASE_URL` (see *Storage* below), **or**
+`BLACKTHORN_STORE=d1` with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`;
+`NVIDIA_API_KEY`,
 `COMPUTER_DRIVE_GITHUB_PAT` (a Codespaces-capable fine-grained PAT for the computer repository), `HERMES_HOME`;
 optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_REPO`, `CODESPACE_MACHINE`,
 `CODESPACE_IDLE_STOP_SECONDS` (default 300), `CODESPACE_POWER_INTERVAL_SECONDS` (default 30),
@@ -73,8 +75,44 @@ optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_RE
 * **Start command:** `HERMES_HOME=/opt/render/project/src/.hermes_home HERMES_DISABLE_LAZY_INSTALLS=1 python3 blackthorn_start.py`
 * **Build command (recommended):**
   `export HERMES_HOME=/opt/render/project/src/.hermes_home && rm -rf tests website apps/desktop evals && python3 -m hermes_cli.main pm repair`
+  With PostgreSQL storage, append `&& python3 -m hermes_cli.main pm install --extra postgres`: the database driver is an
+  opt-in dependency of this repository (`postgres` extra), so the build installs it explicitly. Without it the service
+  starts, and every storage request answers 503 `storage` with `PostgreSQL storage needs the asyncpg package` in the log.
   It must **not** fetch anything from D1 or extract an archive over the checkout. (Before this repo was fixed, the build command
   downloaded a tarball from D1 and extracted it over the Git checkout, so the served UI/backend came from D1, not from Git.)
+
+### Storage
+
+`BLACKTHORN_STORE` selects where conversations, settings, stored keys and the owner's password hash live:
+
+| Value | Where | Configuration |
+| --- | --- | --- |
+| `postgres` | PostgreSQL — the managed database on hostless.cloud | `BLACKTHORN_DATABASE_URL`, the connection string from the database's *Connection Information* card |
+| `d1` | Cloudflare D1 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID` |
+| `sqlite` | a local file (development) | `BLACKTHORN_SQLITE_PATH` |
+
+Without `BLACKTHORN_STORE` the store is chosen from the environment: a `BLACKTHORN_DATABASE_URL` selects PostgreSQL, the
+three `CLOUDFLARE_*` variables select D1, otherwise SQLite. All three run the same statements.
+
+The PostgreSQL connection always verifies the server's certificate and host name (the `sslmode=require` of hosted
+connection strings encrypts but does not verify), keeps a small pool, and works through the provider's PgBouncer in
+transaction-pooling mode. The database is contacted on first use, not at startup, so an unreachable database is retried
+on the next request instead of stopping the process.
+
+**Moving from D1.** Export the database (a consistent snapshot, independent of D1's daily read limit) and migrate:
+
+```
+curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database/$CLOUDFLARE_D1_DATABASE_ID/export" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" -d '{"output_format":"file"}'
+# download the signed_url, then:
+python -m blackthorn.migrate --from-dump d1_export.sql --dry-run
+python -m blackthorn.migrate --from-dump d1_export.sql --to "$BLACKTHORN_DATABASE_URL"
+```
+
+The command copies `sessions`, `messages`, `state_meta` and `hermes_memories`, keeps message ids, moves the id sequence past
+them, reads every migrated row back and fails if any differs. It can be repeated on a later export. Other tables in the
+same D1 database belong to other components and are left untouched. The export holds conversations and credentials: keep
+it private and delete it afterwards.
 
 ### Proving which version is live
 
@@ -138,12 +176,12 @@ grows a download/extract step, the UI build is not content-hashed or loads anyth
 without rebuilding `blackthorn/static`.
 
 ## Security notes
-* The app requires an owner password on production D1. Configure `BLACKTHORN_AUTH_PASSWORD_HASH` (PBKDF2 format
+* The app requires an owner password on a production store (D1 or PostgreSQL). Configure `BLACKTHORN_AUTH_PASSWORD_HASH` (PBKDF2 format
   from `blackthorn.auth.hash_password`) and a random `BLACKTHORN_AUTH_SIGNING_KEY` (32+ characters) as Render
   environment variables **before** deploying this version; without them, the API fails closed with 503.
   The login sets an HttpOnly, Secure, SameSite=Strict cookie and refreshes it for active users. Settings can
   change the password; that invalidates older sessions across workers. Keep the site behind Cloudflare Access
-  as additional protection. Neither the password nor the signing key belongs in Git or D1 in plaintext.
+  as additional protection. Neither the password nor the signing key belongs in Git, D1 or the database in plaintext.
 * No model credential is ever sent to the browser; `/api/health` reports only the provider, model id and whether a key is configured.
 * The codespace agent authenticates with a session token it generates and keeps on the codespace disk. The app accepts
   that token only from a container that proves ownership with the `GITHUB_TOKEN` GitHub injects into it.

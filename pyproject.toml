@@ -303,6 +303,10 @@ voice = [
   "sounddevice==0.5.5",
   "numpy==2.4.3",
 ]
+# PostgreSQL storage for Blackthorn (BLACKTHORN_STORE=postgres: the managed database on
+# hostless.cloud). An opt-in extra like any other backend: a deployment that uses it installs
+# it explicitly (`hermes pm install --extra postgres`); everything else never downloads it.
+postgres = ["asyncpg==0.31.0"]
 # Wake engines are optional. Bundles include the engines supported by their
 # target. PM installs the selected engine on first use for source installs.
 wake = [

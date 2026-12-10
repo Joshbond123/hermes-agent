@@ -1,4 +1,4 @@
-"""Runtime settings. Every secret comes from the environment (Render) or from D1 — never from source."""
+"""Runtime settings. Every secret comes from the environment (Render) or from the store — never from source."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ class Settings:
     # ---- storage -------------------------------------------------------------------------
     store: str = field(default_factory=lambda: os.environ.get("BLACKTHORN_STORE", "").strip().lower())
     sqlite_path: str = field(default_factory=lambda: os.environ.get("BLACKTHORN_SQLITE_PATH", "blackthorn-dev.sqlite3"))
+    # PostgreSQL connection string (BLACKTHORN_STORE=postgres): the managed database on hostless.cloud.
+    database_url: str = field(default_factory=lambda: os.environ.get("BLACKTHORN_DATABASE_URL", "").strip())
     session_source: str = "blackthorn-studio"  # value of sessions.source for chats created here
 
     # ---- model context budget (the agent's planning budget; Nemotron itself allows far more) ----
@@ -83,8 +85,11 @@ class Settings:
     max_active_runs: int = 4
 
     def resolved_store(self) -> str:
-        if self.store in ("d1", "sqlite"):
+        """``d1``, ``postgres`` or ``sqlite``: the explicit setting, else what the environment configures."""
+        if self.store in ("d1", "sqlite", "postgres"):
             return self.store
+        if self.database_url:
+            return "postgres"
         has_d1 = all(os.environ.get(k) for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID"))
         return "d1" if has_d1 else "sqlite"
 

@@ -1,4 +1,4 @@
-"""Single-owner web login. Hashes and signing keys live outside Git; D1 stores reset hashes.
+"""Single-owner web login. Hashes and signing keys live outside Git; the store keeps reset hashes.
 
 Tokens are HttpOnly, same-site, and signed. Password resets revoke previous cookies
 across all workers. This gate protects the API, not the public source of the SPA.
@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 COOKIE = "bt_owner"
 HASH_KEY = "blackthorn_owner_password_hash"
 MAX_AGE = 365 * 86400
-# Fixed salt so bootstrap tokens stay stable across workers when no D1/env hash is set.
+# Fixed salt so bootstrap tokens stay stable across workers when no store/env hash is set.
 _BOOTSTRAP_SALT = bytes.fromhex("626c61636b74686f726e2d626f6f7473747261702d7631")  # "blackthorn-bootstrap-v1"
 router = APIRouter()
 
@@ -55,7 +55,13 @@ def active() -> bool:
 
 
 def required(request: Request) -> bool:
-    return request.app.state.settings.resolved_store() == "d1" or os.environ.get("BLACKTHORN_AUTH_REQUIRED") == "1"
+    """A login whose password hash lives in a durable store must fail closed when that store is down.
+
+    Cloudflare D1 and PostgreSQL hold the owner's current hash; a fallback to the environment's
+    bootstrap password would revive one the owner has already changed. SQLite is a local file.
+    """
+    return (request.app.state.settings.resolved_store() in ("d1", "postgres")
+            or os.environ.get("BLACKTHORN_AUTH_REQUIRED") == "1")
 
 
 def _key() -> bytes:
@@ -66,13 +72,13 @@ def _key() -> bytes:
 
 
 async def _hash(request: Request) -> str:
-    # Prefer D1 override, then env hash, then a deterministic hash of the plain password.
+    # Prefer the store's hash, then env hash, then a deterministic hash of the plain password.
     try:
         from_store = await request.app.state.bt.store.get_setting(HASH_KEY)
         if from_store:
             return from_store
     except Exception:
-        # A reset hash may live only in D1. If D1 is unavailable, falling back
+        # A reset hash may live only in the store. If the store is unavailable, falling back
         # to the old bootstrap hash would re-enable a revoked owner password.
         if required(request):
             raise

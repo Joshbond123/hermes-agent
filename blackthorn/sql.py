@@ -1,9 +1,10 @@
-"""Tiny async SQL layer with two interchangeable executors.
+"""Tiny async SQL layer with three interchangeable executors.
 
-* ``D1Executor``   — Cloudflare D1 over its REST API (production).
-* ``SqliteExecutor`` — stdlib sqlite3 in a worker thread (tests / local development).
+* ``D1Executor``        — Cloudflare D1 over its REST API.
+* ``PostgresExecutor``  — PostgreSQL through asyncpg (the managed database on hostless.cloud).
+* ``SqliteExecutor``    — stdlib sqlite3 in a worker thread (tests / local development).
 
-Both speak the same dialect subset, so the store's SQL is written once.
+All speak the same dialect subset, so the store's SQL is written once.
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 import sqlite3
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -144,6 +147,181 @@ class SqliteExecutor:
     async def aclose(self) -> None:
         with self._lock:
             self._conn.close()
+
+
+def numbered(sql: str) -> str:
+    """The store's ``?`` placeholders as PostgreSQL's ``$1 .. $n``.
+
+    Placeholders inside string literals, quoted identifiers and comments are left alone: a question
+    mark that is data must never become a parameter.
+    """
+    out: List[str] = []
+    count = 0
+    i, length = 0, len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch == "'" or ch == '"':
+            j = i + 1
+            while j < length:
+                if sql[j] == ch:
+                    if j + 1 < length and sql[j + 1] == ch:  # a doubled quote is an escaped quote
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif sql.startswith("--", i):
+            j = sql.find("\n", i)
+            j = length if j < 0 else j
+            out.append(sql[i:j])
+            i = j
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            j = length - 2 if j < 0 else j
+            out.append(sql[i:j + 2])
+            i = j + 2
+        elif ch == "?":
+            count += 1
+            out.append(f"${count}")
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _tls_context(dsn: str) -> Optional[ssl.SSLContext]:
+    """TLS with the server's certificate and host name verified.
+
+    ``sslmode=require``, the default in hosted connection strings, encrypts but accepts any
+    certificate, so a machine on the network path could read the database password and every
+    stored conversation. Only an explicit ``sslmode=disable`` opts out of TLS.
+    """
+    mode = (parse_qs(urlsplit(dsn).query).get("sslmode") or [""])[-1].lower()
+    if mode in ("disable", "allow"):
+        return None
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    try:
+        import certifi  # the sealed runtime's own CA bundle; absent on some interpreters
+
+        context.load_verify_locations(cafile=certifi.where())
+    except Exception:  # noqa: BLE001 - the interpreter's default roots remain in use
+        pass
+    return context
+
+
+def _changes(status: str) -> int:
+    """Rows affected, from PostgreSQL's command tag (``UPDATE 3``, ``INSERT 0 1``)."""
+    try:
+        return max(0, int(status.rsplit(" ", 1)[-1]))
+    except (AttributeError, IndexError, ValueError):
+        return 0
+
+
+def _asyncpg() -> Any:
+    """asyncpg is an optional dependency: only the PostgreSQL backend needs it."""
+    try:
+        import asyncpg
+    except ImportError as exc:
+        raise SqlError("PostgreSQL storage needs the asyncpg package (install the postgres extra)") from exc
+    return asyncpg
+
+
+class PostgresExecutor:
+    """PostgreSQL through asyncpg, lazily pooled.
+
+    ``batch`` is one transaction, as on the other executors. The pool is created on first use rather
+    than in the constructor, so a database that is unreachable at startup is retried on the next
+    request instead of taking the process down. Only connection-level failures are retried (once,
+    on a fresh connection): a statement the server refused, or that timed out with its outcome
+    unknown, is reported and never re-sent. A connection lost inside a transaction has rolled that
+    transaction back. ``statement_cache_size=0`` keeps it working through PgBouncer in
+    transaction-pooling mode, where a named prepared statement does not survive the pooled server
+    connection.
+    """
+
+    _READS = ("SELECT", "WITH", "VALUES", "SHOW", "EXPLAIN")
+
+    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 4, timeout: float = 25.0,
+                 server_settings: Optional[Dict[str, str]] = None):
+        if not (dsn or "").strip():
+            raise SqlError("PostgreSQL is not configured (BLACKTHORN_DATABASE_URL)")
+        self._dsn = dsn.strip()
+        self._min_size = max(0, int(min_size))
+        self._max_size = max(self._min_size, int(max_size))
+        self._timeout = timeout
+        self._server_settings = dict(server_settings or {})  # session parameters sent at connect
+        self._ssl = _tls_context(self._dsn)
+        self._pool: Any = None
+        self._lock = asyncio.Lock()
+
+    async def _connect(self) -> Any:
+        async with self._lock:
+            if self._pool is None or self._pool.is_closing():
+                asyncpg = _asyncpg()
+                try:
+                    self._pool = await asyncpg.create_pool(
+                        dsn=self._dsn, ssl=self._ssl, min_size=self._min_size, max_size=self._max_size,
+                        timeout=self._timeout, command_timeout=self._timeout, statement_cache_size=0,
+                        server_settings=self._server_settings)
+                except Exception as exc:  # noqa: BLE001 - any failure to reach the database is a storage error
+                    raise SqlError(f"PostgreSQL connection failed: {str(exc).splitlines()[0][:200]}") from exc
+            return self._pool
+
+    async def _execute(self, conn: Any, sql: str, params: Sequence[Any]) -> Result:
+        text = numbered(sql)
+        args = list(params)
+        if text.lstrip()[:8].upper().startswith(self._READS):
+            rows = await conn.fetch(text, *args)
+            return Result(rows=[dict(row) for row in rows])
+        status = await conn.execute(text, *args)
+        return Result(changes=_changes(status))
+
+    async def _run(self, statements: Sequence[Statement], transactional: bool) -> List[Result]:
+        asyncpg = _asyncpg()
+        last: Optional[BaseException] = None
+        for attempt in range(2):
+            pool = conn = None
+            try:
+                pool = await self._connect()
+                conn = await pool.acquire()
+                if transactional:
+                    async with conn.transaction():
+                        return [await self._execute(conn, sql, params) for sql, params in statements]
+                return [await self._execute(conn, sql, params) for sql, params in statements]
+            except TimeoutError as exc:
+                # The server may or may not have applied it: never re-sent.
+                raise SqlError(f"PostgreSQL statement timed out: {str(exc)[:200]}") from exc
+            except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError) as exc:
+                # The connection failed. In this driver's hierarchy the connection errors are
+                # PostgresError subclasses too, so they are classified before everything else.
+                last = exc
+                if attempt == 1:
+                    break
+                await asyncio.sleep(0.2)
+            except Exception as exc:  # noqa: BLE001 - refused by the server, or a bad parameter
+                raise SqlError(str(exc).splitlines()[0][:300]) from exc
+            finally:
+                if conn is not None and pool is not None:
+                    try:
+                        await pool.release(conn)
+                    except Exception:  # noqa: BLE001 - a dead connection is simply dropped
+                        pass
+        raise SqlError(f"PostgreSQL connection failed: {str(last).splitlines()[0][:200] if last else 'unavailable'}")
+
+    async def query(self, sql: str, params: Sequence[Any] = ()) -> Result:
+        return (await self._run([(sql, params)], False))[0]
+
+    async def batch(self, statements: Sequence[Statement]) -> List[Result]:
+        if not statements:
+            return []
+        return await self._run(list(statements), True)
+
+    async def aclose(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            await pool.close()
 
 
 def dumps(obj: Any) -> str:
