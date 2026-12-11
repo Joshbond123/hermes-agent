@@ -152,3 +152,13 @@ async def test_a_successful_build_that_keeps_changing_output_is_not_a_stall(stac
     assert out.end["status"] == "stop"
     assert len([e for e in out.of("tool.end") if e["name"] == "run_command"]) == 4
     assert not any("same result came back" in n["text"].lower() for n in out.of("notice"))
+
+async def test_two_identical_failures_are_not_yet_a_stall(stack):
+    """The threshold counts occurrences exactly: a retried failure is not a loop."""
+    stack.backend.exec_code = 1
+    stack.backend.exec_output = COMPILE_ERROR
+    stack.backend.queue([sh("go build ./... | head -5", cid="a"), finish("tool_calls")],
+                        [sh("go build ./... | head -10", cid="b"), finish("tool_calls")],
+                        [*say("It fails."), finish("stop")])
+    out = await stack.stream({"message": "Build it."})
+    assert not any("same result came back" in n["text"].lower() for n in out.of("notice"))

@@ -1530,7 +1530,7 @@ class AgentRun:
         if not text:
             return
         key = f"{name}\x00{hashlib.sha1(text.encode('utf-8', 'replace')).hexdigest()}"
-        count = self._output_repeats.get(key, 1) + 1
+        count = self._output_repeats.get(key, 0) + 1
         self._output_repeats[key] = count
         # Strike on every multiple of the limit, so renaming the call again after the one strategy
         # round does not buy another full budget: the second strike is what writes the final answer.
