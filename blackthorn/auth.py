@@ -57,11 +57,12 @@ def active() -> bool:
 def required(request: Request) -> bool:
     """A login whose password hash lives in a durable store must fail closed when that store is down.
 
-    Cloudflare D1 and PostgreSQL hold the owner's current hash; a fallback to the environment's
-    bootstrap password would revive one the owner has already changed. SQLite is a local file.
+    Every hosted store (Cloudflare D1, Turso) holds the owner's current hash; a fallback to the
+    environment's bootstrap password would revive one the owner has already changed. SQLite is a
+    local file and does not.
     """
-    return (request.app.state.settings.resolved_store() in ("d1", "postgres")
-            or os.environ.get("BLACKTHORN_AUTH_REQUIRED") == "1")
+    store = request.app.state.settings.resolved_store()
+    return (store not in ("sqlite", "") or os.environ.get("BLACKTHORN_AUTH_REQUIRED") == "1")
 
 
 def _key() -> bytes:

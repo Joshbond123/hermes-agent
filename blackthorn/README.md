@@ -9,7 +9,7 @@ browser ──SSE──▶ blackthorn.app (Render) ──OpenAI-compatible strea
                   │    ▲
                   │    └── tools: web_search (Tavily) · run_command · read/write/list files · fetch_url · computer_info · skills · lab
                   │
-                  ├── storage: sessions, messages, memories, settings, run state (PostgreSQL on hostless.cloud, or Cloudflare D1)
+                  ├── storage: sessions, messages, memories, settings, run state (Turso, or Cloudflare D1)
                   └── command channel (outbound long-poll) ──▶ agent inside the codespace ──▶ /workspace on its persistent disk
 ```
 
@@ -29,7 +29,7 @@ is no overlay, no download-and-extract step, and no credential in the repository
 | `blackthorn/agent.py` | the agent loop (native tool calls, bounded, cancellable, never stores reasoning) |
 | `blackthorn/tools/` | tool registry: JSON-schema validation, timeouts, output budgets, redaction, permissions |
 | `blackthorn/llm.py`, `route.py` | streaming client; the route is NVIDIA's base URL + API key + model id (environment only) |
-| `blackthorn/store.py`, `sql.py`, `migrate.py` | history on the real `sessions`/`messages` tables (PostgreSQL or D1 in production, SQLite in tests) |
+| `blackthorn/store.py`, `sql.py`, `migrate.py` | history on the real `sessions`/`messages` tables (Turso or D1 in production, SQLite in tests) |
 | `blackthorn/runs.py` | detached, resumable runs (refresh / reconnect never loses or duplicates events) |
 | `blackthorn/codespaces.py` | GitHub Codespaces API (create/start/stop/find/duplicates) + the measured usage ledger |
 | `blackthorn/codespace_channel.py` | the job channel: long-poll queue, presence, registration tokens, one re-queue on a restart |
@@ -64,8 +64,9 @@ in `blackthorn/computer_assets/privacy/README.md`.
 ## Deployment contract (Render)
 
 Render builds `main` from GitHub automatically. Required environment variables (Render → Environment):
-storage — `BLACKTHORN_STORE=postgres` with `BLACKTHORN_DATABASE_URL` (see *Storage* below), **or**
-`BLACKTHORN_STORE=d1` with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`;
+storage — `BLACKTHORN_STORE=turso` with `BLACKTHORN_DATABASE_URL` and `BLACKTHORN_DATABASE_TOKEN` (see *Storage*
+below), **or** `BLACKTHORN_STORE=d1` with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_D1_DATABASE_ID`;
 `NVIDIA_API_KEY`,
 `COMPUTER_DRIVE_GITHUB_PAT` (a Codespaces-capable fine-grained PAT for the computer repository), `HERMES_HOME`;
 optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_REPO`, `CODESPACE_MACHINE`,
@@ -75,13 +76,8 @@ optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_RE
 * **Start command:** `HERMES_HOME=/opt/render/project/src/.hermes_home HERMES_DISABLE_LAZY_INSTALLS=1 python3 blackthorn_start.py`
 * **Build command (recommended):**
   `export HERMES_HOME=/opt/render/project/src/.hermes_home && rm -rf tests website apps/desktop evals && python3 -m hermes_cli.main pm repair`
-  With PostgreSQL storage, append
-  `&& HERMES_HOME=/opt/render/project/src/.hermes_home python3 -c "from pm.install import sync_venv; sync_venv(extras=['postgres'], explicit=True)"`.
-  The database driver is an opt-in dependency of this repository (`postgres` extra), so the build installs it explicitly,
-  through the same lockfile-resolved sync `pm repair` uses. (`hermes pm install --extra postgres` is the developer-machine
-  form; it also requires the optional tools ffmpeg, node, npm and ripgrep to be on `PATH`, which a build host without
-  them cannot satisfy.) Without the driver the service still starts, and every storage request answers 503 `storage`
-  with `PostgreSQL storage needs the asyncpg package` in the log.
+  Turso needs no extra dependency: the database is reached over HTTPS with the `httpx` the app already uses, so the
+  build command is `pm repair` alone.
   It must **not** fetch anything from D1 or extract an archive over the checkout. (Before this repo was fixed, the build command
   downloaded a tarball from D1 and extracted it over the Git checkout, so the served UI/backend came from D1, not from Git.)
 
@@ -91,17 +87,23 @@ optional `TAVILY_API_KEYS`, `BLACKTHORN_MODEL`, `NVIDIA_BASE_URL`, `CODESPACE_RE
 
 | Value | Where | Configuration |
 | --- | --- | --- |
-| `postgres` | PostgreSQL — the managed database on hostless.cloud | `BLACKTHORN_DATABASE_URL`, the connection string from the database's *Connection Information* card |
+| `turso` | Turso (libSQL) — the managed database | `BLACKTHORN_DATABASE_URL` (`libsql://…`, `turso://…` or `https://…`) and `BLACKTHORN_DATABASE_TOKEN` |
 | `d1` | Cloudflare D1 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID` |
 | `sqlite` | a local file (development) | `BLACKTHORN_SQLITE_PATH` |
 
-Without `BLACKTHORN_STORE` the store is chosen from the environment: a `BLACKTHORN_DATABASE_URL` selects PostgreSQL, the
-three `CLOUDFLARE_*` variables select D1, otherwise SQLite. All three run the same statements.
+Without `BLACKTHORN_STORE` the store is chosen from the environment: a `BLACKTHORN_DATABASE_URL` selects Turso, the
+three `CLOUDFLARE_*` variables select D1, otherwise SQLite. All three run the same SQLite statements.
 
-The PostgreSQL connection always verifies the server's certificate and host name (the `sslmode=require` of hosted
-connection strings encrypts but does not verify), keeps a small pool, and works through the provider's PgBouncer in
-transaction-pooling mode. The database is contacted on first use, not at startup, so an unreachable database is retried
-on the next request instead of stopping the process.
+Turso is reached over HTTPS only (a plain `http://` address is refused, so a token and every stored conversation
+always travel encrypted) and every call is one request that carries the statement and a `close`, so no connection is
+left open and any process may serve any request. A batch is a real transaction: `BEGIN` on one connection, then
+`COMMIT` or `ROLLBACK` on that same connection, and nothing is reported as committed unless the service says so. The
+database is contacted on first use, not at startup, so an unreachable database is retried on the next request instead
+of stopping the process.
+
+A float is never sent as a bound number: Turso reads one with a digit less than it was given (`1791246624.4936373`
+arrives as `1791246624.493637`), so every float is sent as the integer it is times `power(2.0, E)`, both of which
+travel exactly. The migration and `test_turso_store.py` check this value for value.
 
 **Moving from D1.** Export the database (a consistent snapshot, independent of D1's daily read limit) and migrate:
 
@@ -113,8 +115,9 @@ python -m blackthorn.migrate --from-dump d1_export.sql --dry-run
 python -m blackthorn.migrate --from-dump d1_export.sql --to "$BLACKTHORN_DATABASE_URL"
 ```
 
-The command copies `sessions`, `messages`, `state_meta` and `hermes_memories`, keeps message ids, moves the id sequence past
-them, reads every migrated row back and fails if any differs. It can be repeated on a later export. Other tables in the
+The command copies every table of the export (by primary key, inserting what is new and updating what changed), carries
+the export's indexes and `AUTOINCREMENT` counters, creates anything the store needs that the export lacks, reads every
+migrated row back and fails if any differs. It can be repeated on a later export. Other tables in the
 same D1 database belong to other components and are left untouched. The export holds conversations and credentials: keep
 it private and delete it afterwards.
 

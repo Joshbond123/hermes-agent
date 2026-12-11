@@ -1,40 +1,49 @@
-"""Move Blackthorn's data from Cloudflare D1 to PostgreSQL, and prove that every row arrived.
+"""Move the Cloudflare D1 database to Turso, and prove that every row arrived.
 
     python -m blackthorn.migrate --from-dump d1_export.sql --dry-run
-    python -m blackthorn.migrate --from-dump d1_export.sql --to "$BLACKTHORN_DATABASE_URL" [--schema NAME]
+    python -m blackthorn.migrate --from-dump d1_export.sql --to "$BLACKTHORN_DATABASE_URL" --token "$TOKEN"
 
 The source is a D1 export (``POST .../d1/database/<id>/export`` with ``output_format=file``): a
 consistent snapshot and, unlike the query API, not subject to the daily read limit. The export is
-plain SQLite, so it is loaded into a temporary SQLite database and read with the ordinary executor.
+plain SQLite, so it is loaded into a temporary SQLite file and read with the ordinary executor.
 
-Only the four tables Blackthorn's store uses are carried over: ``sessions``, ``messages``,
-``state_meta`` (settings and the owner's password hash) and ``hermes_memories``. Other tables in the
-same D1 database belong to other Hermes components and are left where they are. Rows are upserted, so
-the command can be run again on a later export; message ids are kept and the id sequence is moved past
-them, so a new message can never collide with a migrated one. Afterwards every migrated row is read
-back and compared with its source, and the command fails if any differs. Nothing from the data is
-printed: the report holds table names, column names and counts.
+Turso is SQLite as well, so the database moves as it is. Every table is created on Turso with the
+export's own definition, every column of every table is copied (not only those Blackthorn's store
+names), rows keep their ids, and the id counters of tables that use ``AUTOINCREMENT`` are carried
+over, so a new row can never reuse an id the old database had issued. Indexes, views and triggers
+are created from the export too. D1's internal bookkeeping table (``_cf_KV``) is not data and is
+left behind.
+
+Rows are upserted by primary key where a table has one; a table without one is replaced by the
+export's content. The command can therefore be run again on a later export. Afterwards every table
+is read back and compared with its source, row for row, and the command fails if any row is missing
+or differs. Nothing from the data is printed: the report holds table names, column names, counts
+and, for a row that differs, its key.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import json
 import os
 import sqlite3
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from .sql import PostgresExecutor, SqlError, SqliteExecutor
+from .sql import SqlError, SqliteExecutor, TursoExecutor
 from .store import ChatStore
 
-TABLES = ("sessions", "messages", "state_meta", "hermes_memories")
-KEY: Dict[str, str] = {"sessions": "id", "messages": "id", "state_meta": "key", "hermes_memories": "id"}
-UPSERT = ("sessions", "messages", "hermes_memories")  # tables with a primary key to upsert on
-FLOAT_TYPES = ("double precision", "real", "numeric")
-INT_TYPES = ("integer", "bigint", "smallint")
+# D1's own table for internal bookkeeping. It is not the user's data.
+LEFT_BEHIND = ("_cf_KV",)
+# One transaction carries at most this many statements, or this many characters of values, so that
+# a batch of long messages stays well inside what one request may hold.
+MAX_STATEMENTS = 300
+MAX_CHARACTERS = 3_000_000
 
 
 def load_dump(dump: Path, workdir: Path) -> Path:
@@ -50,117 +59,200 @@ def load_dump(dump: Path, workdir: Path) -> Path:
     return path
 
 
-async def _source_columns(source: SqliteExecutor, table: str) -> List[str]:
-    return [r["name"] for r in (await source.query(f"PRAGMA table_info({table})")).rows]
+def _q(name: str) -> str:
+    """An identifier quoted, as the store quotes nothing else: table and column names come from the export."""
+    return '"' + name.replace('"', '""') + '"'
 
 
-async def _target_columns(target: PostgresExecutor, table: str) -> Dict[str, str]:
-    rows = await target.query(
-        "SELECT column_name AS name, data_type AS kind FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name = ?", [table])
-    return {r["name"]: r["kind"] for r in rows.rows}
+async def objects(source: SqliteExecutor) -> List[Dict[str, Any]]:
+    """Everything the export defines, in the order it defines it."""
+    rows = (await source.query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid")).rows
+    return [row for row in rows if row["name"] not in LEFT_BEHIND and not row["name"].startswith("sqlite_")]
 
 
-def _convert(value: Any, kind: str) -> Any:
-    """A SQLite value as the type of its PostgreSQL column (the driver encodes strictly)."""
+async def columns(db: Any, table: str) -> List[Dict[str, Any]]:
+    return (await db.query(f"PRAGMA table_info({_q(table)})")).rows
+
+
+def _primary_key(cols: Sequence[Dict[str, Any]]) -> List[str]:
+    return [c["name"] for c in sorted((c for c in cols if c.get("pk")), key=lambda c: c["pk"])]
+
+
+async def _create_object(target: TursoExecutor, sql: str) -> bool:
+    """Run one ``CREATE`` from the export. Returns whether it created something new."""
+    try:
+        await target.query(sql)
+        return True
+    except SqlError as exc:
+        if "already exists" in str(exc).lower():
+            return False
+        raise
+
+
+async def _add_missing_columns(target: TursoExecutor, table: str, cols: Sequence[Dict[str, Any]]) -> List[str]:
+    """Columns of the export that a table created earlier on Turso does not have yet."""
+    have = {c["name"] for c in await columns(target, table)}
+    added: List[str] = []
+    for col in cols:
+        if col["name"] in have:
+            continue
+        kind = (col.get("type") or "").strip() or "TEXT"
+        default = col.get("dflt_value")
+        clause = f"{_q(col['name'])} {kind}" + (f" DEFAULT {default}" if default is not None else "")
+        await target.query(f"ALTER TABLE {_q(table)} ADD COLUMN {clause}")
+        added.append(col["name"])
+    return added
+
+
+def _chunks(statements: List[Any]) -> List[List[Any]]:
+    """Statements grouped into transactions of a bounded count and size."""
+    out: List[List[Any]] = []
+    current: List[Any] = []
+    size = 0
+    for statement in statements:
+        length = sum(len(str(value)) for value in statement[1]) + len(statement[0])
+        if current and (len(current) >= MAX_STATEMENTS or size + length > MAX_CHARACTERS):
+            out.append(current)
+            current, size = [], 0
+        current.append(statement)
+        size += length
+    if current:
+        out.append(current)
+    return out
+
+
+async def copy_table(source: SqliteExecutor, target: TursoExecutor, table: str) -> Dict[str, Any]:
+    """Copy one table. Returns what it did — counts and column names — never what the rows hold."""
+    cols = await columns(source, table)
+    names = [c["name"] for c in cols]
+    key = _primary_key(cols)
+    rows = (await source.query(f"SELECT {', '.join(_q(n) for n in names)} FROM {_q(table)}")).rows
+    marks = ", ".join("?" * len(names))
+    columns_sql = ", ".join(_q(n) for n in names)
+    statements: List[Any] = []
+    if key:
+        changes = ", ".join(f"{_q(n)} = excluded.{_q(n)}" for n in names if n not in key)
+        conflict = ", ".join(_q(n) for n in key)
+        if changes:
+            sql = (f"INSERT INTO {_q(table)} ({columns_sql}) VALUES ({marks}) "
+                   f"ON CONFLICT ({conflict}) DO UPDATE SET {changes}")
+        else:  # every column is part of the key: the row is already there
+            sql = f"INSERT INTO {_q(table)} ({columns_sql}) VALUES ({marks}) ON CONFLICT ({conflict}) DO NOTHING"
+        statements = [(sql, [row[n] for n in names]) for row in rows]
+    else:
+        # No key to upsert on: the table takes the export's content. The store replaces a setting
+        # the same way (delete, then insert).
+        await target.query(f"DELETE FROM {_q(table)}")
+        sql = f"INSERT INTO {_q(table)} ({columns_sql}) VALUES ({marks})"
+        statements = [(sql, [row[n] for n in names]) for row in rows]
+    for chunk in _chunks(statements):
+        await target.batch(chunk)
+    return {"table": table, "rows": len(rows), "columns": len(names), "key": key}
+
+
+def _canonical(value: Any) -> Any:
+    """A value with its SQLite type, so that ``1`` and ``'1'`` are never taken for the same value."""
     if value is None:
         return None
-    if kind in INT_TYPES:
-        return int(value)
-    if kind in FLOAT_TYPES:
-        return float(value)
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value if isinstance(value, str) else str(value)
+    if isinstance(value, bool):
+        return ["i", str(int(value))]
+    if isinstance(value, int):
+        return ["i", str(value)]
+    if isinstance(value, float):
+        return ["f", repr(value)]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return ["b", base64.b64encode(bytes(value)).decode("ascii")]
+    return ["t", str(value)]
 
 
-async def _read(source: SqliteExecutor, table: str, columns: Sequence[str]) -> List[Dict[str, Any]]:
-    return (await source.query(f"SELECT {', '.join(columns)} FROM {table}")).rows
+def _fingerprint(row: Dict[str, Any], names: Sequence[str]) -> str:
+    return json.dumps([_canonical(row[name]) for name in names], ensure_ascii=False)
 
 
-async def copy_table(source: SqliteExecutor, target: PostgresExecutor, table: str) -> Dict[str, Any]:
-    """Upsert one table. Returns what it did — counts and column names — never what the rows hold."""
-    source_cols = await _source_columns(source, table)
-    kinds = await _target_columns(target, table)
-    columns = [c for c in source_cols if c in kinds]
-    report: Dict[str, Any] = {"table": table, "columns": len(columns),
-                              "not_carried": [c for c in source_cols if c not in kinds]}
-    if not columns:
-        report["rows"] = 0
-        return report
-    rows = await _read(source, table, columns)
-    marks = ", ".join("?" * len(columns))
-    statements = []
-    if table in UPSERT:
-        key = KEY[table]
-        changes = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != key)
-        sql = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks}) ON CONFLICT ({key}) DO UPDATE SET {changes}"
-        statements = [(sql, [_convert(row[c], kinds[c]) for c in columns]) for row in rows]
-    else:
-        # state_meta has no unique constraint: the store itself replaces a key by delete + insert.
-        key = KEY[table]
-        for row in rows:
-            statements.append((f"DELETE FROM {table} WHERE {key} = ?", [_convert(row[key], kinds[key])]))
-            statements.append((f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",
-                               [_convert(row[c], kinds[c]) for c in columns]))
-    for start in range(0, len(statements), 500):  # a few hundred statements per transaction
-        await target.batch(statements[start:start + 500])
-    report["rows"] = len(rows)
-    return report
-
-
-async def fix_sequence(target: PostgresExecutor, table: str) -> None:
-    """Rows keep their ids, so new rows must take ids after the migrated ones."""
-    top = (await target.query(f"SELECT COALESCE(MAX(id), 0) AS top FROM {table}")).rows[0]["top"]
-    if top:
-        await target.query("SELECT setval(pg_get_serial_sequence(?, 'id'), ?)", [table, int(top)])
-
-
-async def verify(source: SqliteExecutor, target: PostgresExecutor, table: str) -> List[str]:
-    """Read every migrated row back. Returns a description of each difference, without values."""
-    kinds = await _target_columns(target, table)
-    columns = [c for c in await _source_columns(source, table) if c in kinds]
-    key = KEY[table]
-    wanted = {row[key]: row for row in await _read(source, table, columns)}
-    stored = {row[key]: row for row in await _read(target, table, columns)}
-    problems: List[str] = []
-    for ident, row in wanted.items():
-        other = stored.get(ident)
-        if other is None:
-            problems.append(f"{table}: a row is missing after the copy")
-            continue
-        problems += [f"{table}.{c}: a value differs after the copy"
-                     for c in columns if _convert(row[c], kinds[c]) != other[c]]
-    if len(problems) > 20:
-        problems = problems[:20] + [f"{table}: {len(problems) - 20} more differences"]
+async def verify(source: SqliteExecutor, target: TursoExecutor, table: str) -> List[str]:
+    """Read every row of the table back from Turso. Returns a description of each difference."""
+    names = [c["name"] for c in await columns(source, table)]
+    key = _primary_key(await columns(source, table))
+    select = f"SELECT {', '.join(_q(n) for n in names)} FROM {_q(table)}"
+    wanted = [row async for row in _rows(source, select)]
+    stored = [row async for row in _rows(target, select)]
+    if len(wanted) != len(stored):
+        return [f"{table}: the source holds {len(wanted)} rows and Turso holds {len(stored)}"]
+    missing = Counter(_fingerprint(row, names) for row in wanted)
+    extra = Counter(_fingerprint(row, names) for row in stored)
+    gone, foreign = missing - extra, extra - missing
+    if not gone and not foreign:
+        return []
+    problems = [f"{table}: {sum(gone.values())} row(s) of the source are missing or differ after the copy"]
+    if foreign:
+        problems.append(f"{table}: {sum(foreign.values())} row(s) on Turso are not in the source")
+    if key:  # name the rows, by key only, never by content
+        differing = {tuple(tuple(_canonical(row[name])) for name in key) for row in wanted
+                     if missing[_fingerprint(row, names)] > extra[_fingerprint(row, names)]}
+        shown = ", ".join("/".join(str(part[1]) for part in k) for k in sorted(differing)[:5])
+        problems.append(f"{table}: differing keys: {shown}")
     return problems
 
 
-async def migrate(source_path: Path, url: str, *, schema: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
-    """Copy the four tables and verify them. The report's ``problems`` lists every difference."""
-    target = PostgresExecutor(url, server_settings={"search_path": schema} if schema else None) if url else None
-    source = SqliteExecutor(str(source_path))
-    out: Dict[str, Any] = {"tables": [], "problems": [], "dry_run": dry_run}
+async def _rows(db: Any, select: str):
+    rows = (await db.query(select)).rows
+    for row in rows:
+        yield row
+
+
+async def carry_counters(source: SqliteExecutor, target: TursoExecutor) -> List[str]:
+    """The id counters of tables that use AUTOINCREMENT: a new row takes an id after every old one."""
+    carried: List[str] = []
     try:
-        for table in TABLES:
+        counters = (await source.query("SELECT name, seq FROM sqlite_sequence")).rows
+    except SqlError:  # no table in the export uses AUTOINCREMENT
+        return carried
+    for row in counters:
+        present = (await target.query("SELECT seq FROM sqlite_sequence WHERE name = ?", [row["name"]])).rows
+        if present:
+            await target.query("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", [int(row["seq"]), row["name"]])
+        else:
+            await target.query("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [row["name"], int(row["seq"])])
+        carried.append(row["name"])
+    return carried
+
+
+async def migrate(source_path: Path, url: str = "", token: str = "", *, dry_run: bool = False) -> Dict[str, Any]:
+    """Copy the database and verify it. The report's ``problems`` lists every difference."""
+    target = TursoExecutor(url, token) if url else None
+    source = SqliteExecutor(str(source_path))
+    out: Dict[str, Any] = {"tables": [], "others": [], "problems": [], "dry_run": dry_run}
+    try:
+        everything = await objects(source)
+        out["left_behind"] = [row["name"] for row in
+                              (await source.query("SELECT name FROM sqlite_master WHERE type = 'table'")).rows
+                              if row["name"] in LEFT_BEHIND]
+        for obj in (o for o in everything if o["type"] == "table"):
+            table = obj["name"]
+            cols = await columns(source, table)
+            count = (await source.query(f"SELECT count(*) AS n FROM {_q(table)}")).rows[0]["n"]
             if dry_run:
-                cols = await _source_columns(source, table)
-                kinds = await _target_columns(target, table) if target else {}
-                out["tables"].append({"table": table, "rows": len(await _read(source, table, cols)), "columns": len(cols),
-                                      "not_carried": [c for c in cols if kinds and c not in kinds],
-                                      "new_table": bool(target) and not kinds})
+                out["tables"].append({"table": table, "rows": count, "columns": len(cols), "key": _primary_key(cols)})
                 continue
-            if table == "sessions":  # the application's own schema code creates what is missing
-                await ChatStore(target, backend="postgres").ensure_schema()
+            created = await _create_object(target, obj["sql"])
+            added = await _add_missing_columns(target, table, cols)
             report = await copy_table(source, target, table)
+            report.update(created=created, added_columns=added)
             out["tables"].append(report)
+        for obj in (o for o in everything if o["type"] != "table"):
+            if dry_run:
+                out["others"].append({"kind": obj["type"], "name": obj["name"]})
+                continue
+            created = await _create_object(target, obj["sql"])
+            out["others"].append({"kind": obj["type"], "name": obj["name"], "created": created})
         if dry_run:
             return out
-        await fix_sequence(target, "messages")
-        for table in TABLES:
-            out["problems"] += await verify(source, target, table)
-        out["target_rows"] = {t["table"]: (await target.query(f"SELECT count(*) AS n FROM {t['table']}")).rows[0]["n"]
-                              for t in out["tables"]}
+        # The application's own checks come last: the columns and indexes its store relies on.
+        await ChatStore(target, backend="turso").ensure_schema()
+        out["counters"] = await carry_counters(source, target)
+        for entry in out["tables"]:
+            entry["target_rows"] = (await target.query(f"SELECT count(*) AS n FROM {_q(entry['table'])}")).rows[0]["n"]
+            out["problems"] += await verify(source, target, entry["table"])
         return out
     finally:
         if target is not None:
@@ -170,36 +262,46 @@ async def migrate(source_path: Path, url: str, *, schema: Optional[str] = None, 
 
 def _print_report(out: Dict[str, Any]) -> None:
     for table in out["tables"]:
-        line = f"{table['table']:16s} {table['rows']:6d} rows, {table['columns']} columns"
+        line = f"{table['table']:26s} {table['rows']:6d} rows, {table['columns']} columns"
         if not out["dry_run"]:
-            line += f"   target now holds {out['target_rows'][table['table']]}"
+            line += f"   Turso now holds {table['target_rows']}"
         print(line)
-        if table.get("new_table"):
-            print(f"{'':17s}(a new table on the target)")
-        if table.get("not_carried"):
-            print(f"{'':17s}columns of the source not carried over: {', '.join(table['not_carried'])}")
+        notes = []
+        if table.get("created"):
+            notes.append("table created from the export's definition")
+        if table.get("added_columns"):
+            notes.append(f"columns added: {', '.join(table['added_columns'])}")
+        if notes:
+            print(f"{'':27s}({' ; '.join(notes)})")
+    if out.get("others"):
+        print(f"{'':26s} plus {len(out['others'])} index(es), view(s) and trigger(s) from the export")
+    if out.get("counters"):
+        print(f"{'':26s}id counters carried over for: {', '.join(out['counters'])}")
+    if out.get("left_behind"):
+        print(f"{'':26s}not copied (D1's own bookkeeping, not data): {', '.join(out['left_behind'])}")
     if out["problems"]:
         print("\nDIFFERENCES AFTER THE COPY:", file=sys.stderr)
         for problem in out["problems"]:
             print("  " + problem, file=sys.stderr)
     elif not out["dry_run"]:
-        print("\nEvery migrated row was read back from PostgreSQL and equals its source.")
+        print("\nEvery row of every table was read back from Turso and equals its source.")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Move Blackthorn's data from a D1 export to PostgreSQL.")
+    parser = argparse.ArgumentParser(description="Move the Cloudflare D1 database to Turso.")
     parser.add_argument("--from-dump", required=True, type=Path, help="a D1 export (.sql), as its export endpoint produces")
-    parser.add_argument("--to", help="PostgreSQL connection string (default: BLACKTHORN_DATABASE_URL)")
-    parser.add_argument("--schema", help="a PostgreSQL schema other than the default")
+    parser.add_argument("--to", help="Turso database address (default: BLACKTHORN_DATABASE_URL)")
+    parser.add_argument("--token", help="Turso database access token (default: BLACKTHORN_DATABASE_TOKEN)")
     parser.add_argument("--dry-run", action="store_true", help="report what would be copied; write nothing")
     args = parser.parse_args(argv)
     url = args.to or os.environ.get("BLACKTHORN_DATABASE_URL", "")
+    token = args.token or os.environ.get("BLACKTHORN_DATABASE_TOKEN", "")
     if not url and not args.dry_run:
         parser.error("--to or BLACKTHORN_DATABASE_URL is required")
     with tempfile.TemporaryDirectory(prefix="blackthorn-migrate-") as work:
         try:
             path = load_dump(args.from_dump, Path(work))
-            out = asyncio.run(migrate(path, url, schema=args.schema, dry_run=args.dry_run))
+            out = asyncio.run(migrate(path, url, token, dry_run=args.dry_run))
         except (SqlError, sqlite3.Error, OSError) as exc:
             print(f"migration failed: {str(exc)[:300]}", file=sys.stderr)
             return 1

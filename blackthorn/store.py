@@ -1,8 +1,7 @@
 """Conversation storage on the real ``sessions`` / ``messages`` tables.
 
-Three interchangeable backends behind ``blackthorn.sql``: Cloudflare D1, PostgreSQL (the managed
-database on hostless.cloud) and local SQLite. Every statement below is written once, in the
-dialect subset all three accept.
+Three interchangeable backends behind ``blackthorn.sql``: Cloudflare D1, Turso Cloud (libSQL) and
+local SQLite. All three are SQLite, so every statement below is written once.
 
 Design notes
 ------------
@@ -23,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -70,18 +68,6 @@ REQUIRED_SESSION_COLS = {"title": "TEXT", "title_source": "TEXT", "last_activity
                          "pinned": "INTEGER DEFAULT 0", "archived": "INTEGER DEFAULT 0", "hidden": "INTEGER DEFAULT 0"}
 REQUIRED_MESSAGE_COLS = {"message_uid": "TEXT", "display_kind": "TEXT", "display_metadata": "TEXT",
                          "finish_reason": "TEXT", "token_count": "INTEGER"}
-
-
-def postgres_ddl(sqlite_sql: str) -> str:
-    """The same statement on PostgreSQL.
-
-    SQLite's ``INTEGER PRIMARY KEY AUTOINCREMENT`` is ``BIGSERIAL``. Its ``REAL`` is a 64-bit float,
-    whereas PostgreSQL's ``REAL`` is 32-bit and could not tell ``timestamp + 0.001`` from ``timestamp``
-    (message order and the answer placeholder depend on that distinction), so it becomes
-    ``DOUBLE PRECISION``. Everything else the schema uses is the same on both.
-    """
-    return re.sub(r"\bREAL\b", "DOUBLE PRECISION",
-                  sqlite_sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY"))
 
 
 class NotFound(LookupError):
@@ -214,8 +200,7 @@ class ChatStore:
         self.db = executor
         self.source = source
         self.backend = backend
-        # SQLite's LIKE ignores ASCII letter case; PostgreSQL's does not. Search keeps its behaviour.
-        self._like = "ILIKE" if backend == "postgres" else "LIKE"
+        self._like = "LIKE"  # SQLite's LIKE ignores ASCII letter case, on all three backends
         self._ready = False
         self._schema_lock = asyncio.Lock()
 
@@ -231,15 +216,16 @@ class ChatStore:
     async def _create_schema(self) -> None:
         if self.backend == "sqlite":
             await self.db.batch([(sql, ()) for sql in (*SQLITE_SCHEMA, *INDEX_SCHEMA)])
-        elif self.backend == "postgres":
-            await self._ensure_postgres_schema()
         else:
+            # D1 and Turso: SQLite behind an HTTP interface, possibly a database other components
+            # share. What exists is inspected first; only what is missing is created.
             existing = await self.db.batch([("PRAGMA table_info(sessions)", ()), ("PRAGMA table_info(messages)", ())])
             have_sessions = {r["name"] for r in existing[0].rows}
             have_messages = {r["name"] for r in existing[1].rows}
             stmts: List[Statement] = []
             if not have_sessions or not have_messages:
-                stmts.extend((sql, ()) for sql in SQLITE_SCHEMA[:3])
+                # D1 holds a hermes_memories table of its own already; a new Turso database has none.
+                stmts.extend((sql, ()) for sql in (SQLITE_SCHEMA if self.backend == "turso" else SQLITE_SCHEMA[:3]))
             else:
                 stmts.extend((f"ALTER TABLE sessions ADD COLUMN {c} {t}", ()) for c, t in REQUIRED_SESSION_COLS.items()
                              if c not in have_sessions)
@@ -261,44 +247,6 @@ class ChatStore:
                     return
         self._ready = True
 
-    async def _ensure_postgres_schema(self) -> None:
-        """Tables and indexes on PostgreSQL, on a new database and on one that predates a column."""
-        have: Dict[str, set] = {"sessions": set(), "messages": set()}
-        existing = await self.db.query(
-            "SELECT table_name AS tbl, column_name AS name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND table_name IN ('sessions', 'messages')")
-        for row in existing.rows:
-            have[row["tbl"]].add(row["name"])
-        for attempt in range(3):
-            try:
-                # IF NOT EXISTS adds what is missing. Two processes creating the same table at once is the
-                # one race it does not close; the table exists afterwards, so that attempt is repeated.
-                await self.db.batch([(postgres_ddl(sql), ()) for sql in SQLITE_SCHEMA])
-                break
-            except SqlError as exc:
-                if attempt == 2 or "pg_type_typname_nsp_index" not in str(exc):
-                    raise
-        for table, required in (("sessions", REQUIRED_SESSION_COLS), ("messages", REQUIRED_MESSAGE_COLS)):
-            for column, kind in required.items():
-                if have[table] and column not in have[table]:
-                    await self._add_column(table, column, postgres_ddl(kind))
-        for sql in INDEX_SCHEMA:
-            try:
-                await self.db.query(sql)
-            except SqlError as exc:
-                log.warning("index not created yet, will retry: %s", str(exc)[:200])
-                return
-        self._ready = True
-
-    async def _add_column(self, table: str, column: str, kind: str) -> None:
-        """One ALTER at a time, so a column another process just added must not stop the rest."""
-        try:
-            await self.db.query(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-        except SqlError as exc:
-            if "already exists" not in str(exc).lower():
-                raise
-
-    # ------------------------------------------------------------------ sessions
     async def list_sessions(self, *, archived: bool = False, q: str = "", limit: int = 100) -> List[Dict[str, Any]]:
         await self.ensure_schema()
         params: List[Any] = [self.source, 1 if archived else 0]

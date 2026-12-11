@@ -2,11 +2,11 @@
 """Blackthorn entrypoint for Render:  ``python3 blackthorn_start.py``
 
 * Git is the only source of the code that runs. There is no overlay, no download-and-extract step and no
-  credential in this file — secrets come from the Render environment (BLACKTHORN_DATABASE_URL or CLOUDFLARE_*,
-  NVIDIA_API_KEY, TAVILY_*) or from the store.
-* The build command's ``hermes_cli.main pm repair`` prepares a sealed dependency environment; with PostgreSQL storage
-  the build also syncs the ``postgres`` extra into it (``pm.install.sync_venv``) for the database driver. This script
-  activates it, then serves the lean Blackthorn app (``blackthorn.app``). The server is listening within seconds,
+  credential in this file — secrets come from the Render environment (BLACKTHORN_DATABASE_URL and
+  BLACKTHORN_DATABASE_TOKEN, or CLOUDFLARE_*, NVIDIA_API_KEY, TAVILY_*) or from the store.
+* The build command's ``hermes_cli.main pm repair`` prepares a sealed dependency environment. Turso storage needs no
+  driver beyond the ``httpx`` the app already uses, so nothing extra is installed for it. This script activates the
+  environment, then serves the lean Blackthorn app (``blackthorn.app``). The server is listening within seconds,
   so a cold start after the free instance sleeps is short.
 """
 

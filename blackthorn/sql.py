@@ -1,18 +1,19 @@
 """Tiny async SQL layer with three interchangeable executors.
 
-* ``D1Executor``        — Cloudflare D1 over its REST API.
-* ``PostgresExecutor``  — PostgreSQL through asyncpg (the managed database on hostless.cloud).
-* ``SqliteExecutor``    — stdlib sqlite3 in a worker thread (tests / local development).
+* ``D1Executor``     — Cloudflare D1 over its REST API.
+* ``TursoExecutor``  — Turso Cloud (libSQL) over its HTTP interface.
+* ``SqliteExecutor`` — stdlib sqlite3 in a worker thread (tests / local development).
 
-All speak the same dialect subset, so the store's SQL is written once.
+All three are SQLite, so the store's SQL is written once.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
-import ssl
+import math
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -107,6 +108,277 @@ class D1Executor:
             await self._client.aclose()
 
 
+def _turso_address(url: str) -> Tuple[str, str]:
+    """``(HTTPS base address, token written in the address)`` for a Turso database.
+
+    Turso prints its address as ``libsql://`` (newer databases as ``turso://``); the HTTP interface is the
+    same host over HTTPS. A token given inside the address (``?authToken=``) is accepted so the
+    connection string from Turso's own output works as it is. Plain ``http://`` is refused: the token
+    and every stored conversation would travel unencrypted.
+    """
+    parts = urlsplit(url.strip())
+    if parts.scheme.lower() not in ("https", "libsql", "turso"):
+        raise SqlError("The Turso address must start with libsql://, turso:// or https:// (BLACKTHORN_DATABASE_URL)")
+    host = parts.netloc
+    if not host or any(ch in host for ch in "/?#@"):
+        raise SqlError("The Turso address has no host name (BLACKTHORN_DATABASE_URL)")
+    token = (parse_qs(parts.query).get("authToken") or [""])[0]
+    return f"https://{host}{parts.path.rstrip('/')}", token
+
+
+def _arg(value: Any) -> Dict[str, Any]:
+    """One bound value in the interface's typed form."""
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):  # before int: SQLite has no boolean
+        return {"type": "integer", "value": "1" if value else "0"}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}  # as text: a 64-bit value must not pass through a float
+    if isinstance(value, float):
+        if value != value:
+            return {"type": "null"}  # not a number, which SQLite stores as NULL
+        if value in (float("inf"), float("-inf")):
+            raise SqlError("A number to store is not finite")
+        return {"type": "float", "value": value}  # a JSON number: the interface refuses text here
+    if isinstance(value, str):
+        return {"type": "text", "value": value}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(value)).decode("ascii")}
+    raise SqlError(f"A value of type {type(value).__name__} cannot be stored")
+
+
+def _value(cell: Dict[str, Any]) -> Any:
+    """One column value from a row, as the Python value SQLite would have returned."""
+    if not isinstance(cell, dict):
+        raise SqlError(f"Turso returned a value in a form that is not understood ({type(cell).__name__}); nothing was read")
+    kind = cell.get("type")
+    if kind == "null":
+        return None
+    if kind == "integer":
+        return int(cell["value"])
+    if kind == "float":
+        return float(cell["value"])
+    if kind == "text":
+        return cell["value"]
+    if kind == "blob":
+        # Turso sends base64 without the padding that a value whose length is not a multiple of
+        # three needs (one byte arrives as "AQ"), so the padding is put back before decoding.
+        text = cell.get("base64") or ""
+        return base64.b64decode(text + "=" * (-len(text) % 4))
+    raise SqlError(f"The database returned a value of an unknown type ({kind})")
+
+
+def _with_placeholders(sql: str, literal, params: Sequence[Any]) -> str:
+    """``sql`` with each ``?`` outside string literals, quoted names and comments replaced.
+
+    ``literal(value)`` returns the text to write in place of the placeholder for a parameter that
+    must not be bound, or ``None`` to keep the ``?`` for it. Parameters are consumed in order.
+    """
+    out: List[str] = []
+    index = 0
+    i, length = 0, len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch == "'" or ch == '"':
+            j = i + 1
+            while j < length:
+                if sql[j] == ch:
+                    if j + 1 < length and sql[j + 1] == ch:  # a doubled quote is an escaped quote
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif sql.startswith("--", i):
+            j = sql.find("\n", i)
+            j = length if j < 0 else j
+            out.append(sql[i:j])
+            i = j
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            j = length - 2 if j < 0 else j
+            out.append(sql[i:j + 2])
+            i = j + 2
+        elif ch == "?" and index < len(params):
+            text = literal(params[index])
+            out.append(text if text is not None else "?")
+            index += 1
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _sqlite_error(error: Dict[str, Any]) -> SqlError:
+    """A statement the database refused. Its text names the constraint or the table, never a value."""
+    message = str((error or {}).get("message") or "SQLite error")[:300]
+    code = (error or {}).get("code")
+    return SqlError(message if not code else f"{message} [{code}]")
+
+
+class TursoExecutor:
+    """Turso Cloud over its HTTP interface: the same SQLite statements as D1, sent as one request.
+
+    Every call is one HTTPS request that carries the statements and a ``close``, so no connection is
+    left open and any process may serve any request. ``batch`` is a real transaction: the statements
+    are sent after ``BEGIN`` on one connection, and the answer decides whether that connection is
+    told to ``COMMIT`` or ``ROLLBACK``. (Turso's own "batch" request is not atomic: a statement that
+    fails does not undo the ones before it, which was measured on the service.) If the process or
+    the connection goes missing in between, the server rolls the open transaction back when it closes
+    the idle connection.
+
+    Values travel with their type, so 64-bit integers and binary content arrive unchanged. A
+    statement the database refused is reported and never re-sent. A request is repeated only when
+    the server certainly did not act on it (no connection could be made, or it answered that it is
+    busy); a request that was sent and not answered is reported with its outcome unknown.
+    """
+
+    _CLOSE = {"type": "close"}
+
+    def __init__(self, url: str, token: str = "", *, timeout: float = 25.0,
+                 client: Optional[httpx.AsyncClient] = None):
+        self._url, embedded = _turso_address(url)
+        self._token = (token or "").strip() or embedded
+        if not self._token:
+            raise SqlError("Turso is not configured (BLACKTHORN_DATABASE_TOKEN)")
+        self._timeout = timeout
+        self._client = client
+        self._owns_client = client is None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout, connect=10.0),
+                limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=30.0),
+            )
+            self._owns_client = True
+        return self._client
+
+    def _detail(self, text: str) -> str:
+        """The service's own words, shortened, with the access token removed if it ever appears."""
+        return text.replace(self._token, "<token>")[:200] if self._token else text[:200]
+
+    async def _post(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        last: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                resp = await self._http().post(
+                    f"{self._url}/v2/pipeline", json=body,
+                    headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                last = exc  # no connection was made, so nothing reached the database
+            except httpx.TransportError as exc:
+                raise SqlError(f"Turso did not answer; the statement's outcome is unknown ({type(exc).__name__})") from exc
+            else:
+                if resp.status_code in (429, 503):
+                    last = SqlError(f"Turso HTTP {resp.status_code}")  # busy: the request was not processed
+                elif resp.status_code >= 400:
+                    raise SqlError(f"Turso HTTP {resp.status_code}: {self._detail(resp.text)}")
+                else:
+                    data = resp.json()
+                    if isinstance(data, dict) and isinstance(data.get("results"), list):
+                        return data
+                    detail = data.get("error") if isinstance(data, dict) else data
+                    raise SqlError(f"Turso error: {self._detail(str(detail))}")
+            if attempt == 2:
+                break
+            await asyncio.sleep(0.4 * (attempt + 1))
+        raise SqlError(str(last) if last else "Turso request failed")
+
+    @staticmethod
+    def _statement(sql: str, params: Sequence[Sequence[Any] | Any]) -> Dict[str, Any]:
+        """A statement with its bound values, each one exactly as it was given.
+
+        A float is not sent as a bound number: Turso reads that with one digit less than it was
+        given (1791246624.4936373 arrives as 1791246624.493637), which was measured on the service,
+        and its number parser for literals in the statement is not exact for every value either.
+        So a float is sent as what it is: an integer times a power of two. Both are integers, which
+        travel exactly, ``power(2.0, E)`` is exact for every exponent a float can have (measured for
+        all of them), and the single multiplication is exact because the product is the value
+        itself. A float that is not a number stays a bound NULL, which is how SQLite stores it.
+        """
+        if not params:
+            return {"sql": sql}
+        args: List[Dict[str, Any]] = []
+
+        def encode(value: Any) -> Optional[str]:
+            if not isinstance(value, float):
+                args.append(_arg(value))
+                return None
+            if value != value:
+                args.append({"type": "null"})
+                return None
+            if value in (float("inf"), float("-inf")):
+                raise SqlError("A number to store is not finite")
+            if value == 0.0:
+                return repr(value)  # 0.0 or -0.0: the sign is kept
+            mantissa, exponent = math.frexp(value)  # value = mantissa * 2 ** exponent, mantissa in [0.5, 1)
+            power = max(exponent - 53, -1074)  # the smallest power a float can be scaled by
+            whole = int(math.ldexp(value, -power))  # an integer below 2 ** 53: exact
+            args.append({"type": "integer", "value": str(whole)})
+            args.append({"type": "integer", "value": str(power)})
+            return "CAST(? AS REAL) * power(2.0, ?)"
+
+        given = len(params)
+        if _with_placeholders(sql, lambda value: "\x00", [None] * (given + 1)).count("\x00") != given:
+            # The database would refuse a count mismatch with a message about the wrong statement.
+            raise SqlError(f"a statement has {_with_placeholders(sql, lambda value: chr(0), [None] * (given + 1)).count(chr(0))}"
+                           f" value marker(s) and was given {given} value(s)")
+        sql = _with_placeholders(sql, encode, params)
+        markers = _with_placeholders(sql, lambda value: "\x00", [None] * (len(args) + 1)).count("\x00")
+        if markers != len(args):  # cannot happen: every marker written above carries one value
+            raise SqlError(f"a statement has {markers} value marker(s) and was given {len(args)} value(s)")
+        return {"sql": sql, "args": args}
+
+    @staticmethod
+    def _result(result: Dict[str, Any]) -> Result:
+        names = [column.get("name") if isinstance(column, dict) else None for column in result.get("cols") or []]
+        rows = [dict(zip(names, (_value(cell) for cell in row))) for row in result.get("rows") or []]
+        row_id = result.get("last_insert_rowid")
+        return Result(rows=rows, last_row_id=int(row_id) if row_id is not None else 0,
+                      changes=int(result.get("affected_row_count") or 0))
+
+    def _outcome(self, entry: Dict[str, Any]) -> Result:
+        if entry.get("type") != "ok":
+            raise _sqlite_error(entry.get("error") or {})
+        return self._result(entry["response"]["result"])
+
+    async def query(self, sql: str, params: Sequence[Any] = ()) -> Result:
+        data = await self._post({"requests": [{"type": "execute", "stmt": self._statement(sql, params)}, self._CLOSE]})
+        return self._outcome(data["results"][0])
+
+    async def batch(self, statements: Sequence[Statement]) -> List[Result]:
+        if not statements:
+            return []
+        requests: List[Dict[str, Any]] = [{"type": "execute", "stmt": {"sql": "BEGIN"}}]
+        requests += [{"type": "execute", "stmt": self._statement(sql, params)} for sql, params in statements]
+        data = await self._post({"requests": requests})  # left open: the answer names the connection
+        results = data["results"]
+        baton = data.get("baton")
+        if len(results) != len(requests) or not baton:
+            # What ran cannot be told apart here. Nothing is committed: the server rolls the open
+            # transaction back when it closes the connection for idleness.
+            raise SqlError("Turso gave an incomplete answer for a batch; nothing was committed")
+        failed = next((entry for entry in results if entry.get("type") != "ok"), None)
+        closing = "ROLLBACK" if failed is not None else "COMMIT"
+        end = await self._post({"baton": baton, "requests": [
+            {"type": "execute", "stmt": {"sql": closing}}, self._CLOSE]})
+        if end["results"][0].get("type") != "ok" and closing == "COMMIT":
+            # Not committed unless the server said so. A second connection cannot see it; the next
+            # attempt on a new connection would meet the lock of the first, which then rolls back.
+            raise SqlError("Turso did not confirm the commit; the batch was not committed")
+        if failed is not None:
+            raise _sqlite_error(failed.get("error") or {})
+        return [self._result(entry["response"]["result"]) for entry in results[1:]]
+
+    async def aclose(self) -> None:
+        if self._client is not None and self._owns_client and not self._client.is_closed:
+            await self._client.aclose()
+
+
 class SqliteExecutor:
     """sqlite3 behind a lock, executed in a thread so the event loop never blocks."""
 
@@ -147,181 +419,6 @@ class SqliteExecutor:
     async def aclose(self) -> None:
         with self._lock:
             self._conn.close()
-
-
-def numbered(sql: str) -> str:
-    """The store's ``?`` placeholders as PostgreSQL's ``$1 .. $n``.
-
-    Placeholders inside string literals, quoted identifiers and comments are left alone: a question
-    mark that is data must never become a parameter.
-    """
-    out: List[str] = []
-    count = 0
-    i, length = 0, len(sql)
-    while i < length:
-        ch = sql[i]
-        if ch == "'" or ch == '"':
-            j = i + 1
-            while j < length:
-                if sql[j] == ch:
-                    if j + 1 < length and sql[j + 1] == ch:  # a doubled quote is an escaped quote
-                        j += 2
-                        continue
-                    break
-                j += 1
-            out.append(sql[i:j + 1])
-            i = j + 1
-        elif sql.startswith("--", i):
-            j = sql.find("\n", i)
-            j = length if j < 0 else j
-            out.append(sql[i:j])
-            i = j
-        elif sql.startswith("/*", i):
-            j = sql.find("*/", i + 2)
-            j = length - 2 if j < 0 else j
-            out.append(sql[i:j + 2])
-            i = j + 2
-        elif ch == "?":
-            count += 1
-            out.append(f"${count}")
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-def _tls_context(dsn: str) -> Optional[ssl.SSLContext]:
-    """TLS with the server's certificate and host name verified.
-
-    ``sslmode=require``, the default in hosted connection strings, encrypts but accepts any
-    certificate, so a machine on the network path could read the database password and every
-    stored conversation. Only an explicit ``sslmode=disable`` opts out of TLS.
-    """
-    mode = (parse_qs(urlsplit(dsn).query).get("sslmode") or [""])[-1].lower()
-    if mode in ("disable", "allow"):
-        return None
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
-    try:
-        import certifi  # the sealed runtime's own CA bundle; absent on some interpreters
-
-        context.load_verify_locations(cafile=certifi.where())
-    except Exception:  # noqa: BLE001 - the interpreter's default roots remain in use
-        pass
-    return context
-
-
-def _changes(status: str) -> int:
-    """Rows affected, from PostgreSQL's command tag (``UPDATE 3``, ``INSERT 0 1``)."""
-    try:
-        return max(0, int(status.rsplit(" ", 1)[-1]))
-    except (AttributeError, IndexError, ValueError):
-        return 0
-
-
-def _asyncpg() -> Any:
-    """asyncpg is an optional dependency: only the PostgreSQL backend needs it."""
-    try:
-        import asyncpg
-    except ImportError as exc:
-        raise SqlError("PostgreSQL storage needs the asyncpg package (install the postgres extra)") from exc
-    return asyncpg
-
-
-class PostgresExecutor:
-    """PostgreSQL through asyncpg, lazily pooled.
-
-    ``batch`` is one transaction, as on the other executors. The pool is created on first use rather
-    than in the constructor, so a database that is unreachable at startup is retried on the next
-    request instead of taking the process down. Only connection-level failures are retried (once,
-    on a fresh connection): a statement the server refused, or that timed out with its outcome
-    unknown, is reported and never re-sent. A connection lost inside a transaction has rolled that
-    transaction back. ``statement_cache_size=0`` keeps it working through PgBouncer in
-    transaction-pooling mode, where a named prepared statement does not survive the pooled server
-    connection.
-    """
-
-    _READS = ("SELECT", "WITH", "VALUES", "SHOW", "EXPLAIN")
-
-    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 4, timeout: float = 25.0,
-                 server_settings: Optional[Dict[str, str]] = None):
-        if not (dsn or "").strip():
-            raise SqlError("PostgreSQL is not configured (BLACKTHORN_DATABASE_URL)")
-        self._dsn = dsn.strip()
-        self._min_size = max(0, int(min_size))
-        self._max_size = max(self._min_size, int(max_size))
-        self._timeout = timeout
-        self._server_settings = dict(server_settings or {})  # session parameters sent at connect
-        self._ssl = _tls_context(self._dsn)
-        self._pool: Any = None
-        self._lock = asyncio.Lock()
-
-    async def _connect(self) -> Any:
-        async with self._lock:
-            if self._pool is None or self._pool.is_closing():
-                asyncpg = _asyncpg()
-                try:
-                    self._pool = await asyncpg.create_pool(
-                        dsn=self._dsn, ssl=self._ssl, min_size=self._min_size, max_size=self._max_size,
-                        timeout=self._timeout, command_timeout=self._timeout, statement_cache_size=0,
-                        server_settings=self._server_settings)
-                except Exception as exc:  # noqa: BLE001 - any failure to reach the database is a storage error
-                    raise SqlError(f"PostgreSQL connection failed: {str(exc).splitlines()[0][:200]}") from exc
-            return self._pool
-
-    async def _execute(self, conn: Any, sql: str, params: Sequence[Any]) -> Result:
-        text = numbered(sql)
-        args = list(params)
-        if text.lstrip()[:8].upper().startswith(self._READS):
-            rows = await conn.fetch(text, *args)
-            return Result(rows=[dict(row) for row in rows])
-        status = await conn.execute(text, *args)
-        return Result(changes=_changes(status))
-
-    async def _run(self, statements: Sequence[Statement], transactional: bool) -> List[Result]:
-        asyncpg = _asyncpg()
-        last: Optional[BaseException] = None
-        for attempt in range(2):
-            pool = conn = None
-            try:
-                pool = await self._connect()
-                conn = await pool.acquire()
-                if transactional:
-                    async with conn.transaction():
-                        return [await self._execute(conn, sql, params) for sql, params in statements]
-                return [await self._execute(conn, sql, params) for sql, params in statements]
-            except TimeoutError as exc:
-                # The server may or may not have applied it: never re-sent.
-                raise SqlError(f"PostgreSQL statement timed out: {str(exc)[:200]}") from exc
-            except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError) as exc:
-                # The connection failed. In this driver's hierarchy the connection errors are
-                # PostgresError subclasses too, so they are classified before everything else.
-                last = exc
-                if attempt == 1:
-                    break
-                await asyncio.sleep(0.2)
-            except Exception as exc:  # noqa: BLE001 - refused by the server, or a bad parameter
-                raise SqlError(str(exc).splitlines()[0][:300]) from exc
-            finally:
-                if conn is not None and pool is not None:
-                    try:
-                        await pool.release(conn)
-                    except Exception:  # noqa: BLE001 - a dead connection is simply dropped
-                        pass
-        raise SqlError(f"PostgreSQL connection failed: {str(last).splitlines()[0][:200] if last else 'unavailable'}")
-
-    async def query(self, sql: str, params: Sequence[Any] = ()) -> Result:
-        return (await self._run([(sql, params)], False))[0]
-
-    async def batch(self, statements: Sequence[Statement]) -> List[Result]:
-        if not statements:
-            return []
-        return await self._run(list(statements), True)
-
-    async def aclose(self) -> None:
-        pool, self._pool = self._pool, None
-        if pool is not None:
-            await pool.close()
 
 
 def dumps(obj: Any) -> str:
