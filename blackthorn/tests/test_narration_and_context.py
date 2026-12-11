@@ -11,7 +11,7 @@ import copy
 from blackthorn import prompts
 from blackthorn.prompts import estimate_messages, shrink_tool_messages
 from blackthorn.route import DEFAULT_MODEL, RouteResolver, model_options
-from .fakes import call, finish, say
+from .fakes import call, exec_commands, finish, say
 
 LIST = "List the files in the project directory and tell me what you find."
 LONG = "Run the commands echo step 1 to echo step 8 on the computer, one at a time."
@@ -177,7 +177,7 @@ async def test_a_long_task_with_large_outputs_is_not_compacted_on_a_large_window
     assert out.end["status"] == "stop", out.end
     assert out.of("internal.compaction") == [], "80k characters is far inside a 262,144-token window"
     assert len(stack.backend.requests) == 9 and out.end["tool_calls"] == 8
-    sent = [c["body"]["command"] for c in stack.backend.computer_calls if c["name"] == "exec"]
+    sent = exec_commands(stack.backend)
     assert sent == [f"echo step {n}" for n in range(1, 9)], "every command once, in order, none repeated"
     assert f"All 8 commands ran." in out.text
 
@@ -190,7 +190,7 @@ async def test_under_real_pressure_the_task_still_finishes_without_repeating_wor
     assert out.end["status"] == "stop", out.end
     assert out.of("internal.compaction"), "80k characters cannot fit a 9k-token window: compaction is due"
     assert len(stack.backend.requests) == 9 and out.end["tool_calls"] == 8
-    sent = [c["body"]["command"] for c in stack.backend.computer_calls if c["name"] == "exec"]
+    sent = exec_commands(stack.backend)
     assert sent == [f"echo step {n}" for n in range(1, 9)], "nothing is run again after a compaction"
     final = stack.backend.requests[-1]["messages"]
     outputs = [m["content"] for m in final if m.get("role") == "tool"]

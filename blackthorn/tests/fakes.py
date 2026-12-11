@@ -204,3 +204,19 @@ class FakeBackend:
                     "python": "3.12"}
 
         return app
+
+def exec_commands(backend) -> list:
+    """Commands the agent ran, as the model wrote them.
+
+    Every exec is sent with a shell-safety prefix (``set -o pipefail``) so a pipeline cannot
+    launder a failing stage into exit 0. That prefix is transport detail: assertions about
+    *what the agent decided to run* should compare against the command itself.
+    """
+    from blackthorn.tools.computer import PIPEFAIL
+    out = []
+    for c in backend.computer_calls:
+        if c["name"] != "exec":
+            continue
+        cmd = str((c.get("body") or {}).get("command") or "")
+        out.append(cmd[len(PIPEFAIL):] if cmd.startswith(PIPEFAIL) else cmd)
+    return out

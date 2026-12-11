@@ -24,7 +24,7 @@ from blackthorn.sql import SqliteExecutor
 from blackthorn.store import ChatStore
 from blackthorn.tools import TaskBoard
 
-from .fakes import FakeBackend, ServerThread, call, finish, pause, say, usage
+from .fakes import FakeBackend, ServerThread, call, exec_commands, finish, pause, say, usage
 
 
 def sh(cmd: str, **kw):
@@ -166,7 +166,7 @@ async def test_multi_step_task_continues_until_the_list_is_empty(stack):
     )
     out = await stack.stream({"message": "set up the build, run it, and summarise"})
     assert out.end["status"] == "stop", out.end
-    commands = [c["body"]["command"] for c in stack.backend.computer_calls if c["name"] == "exec"]
+    commands = exec_commands(stack.backend)
     assert commands == ["mkdir -p build", "make build"], f"work was repeated or skipped: {commands}"
     assert out.text.endswith("All three steps are complete.")
     notices = [n["text"] for n in out.of("notice")]

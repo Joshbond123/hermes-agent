@@ -10,6 +10,7 @@ Private reasoning (``reasoning`` deltas and ``<think>`` blocks) is never forward
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -110,6 +111,10 @@ MAX_RECOVERY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_RECOVERY_
 # falls back to a final answer. One round is enough to let a different call run; repeating the
 # identical call after that is a genuine stall, not a recoverable one.
 MAX_STRATEGY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_STRATEGY_ROUNDS", "1") or 1)
+# How many times the *same result* may come back before the run treats it as a stall. Counted
+# across differently-worded calls, because the duplicate guard only sees identical arguments
+# (``go build ... | head -40`` and ``... | head -60`` are the same failed build).
+SAME_RESULT_LIMIT = int(__import__("os").environ.get("BLACKTHORN_SAME_RESULT_LIMIT", "3") or 3)
 # Total attempts (including the first) for a tool call that fails for infrastructure reasons.
 COMPUTER_MAX_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_TOOL_ATTEMPTS", "3") or 3)
 
@@ -221,6 +226,12 @@ class AgentRun:
         self._stalled_key: tuple = ()
         self._repeat_announced: set = set()   # stalled steps already reported to the user
         self._last_output: Dict[str, str] = {}   # signature -> last successful output (progress detector)
+        # Stall detection that does not depend on the arguments being identical: a reworded call
+        # is still a loop when the world keeps answering the same thing.
+        self._output_repeats: Dict[str, int] = {}   # (tool, output hash) -> times seen this epoch
+        self._output_epoch: Dict[str, int] = {}     # (tool, output hash) -> epoch it was last seen in
+        self._stall_announced: set = set()          # output stalls already reported
+        self._same_result_hits = 0                  # times a repeated result ended a stalled approach
         self._ctx_retries = 0            # bounded retries when a request will not fit the window
         self._server_ctx = 0             # context window the runtime actually reports, not what we assume
         self._ctx_probed = False
@@ -1494,6 +1505,48 @@ class AgentRun:
         return StepResult(text="".join(text_chunks), calls=calls, finish=finish)
 
     # ------------------------------------------------------------------ tools
+    def _note_same_result(self, name: str, signature: str, args_json: str, out: str, ok: bool) -> None:
+        """Treat an unchanging *failure* as a stall, however the call was worded.
+
+        Duplicate suppression keys on the exact arguments (``key = (name, args, epoch)``), so a
+        model that only nudges a flag - ``go build ./... 2>&1 | head -40`` then ``... | head -60`` -
+        mints a brand new signature and a brand new duplicate budget. Nothing about the world
+        changed: the same compile error comes back. That is how a task loops "Let me build again"
+        forever while every call looks like fresh work to the guard.
+
+        Only *failing* results are counted. Identical output from successful calls is often just
+        a quiet tool (eight different checks that all print "ok"), so it is left to the exact-call
+        guard; an unchanging failure is the unambiguous wall.
+
+        The epoch is deliberately ignored here. Editing a file bumps it - and "edit, rebuild, same
+        compiler error, edit something else, rebuild again" is exactly the loop being closed: the
+        edits happened, the wall did not move. The counter resets only when the failure itself
+        changes. Reaching the limit feeds the existing strike machinery, which first asks for a
+        different approach and then writes an answer from what was actually gathered.
+        """
+        if ok:
+            return
+        text = (out or "").strip()
+        if not text:
+            return
+        key = f"{name}\x00{hashlib.sha1(text.encode('utf-8', 'replace')).hexdigest()}"
+        count = self._output_repeats.get(key, 1) + 1
+        self._output_repeats[key] = count
+        # Strike on every multiple of the limit, so renaming the call again after the one strategy
+        # round does not buy another full budget: the second strike is what writes the final answer.
+        if count < SAME_RESULT_LIMIT or count % SAME_RESULT_LIMIT:
+            return
+        first_time = key not in self._stall_announced
+        self._stall_announced.add(key)
+        self._same_result_hits += 1
+        self._stalled_signature = signature
+        self._stalled_key = (name, args_json)
+        if first_time:
+            self.run.emit("notice", level="info",
+                          text=(f"The same result came back {count} times with nothing changing; "
+                                "that is a stalled approach, not new work."))
+        self.strikes = max(self.strikes, MAX_STRIKES)
+
     @staticmethod
     def _replay_duplicate(name: str, args_json: str, attempts: int, signature: str,
                           recorded: Dict[str, Any]) -> ToolResult:
@@ -1758,14 +1811,20 @@ class AgentRun:
             # Now a successful call whose output is *different* from last time is evidence the world
             # changed, so it refills the budget; an identical output is a stall and does not.
             spec = self.deps.registry.get(call["name"])
+            out = str(result.content or "")[:2000]
             if result.ok:
-                out = str(result.content or "")[:2000]
                 previous = self._last_output.get(signature)
                 if spec is not None and spec.kind == "write":
                     self._epoch += 1          # a file changed: re-running the same call is meaningful
                 elif previous is not None and previous != out:
                     self._epoch += 1          # a *repeat* returned something new: real progress
                 self._last_output[signature] = out
+            # A failing command counts here too: "build failed, same compiler error" repeated under
+            # three different pipelines is the loop we are closing. Suppressed duplicates are
+            # excluded - they are already strikes of their own kind.
+            if str((result.data or {}).get("kind") or "") not in ("duplicate", "invalid"):
+                self._note_same_result(call["name"], signature, str(call.get("args") or ""), out,
+                                       bool(result.ok))
             err = str(result.error or "")
             verdict = recovery.classify(result)
             if verdict == "invalid":

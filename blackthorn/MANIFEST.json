@@ -3,8 +3,8 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "c4d67053585fa9da99762fc2dd14698fe2d8b5c920edb62501ab3c04c0c7d6dc",
-  "blackthorn/agent.py": "428a81e41fcb58cd773a414b4edbfa76f408dec0b77dfa76f40ac4adb26c09a6",
+  "blackthorn/__init__.py": "60b8a15e661cc3ff291a2f087ebda5d2929415d85f0e86aaac58f46e03a88622",
+  "blackthorn/agent.py": "c0c2badda340fe8e26150f275c409bdbb197c76e37b3c460f1f9e93d1beb4d31",
   "blackthorn/api.py": "affb3f5d611b13dbf2ffaaa685eadad40c98888048bc7a54377c09448fc68d06",
   "blackthorn/app.py": "e907002cacfd37d21eb4ab0fdb61a2b9cb97343339871aebe2527a7d2e456e8f",
   "blackthorn/auth.py": "ce7ed339d4e430f23f5a0288b958b0abeebd6e4a25781a1fd9ae82a5413caacf",
@@ -77,7 +77,7 @@
   "blackthorn/store.py": "df9d72eef2d40415e939bef5d46375d1b106bf0fdb1853cd79130d8ebf5c00cb",
   "blackthorn/tools/__init__.py": "2ff4c6d586869e4eb211b7d581b52e51c0c3a3141e264d9cc785101bec52f9ad",
   "blackthorn/tools/base.py": "1a7b4b680656bb852f3fd81f32cf7e3642fb296d17857b4dbe06ff87f619a50b",
-  "blackthorn/tools/computer.py": "6c235a5be1c0a0f36dd3ccb993187524861d829426414f09a046e86df7486000",
+  "blackthorn/tools/computer.py": "b31dcdfcd66b4454092336ffe7bf0e41d7872d4f32126e25d2e98ff816bbf093",
   "blackthorn/tools/lab.py": "baf159140f591e736a823e62605b670613c7e89643d9d8a1dcc05c8dc5be0c1a",
   "blackthorn/tools/memory.py": "014a048007b0d045c264f33450d56d293e8aca8331eeed1c5e53ea4e759f728f",
   "blackthorn/tools/security.py": "eeae6e6e17d0a90f4c62420a30e518dbff8a57551f70fc52f3c197197410f75b",
@@ -86,5 +86,5 @@
   "blackthorn/version.py": "a3e10b7f2f39b4d9374851f0c9eb11bb878f68c35925994f623db312cf433ffe",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.9.0"
+ "version": "5.9.1"
 }

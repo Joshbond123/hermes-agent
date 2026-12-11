@@ -43,6 +43,21 @@ def _deny(cmd: str) -> Optional[ToolResult]:
     return None
 
 
+PIPEFAIL = "set -o pipefail 2>/dev/null; "
+
+
+def _honest_pipeline(cmd: str) -> str:
+    """Make a pipeline report the failure of *any* stage, not just the last one.
+
+    ``go build ./... 2>&1 | head -40`` exits with ``head``'s status, so a compile error
+    arrives as ``exit code 0`` — the most misleading thing a build can tell an agent, and the
+    exact case that produced "let me build again" after a build that never passed. ``pipefail``
+    is a bash option; where the shell lacks it the prefix fails harmlessly (stderr discarded,
+    no ``set -e``) and the command still runs, so this never breaks a working computer.
+    """
+    return cmd if cmd.startswith(PIPEFAIL) else PIPEFAIL + cmd
+
+
 async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     cmd = args["command"].strip()
     refused = _deny(cmd)
@@ -54,7 +69,8 @@ async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     # Floor command timeout: short model-chosen values were the main source of "did not answer" errors.
     timeout = max(60, requested)
     data = await ctx.computer.call("/computer/exec",
-                                   {"command": cmd, "timeout_seconds": timeout, "cwd": args.get("cwd") or "."},
+                                   {"command": _honest_pipeline(cmd), "timeout_seconds": timeout,
+                                    "cwd": args.get("cwd") or "."},
                                    timeout=float(timeout + 60), idempotent=False)
     out = str(data.get("output") or "")
     code = data.get("exit_code", -1)
@@ -62,8 +78,17 @@ async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     ok = bool(data.get("ok", True)) and code == 0
     head = f"exit code {code}" + ("" if ok else " (command failed)")
     ui, _ = clip(out.strip(), ctx.settings.ui_result_chars, "ends")
+    if not ok:
+        # A command that exited non-zero is a FAILED tool call, not a successful one that
+        # happens to contain bad news. Reporting it as ``ok`` used to hide the failure from
+        # the loop's own accounting (no strike, no error part, kept as "progress"), which is
+        # how a failing build became "I fixed it" over and over. The output still reaches
+        # the model verbatim — that is where the compiler error lives.
+        return ToolResult(ok=False, content=f"{head}\n{body}", summary=head, error=head,
+                          truncated=cut,
+                          data={"kind": "command_failed", "exit_code": code, "output": ui})
     return ToolResult(ok=True, content=f"{head}\n{body}", summary=head, truncated=cut,
-                      data={"exit_code": code, "output": ui, "failed": not ok})
+                      data={"exit_code": code, "output": ui})
 
 
 async def _start_background(cmd: str, cwd: str, ctx: ToolContext) -> ToolResult:

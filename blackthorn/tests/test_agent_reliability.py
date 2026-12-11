@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .fakes import call, finish, say
+from .fakes import call, exec_commands, finish, say
 
 
 def sh(cmd: str, **kw):
@@ -25,7 +25,7 @@ async def test_a_multi_step_request_must_plan_before_the_first_action(stack):
     assert out.end["status"] == "stop", (out.end, out.of("error"))
     assert any("plan" in n["text"].lower() for n in out.of("notice"))
     # The action before the plan was not executed. Only the post-plan action reached the computer.
-    assert [c["body"].get("command") for c in stack.backend.computer_calls] == ["echo inspected"]
+    assert exec_commands(stack.backend) == ["echo inspected"]
     assert any(m.get("role") == "user" and "call todo_list" in str(m.get("content"))
                for m in stack.backend.requests[1]["messages"])
 
@@ -152,7 +152,7 @@ async def test_a_different_call_after_a_replayed_duplicate_still_runs(stack):
     )
     out = await stack.stream({"message": "run ls, then whoami, and report both"})
     assert out.end["status"] == "stop"
-    executed = [c["body"].get("command") for c in stack.backend.computer_calls if c["name"] == "exec"]
+    executed = exec_commands(stack.backend)
     assert executed == ["ls", "ls", "whoami"]
     ends = out.of("tool.end")
     assert [e["status"] for e in ends] == ["ok", "ok", "error", "ok"]
