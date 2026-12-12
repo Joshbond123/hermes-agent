@@ -224,7 +224,7 @@ async def list_models(request: Request):
     await s.resolver.refresh_inferway_keys()      # a key added in Settings shows in the picker at once
     # The extra providers publish their catalogues themselves; refresh them off the request path
     # so the picker lists what they serve right now.
-    for provider in PROVIDERS:
+    for provider in DISCOVERY_PROVIDERS:
         try:
             loop = asyncio.get_running_loop()
             loop.create_task(s.resolver.discover(provider))
@@ -514,10 +514,15 @@ async def put_prompt(body: PromptBody, request: Request):
 
 # --------------------------------------------------------------------------- Inferway API keys
 INFERWAY_KEY_MIN_LEN = 16
-PROVIDERS = ("abliterator", "freellm")
+PROVIDERS = ("abliterator", "freellm", "malibu")
+# Every model the provider publishes is added to the picker only for these. Malibu is a router with
+# 25+ models: its catalogue is far too long for a dropdown, so the two curated routes in
+# ``route.model_options`` are what it contributes, while its key is still managed like any other.
+DISCOVERY_PROVIDERS = ("abliterator", "freellm")
 _PROVIDER_ENV = {"abliterator": ("ABLITERATOR_API_KEYS", "ABLITERATOR_API_KEY"),
                  # APIsFreeLLM needs no key; an optional one would still be honoured.
-                 "freellm": ("FREELLM_API_KEYS", "FREELLM_API_KEY")}
+                 "freellm": ("FREELLM_API_KEYS", "FREELLM_API_KEY"),
+                 "malibu": ("MALIBU_API_KEYS", "MALIBU_API_KEY")}
 
 
 class InferwayKeyBody(BaseModel):

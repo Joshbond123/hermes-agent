@@ -39,7 +39,19 @@ ABLITERATOR_KEY = "abliterator/" + ABLITERATOR_MODEL
 FREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 FREELLM_MODEL = "free-ai"
 FREELLM_KEY = "freellm/" + FREELLM_MODEL
-PROVIDER_LABELS = {"groq": "GroqCloud", "abliterator": "Abliterator", "freellm": "APIsFreeLLM"}
+# Malibu: an OpenAI- and Anthropic-compatible uncensored router at api.malibu.tech/v1. The model ids
+# below are the ones its live catalogue publishes (GET /v1/models on 2026-12-11), never guessed ones.
+# Two routes are listed because Malibu bills them differently: the free SKU (1M tokens/day, served by
+# the community Apple Silicon pool) and the paid routed models, which need a funded account.
+MALIBU_BASE_URL = "https://api.malibu.tech/v1"
+MALIBU_MODEL_ID = "deepseek-v4.1-flash-uncensored"
+MALIBU_MODEL = "malibu/" + MALIBU_MODEL_ID
+MALIBU_FREE_MODEL_ID = "glm-5.3-flash-uncensored"
+MALIBU_FREE_MODEL = "malibu/" + MALIBU_FREE_MODEL_ID
+MALIBU_CONTEXT_TOKENS = 1_048_576          # deepseek-v4.1-flash-uncensored: 1M context, 131k output
+MALIBU_FREE_CONTEXT_TOKENS = 200_000       # glm-5.3-flash-uncensored: 200k context, 65k output
+PROVIDER_LABELS = {"groq": "GroqCloud", "abliterator": "Abliterator", "freellm": "APIsFreeLLM",
+                   "malibu": "Malibu"}
 # Nemotron 3 Ultra is documented at a 1M-token window; the agent's budget is deliberately far
 # below it so a long tool-heavy run stays cheap, and overflow is still handled gracefully.
 # Context windows the providers document for these models. Used for planning only: a request is
@@ -431,7 +443,33 @@ def model_options(default_model: str = DEFAULT_MODEL) -> List[ModelOption]:
                + groq_reasoning_effort(),
         context_window=GROQ_CONTEXT_TOKENS,
     )
-    options.extend([qwen, inferway, abliterator, freellm, groq])
+    malibu_keys = _provider_keys("malibu", ("MALIBU_API_KEYS", "MALIBU_API_KEY"))
+    malibu = ModelOption(
+        key=MALIBU_MODEL,
+        label="DeepSeek V4.1 Flash Uncensored (Malibu)",
+        provider="malibu",
+        model=_env_or("MALIBU_MODEL", MALIBU_MODEL_ID) or MALIBU_MODEL_ID,
+        base_url=_openai_base(_env_or("MALIBU_BASE_URL", MALIBU_BASE_URL)),
+        api_key=malibu_keys[0] if malibu_keys else "",
+        api_keys=malibu_keys,
+        detail="Malibu routed model · uncensored · OpenAI-compatible · tool calling · 1M context"
+               + (f" · {len(malibu_keys)} key(s)" if malibu_keys else ""),
+        context_window=MALIBU_CONTEXT_TOKENS,
+    )
+    # The free SKU: 1M tokens/day, served by Malibu's community Apple Silicon pool. It is listed
+    # separately because on an unfunded account this is the route that actually answers.
+    malibu_free = ModelOption(
+        key=MALIBU_FREE_MODEL,
+        label="GLM 5.3 Flash Uncensored (Malibu, free)",
+        provider="malibu",
+        model=_env_or("MALIBU_FREE_MODEL", MALIBU_FREE_MODEL_ID) or MALIBU_FREE_MODEL_ID,
+        base_url=_openai_base(_env_or("MALIBU_BASE_URL", MALIBU_BASE_URL)),
+        api_key=malibu_keys[0] if malibu_keys else "",
+        api_keys=malibu_keys,
+        detail="Malibu free SKU (1M tokens/day) · Apple Silicon pool · tool calling · 200k context",
+        context_window=MALIBU_FREE_CONTEXT_TOKENS,
+    )
+    options.extend([qwen, inferway, abliterator, freellm, groq, malibu, malibu_free])
     return options
 
 

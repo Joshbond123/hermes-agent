@@ -25,7 +25,8 @@ async def test_both_providers_are_in_the_catalogue_with_their_live_ids(stack):
     async with httpx.AsyncClient() as c:
         listing = (await c.get(f"{stack.url}/api/providers")).json()
         providers = {p["id"]: p for p in listing["providers"]}
-        assert set(providers) == {"abliterator", "freellm"}, "Stable Horde is no longer a provider"
+        # Stable Horde is gone; these are the providers that replaced it and Malibu.
+        assert set(providers) == {"abliterator", "freellm", "malibu"}
         abl = providers["abliterator"]
         assert abl["model"] == "kimi-k3.1-pro-abliterated"
         assert abl["base_url"] == "https://abliterator.ai", "…/v1 is stripped: the client appends /v1 itself"
@@ -53,7 +54,8 @@ async def test_saved_keys_drive_the_routes_and_are_never_echoed(stack):
         row = next(p for p in listing["providers"] if p["id"] == "abliterator")
         assert row["available"] is True and row["key_source"] == "settings"
         assert "savedkey" not in json.dumps(listing), "only the public id and a masked label leave the server"
-        assert json.loads(await stack.services.store.get_setting(PROVIDER_KEYS_SETTING)) == {"abliterator": [ABL_KEY], "freellm": []}
+        assert json.loads(await stack.services.store.get_setting(PROVIDER_KEYS_SETTING)) == {
+            "abliterator": [ABL_KEY], "freellm": [], "malibu": []}
 
         route = await stack.services.resolver.get(model=ABLITERATOR_KEY)
         assert route.api_key == ABL_KEY and route.provider == "abliterator" and route.model == "kimi-k3.1-pro-abliterated"

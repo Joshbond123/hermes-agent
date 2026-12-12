@@ -37,7 +37,7 @@ async def test_an_old_horde_key_in_the_environment_changes_nothing(monkeypatch):
     monkeypatch.setenv("AI_HORDE_MODEL", "koboldcpp/anything")
     providers = {o.provider for o in route.model_options()}
     assert "horde" not in providers and not [o for o in route.model_options() if "horde" in o.key.lower()]
-    assert {"nvidia", "abliterator", "freellm", "groq"} <= providers
+    assert {"nvidia", "abliterator", "freellm", "groq", "malibu"} <= providers
     assert "horde" not in api.PROVIDERS and "horde" not in api._PROVIDER_ENV
 
 
@@ -52,7 +52,7 @@ async def test_the_horde_is_not_listed_and_not_routable_and_never_contacted(stac
     monkeypatch.setattr(socket, "getaddrinfo", spy)
     async with httpx.AsyncClient(timeout=30) as c:
         providers = (await c.get(f"{stack.url}/api/providers")).json()["providers"]
-        assert {p["id"] for p in providers} == {"abliterator", "freellm"}
+        assert {p["id"] for p in providers} == {"abliterator", "freellm", "malibu"}
         models = (await c.get(f"{stack.url}/api/models")).json()["models"]
         assert not [m for m in models if "horde" in str(m).lower()]
         # A Horde model id from an old saved session is a clear client error, never a request to the Horde.
