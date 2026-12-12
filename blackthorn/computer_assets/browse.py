@@ -45,7 +45,11 @@ ALLOWED_SCHEMES = ("http://", "https://")
 DEFAULT_STORAGE = "/tmp/blackthorn_browser/storage.json"
 DEFAULT_SHOT_DIR = "browser_screenshots"
 MAX_TEXT = 20000
-ACTIONS = {"open", "click", "type", "scroll", "screenshot", "accessibility", "tabs", "download", "close"}
+# Every action an agent may issue against the live session.
+ACTIONS = {"open", "click", "type", "press", "hover", "select", "scroll", "screenshot",
+           "accessibility", "tabs", "new_tab", "switch_tab", "download", "upload", "eval",
+           "wait_for", "text", "html", "cookies", "back", "forward", "reload", "status",
+           "close", "shutdown"}
 
 CAPTCHA_MARKERS = (
     ("recaptcha", "iframe[src*='recaptcha']"),
@@ -63,9 +67,34 @@ def out(obj: dict) -> None:
     sys.stdout.flush()
 
 
+class RequestError(Exception):
+    """A refused or impossible request.
+
+    Raised instead of calling ``sys.exit`` so a long-lived browser session survives a
+    single bad request ("click without a selector") instead of dying with it.
+    """
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
 def bad(kind: str, message: str) -> None:
-    out({"ok": False, "error_kind": kind, "error": message})
-    sys.exit(0)
+    raise RequestError(kind, message)
+
+
+def _json_arg(raw: str) -> dict:
+    """Decode a base64 JSON argv argument, tolerating raw JSON."""
+    if not raw:
+        return {}
+    for decoder in (base64.b64decode, lambda s: s.encode()):
+        try:
+            value = json.loads(decoder(raw).decode("utf-8"))
+            if isinstance(value, dict):
+                return value
+        except Exception:  # noqa: BLE001 - try the next decoding
+            continue
+    return {}
 
 
 def load_request() -> dict:
@@ -76,14 +105,22 @@ def load_request() -> dict:
         bad("bad_request", "request must be base64-encoded JSON")
     if not isinstance(req, dict):
         bad("bad_request", "request must be a JSON object")
+    verify_request(req)
+    return req
+
+
+def verify_request(req: dict) -> dict:
+    """Reject a request that cannot be honoured, before a browser is touched."""
     action = str(req.get("action") or "open").lower()
     if action not in ACTIONS:
         bad("bad_request", f"action must be one of {sorted(ACTIONS)}")
     url = str(req.get("url") or "")
-    if action in ("open", "download") and url and not url.startswith(ALLOWED_SCHEMES):
+    if url and not url.startswith(ALLOWED_SCHEMES):
         bad("bad_request", "url must start with http:// or https://")
     if action == "open" and not url:
         bad("bad_request", "open requires a url")
+    if action == "download" and not url:
+        bad("bad_request", "download requires a url")
     return req
 
 
@@ -688,150 +725,593 @@ def _launch(cache_root: str, options: dict, notes: list):
     return browser
 
 
-def run_session(req: dict, notes: list, started: float) -> dict:
-    _ensure_runtime(notes)
-    cache_root = os.environ.get("XDG_CACHE_HOME") or _prepare_disk([])
-    from camoufox.sync_api import Camoufox  # noqa: F401 - imported for the error path below
-    action = str(req.get("action") or "open").lower()
-    timeout_ms = max(3000, min(90000, int(req.get("timeout_ms") or 25000)))
-    storage = str(req.get("storage") or DEFAULT_STORAGE)
-    cookies = storage if os.path.exists(storage) else None
-    launch_options = {"headless": bool(req.get("headless", True)), "humanize": False}
-    proxy = _browse_proxy()
-    if proxy:
-        launch_options["proxy"] = proxy
-    with _launch(cache_root, launch_options, notes) as browser:
-        context = browser.new_context(storage_state=cookies,
-                                      accept_downloads=True,
-                                      viewport={"width": int(req.get("width") or 1280),
-                                                "height": int(req.get("height") or 800)})
-        page = context.new_page()
-        page.set_default_timeout(timeout_ms)
-        status = None
+class Session:
+    """One live Camoufox instance, driven request by request.
+
+    Why a session and not a browser per call: the tool used to launch a browser for
+    every single action, so a click could only ever follow a navigation issued inside
+    the same call. An agent could not fill a login form field by field, could not keep
+    one tab open while opening another, could not read a value back after a click, and
+    paid a full browser start (plus, on a cold computer, the whole bundle download) for
+    every step. This class launches once and every action acts on the same context and
+    the same active page, which is what "control the browser" actually requires.
+    """
+
+    def __init__(self, req: dict, notes: list, started: float | None = None) -> None:
+        self.launch_notes = notes
+        self.started = time.monotonic() if started is None else started
+        self.storage = str(req.get("storage") or DEFAULT_STORAGE)
+        self.headless = bool(req.get("headless", True))
+        self.width = int(req.get("width") or 1280)
+        self.height = int(req.get("height") or 800)
+        self._manager = None
+        self.context = None
+        self.page = None
+        self.actions = 0
+        self.started_at = time.time()
+        # One-shot callers get the launch/provisioning notes in their single reply; a daemon
+        # request only reports what happened for *that* request.
+        self.report_launch_notes = False
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> "Session":
+        """Launch the browser (provisioning it first on a cold computer)."""
+        _ensure_runtime(self.launch_notes)
+        cache_root = os.environ.get("XDG_CACHE_HOME") or _prepare_disk([])
+        launch_options = {"headless": self.headless, "humanize": False}
+        proxy = _browse_proxy()
+        if proxy:
+            launch_options["proxy"] = proxy
+        self._manager = _launch(cache_root, launch_options, self.launch_notes)
+        browser = self._manager.__enter__()
+        cookies = self.storage if os.path.exists(self.storage) else None
+        self.context = browser.new_context(storage_state=cookies, accept_downloads=True,
+                                           viewport={"width": self.width, "height": self.height})
+        self.page = self.context.new_page()
+        return self
+
+    @property
+    def alive(self) -> bool:
+        if self.page is None:
+            return False
         try:
-            if action == "open":
-                response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                status = response.status if response else None
-                page.wait_for_timeout(int(req.get("wait_ms") or 500))
-                result = _snapshot(page, req, notes, started, status)
-            elif action == "click":
-                if req.get("url"):
-                    response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                    status = response.status if response else None
-                selector = str(req.get("selector") or "").strip()
-                if not selector:
-                    bad("bad_request", "click requires a CSS selector")
-                _locator(page, selector).click(timeout=timeout_ms)
-                page.wait_for_timeout(int(req.get("wait_ms") or 400))
-                result = _snapshot(page, req, notes, started, status)
-            elif action == "type":
-                selector = str(req.get("selector") or "").strip()
-                if not selector:
-                    bad("bad_request", "type requires a CSS selector")
-                if req.get("url"):
-                    response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                    status = response.status if response else None
-                field = _locator(page, selector)
-                field.click(timeout=timeout_ms)
-                field.fill(str(req.get("text") or ""), timeout=timeout_ms)
-                if req.get("submit"):
-                    field.press("Enter")
-                    page.wait_for_timeout(int(req.get("wait_ms") or 800))
-                result = _snapshot(page, req, notes, started, status)
-                result["typed"] = len(str(req.get("text") or ""))
-            elif action == "scroll":
-                if req.get("url"):
-                    response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                    status = response.status if response else None
-                pixels = int(req.get("scroll_px") or 800)
-                page.mouse.wheel(0, pixels)
-                page.wait_for_timeout(int(req.get("wait_ms") or 400))
-                result = _snapshot(page, req, notes, started, status)
-                result["scrolled_px"] = pixels
-            elif action == "screenshot":
-                if req.get("url"):
-                    response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                    status = response.status if response else None
-                    page.wait_for_timeout(int(req.get("wait_ms") or 400))
-                result = _snapshot(page, req, notes, started, status)
-                _save_screenshot(page, req, result)
-            elif action == "accessibility":
-                if req.get("url"):
-                    response = _navigate(page, str(req["url"]), timeout_ms, notes)
-                    status = response.status if response else None
-                tree, source = _accessibility_tree(context, page, int(req.get("depth") or 4))
-                result = _snapshot(page, req, notes, started, status)
-                result["accessibility"] = tree
-                result["accessibility_source"] = source
-            elif action == "tabs":
-                if req.get("url"):
-                    # Open a second tab so tab handling is meaningful: a session may need the
-                    # original page kept open while a second one is inspected or scraped.
-                    extra = context.new_page()
-                    extra.set_default_timeout(timeout_ms)
-                    try:
-                        extra.goto(str(req["url"]), wait_until="domcontentloaded", timeout=timeout_ms)
-                    except Exception as exc:
-                        notes.append(f"secondary tab navigation failed: {type(exc).__name__}")
-                tabs = [{"index": i, "url": p.url, "title": _safe_title(p)} for i, p in enumerate(context.pages)]
-                if req.get("close_tab") is not None:
-                    index = int(req["close_tab"])
-                    if 0 <= index < len(context.pages) and len(context.pages) > 1:
-                        try:
-                            context.pages[index].close()
-                        except Exception:
-                            pass
-                        tabs = [{"index": i, "url": p.url, "title": _safe_title(p)} for i, p in enumerate(context.pages)]
-                result = {"ok": True, "action": "tabs", "tabs": tabs, "notes": notes,
-                          "elapsed_s": round(time.monotonic() - started, 2)}
-            elif action == "download":
-                if not req.get("url"):
-                    bad("bad_request", "download requires a url")
-                target = str(req.get("download_path") or os.path.join("downloads", f"download-{time.time_ns()}"))
-                os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-                # Direct fetch through the browser's request context first: a plain-text URL
-                # renders inline, so waiting for a download event alone can hang until the
-                # tool-level timeout. Fall back to the event path for URLs that need it.
-                body, source = b"", "request"
-                try:
-                    response = context.request.get(str(req["url"]), timeout=timeout_ms)
-                    if response.ok:
-                        body = response.body()
-                except Exception:
-                    body = b""
-                if not body:
-                    source = "event"
-                    with page.expect_download(timeout=min(30000, timeout_ms)) as info:
-                        try:
-                            page.goto(str(req["url"]), wait_until="domcontentloaded", timeout=timeout_ms)
-                        except Exception:
-                            pass
-                    download = info.value
-                    download.save_as(target)
-                else:
-                    with open(target, "wb") as fh:
-                        fh.write(body)
-                result = {"ok": True, "action": "download", "path": target, "source": source,
-                          "bytes": os.path.getsize(target) if os.path.exists(target) else 0,
-                          "notes": notes, "elapsed_s": round(time.monotonic() - started, 2)}
-            else:  # close
-                result = {"ok": True, "action": "close", "closed": True, "notes": notes,
-                          "elapsed_s": round(time.monotonic() - started, 2)}
-            if result.get("ok") and req.get("screenshot") and "screenshot" not in result and action != "screenshot":
-                _save_screenshot(page, req, result)
-            # Persist session state so a later call keeps cookies/logins.
+            return not self.page.is_closed()
+        except Exception:
+            return True
+
+    def save_state(self) -> bool:
+        """Persist cookies/logins so the next session is signed in as this one was."""
+        try:
+            os.makedirs(os.path.dirname(self.storage) or ".", exist_ok=True)
+            self.context.storage_state(path=self.storage)
+            return True
+        except Exception:
+            return False
+
+    def teardown(self) -> None:
+        try:
+            if self.context is not None:
+                self.context.close()
+        except Exception:
+            pass
+        if self._manager is not None:
             try:
-                os.makedirs(os.path.dirname(storage) or ".", exist_ok=True)
-                context.storage_state(path=storage)
-                result["session_state_saved"] = True
-            except Exception:
-                result["session_state_saved"] = False
-            return result
-        finally:
-            try:
-                context.close()
+                self._manager.__exit__(None, None, None)
             except Exception:
                 pass
+        self._manager, self.context, self.page = None, None, None
+
+    def restart(self, notes: list) -> "Session":
+        """Relaunch after a crash or an explicit close, keeping cookies on disk."""
+        self.save_state()
+        self.teardown()
+        notes.append("browser was restarted")
+        self.started = time.monotonic()
+        return self.start()
+
+    # ------------------------------------------------------------ dispatch
+    def execute(self, req: dict) -> dict:
+        """Run one request against the live browser, relaunching once if it crashed."""
+        notes: list = []
+        started = time.monotonic()
+        action = str(req.get("action") or "open").lower()
+        if action == "status":
+            return self.status()
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                if not self.alive:
+                    self.restart(notes)
+                result = self._act(req, notes, started)
+                if self.report_launch_notes:
+                    result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
+                self.actions += 1
+                result["session"] = {"actions": self.actions, "persistent": True,
+                                     "uptime_s": round(time.time() - self.started_at, 1)}
+                return result
+            except (RequestError, SystemExit):
+                raise
+            except Exception as exc:  # noqa: BLE001 - classified below
+                if attempts < 2 and _is_crash(exc):
+                    self.restart(notes)
+                    continue
+                raise
+
+    def status(self) -> dict:
+        tabs = []
+        try:
+            tabs = [{"index": i, "url": p.url, "title": _safe_title(p)}
+                    for i, p in enumerate(self.context.pages)]
+        except Exception:
+            pass
+        return {"ok": True, "action": "status", "live": bool(self.alive),
+                "pid": os.getpid(), "actions": self.actions,
+                "uptime_s": round(time.time() - self.started_at, 1),
+                "url": getattr(self.page, "url", "") if self.alive else "",
+                "tabs": len(tabs),
+                "session_state": os.path.exists(self.storage), "notes": []}
+
+    # ------------------------------------------------------------ the actions
+    def _target(self, req: dict, action: str, timeout_ms: int):
+        """Resolve an element by CSS selector, or by visible text for click/hover."""
+        selector = str(req.get("selector") or "").strip()
+        if selector:
+            return _locator(self.page, selector)
+        label = str(req.get("text") or "").strip()
+        if label and action in ("click", "hover"):
+            try:
+                return self.page.get_by_text(label).first
+            except Exception:  # noqa: BLE001 - older driver without get_by_text
+                return _locator(self.page, f"text={label}")
+        raise RequestError("bad_request", f"{action} requires a CSS selector or target text")
+
+    def _act(self, req: dict, notes: list, started: float) -> dict:
+        action = str(req.get("action") or "open").lower()
+        timeout_ms = max(3000, min(90000, int(req.get("timeout_ms") or 25000)))
+        context, page = self.context, self.page
+        page.set_default_timeout(timeout_ms)
+        limit = max(500, min(MAX_TEXT, int(req.get("max_chars") or 6000)))
+        status = None
+        # An optional url on any action keeps the old one-shot convenience (navigate, then act).
+        if req.get("url") and action in ("open", "click", "type", "scroll", "screenshot",
+                                         "accessibility", "tabs", "text", "html", "wait_for"):
+            response = _navigate(page, str(req["url"]), timeout_ms, notes)
+            status = response.status if response else None
+
+        if action == "open":
+            page.wait_for_timeout(int(req.get("wait_ms") or 500))
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "click":
+            self._target(req, "click", timeout_ms).click(timeout=timeout_ms)
+            page.wait_for_timeout(int(req.get("wait_ms") or 400))
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "type":
+            field = self._target(req, "type", timeout_ms)
+            field.click(timeout=timeout_ms)
+            field.fill(str(req.get("text") or ""), timeout=timeout_ms)
+            if req.get("submit"):
+                try:
+                    field.press("Enter")
+                except Exception:  # noqa: BLE001 - fall back to the keyboard
+                    page.keyboard.press("Enter")
+                page.wait_for_timeout(int(req.get("wait_ms") or 800))
+            result = _snapshot(page, req, notes, started, status)
+            result["typed"] = len(str(req.get("text") or ""))
+
+        elif action == "press":
+            key = str(req.get("key") or "").strip()
+            if not key:
+                raise RequestError("bad_request", "press requires a key (e.g. Enter, Tab, Escape)")
+            selector = str(req.get("selector") or "").strip()
+            if selector:
+                events = _locator(page, selector).press(key, timeout=timeout_ms)
+            else:
+                page.keyboard.press(key)
+                events = None
+            page.wait_for_timeout(int(req.get("wait_ms") or 400))
+            result = _snapshot(page, req, notes, started, status)
+            if events is not None:
+                result["events"] = events
+
+        elif action == "hover":
+            self._target(req, "hover", timeout_ms).hover(timeout=timeout_ms)
+            page.wait_for_timeout(int(req.get("wait_ms") or 400))
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "select":
+            selector = str(req.get("selector") or "").strip()
+            if not selector:
+                raise RequestError("bad_request", "select requires a CSS selector")
+            value = str(req.get("value") or req.get("text") or "")
+            chosen = _locator(page, selector).select_option(value, timeout=timeout_ms)
+            result = _snapshot(page, req, notes, started, status)
+            result["selected"] = chosen
+
+        elif action == "scroll":
+            pixels = int(req.get("scroll_px") or 800)
+            if req.get("selector"):
+                _locator(page, str(req["selector"])).scroll_into_view_if_needed(timeout=timeout_ms)
+            else:
+                page.mouse.wheel(0, pixels)
+            page.wait_for_timeout(int(req.get("wait_ms") or 400))
+            result = _snapshot(page, req, notes, started, status)
+            result["scrolled_px"] = pixels
+
+        elif action == "screenshot":
+            page.wait_for_timeout(int(req.get("wait_ms") or 200))
+            result = _snapshot(page, req, notes, started, status)
+            _save_screenshot(page, req, result)
+
+        elif action == "accessibility":
+            tree, source = _accessibility_tree(context, page, int(req.get("depth") or 4))
+            result = _snapshot(page, req, notes, started, status)
+            result["accessibility"] = tree
+            result["accessibility_source"] = source
+
+        elif action == "text":
+            selector = str(req.get("selector") or "").strip()
+            if selector:
+                value = _locator(page, selector).inner_text(timeout=timeout_ms)
+            else:
+                value = _text(page, limit)
+            result = {"ok": True, "action": "text", "url": page.url, "text": str(value)[:limit],
+                      "text_truncated": len(str(value)) > limit, "notes": notes,
+                      "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "html":
+            html = page.content()
+            result = {"ok": True, "action": "html", "url": page.url, "html": str(html)[:limit],
+                      "html_truncated": len(str(html)) > limit, "bytes": len(str(html)),
+                      "notes": notes, "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "eval":
+            script = str(req.get("script") or "").strip()
+            if not script:
+                raise RequestError("bad_request", "eval requires a script")
+            value = page.evaluate("""(src) => {
+                try { return (0, eval)(src); } catch (e) { return {__error: String(e)}; }
+            }""", script) if not script.lstrip().startswith("(") else page.evaluate(script)
+            try:
+                json.dumps(value)
+                rendered = value
+            except (TypeError, ValueError):
+                rendered = repr(value)
+            if isinstance(rendered, str):
+                rendered = rendered[:limit]
+            result = {"ok": True, "action": "eval", "url": page.url, "value": rendered,
+                      "notes": notes, "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "wait_for":
+            selector = str(req.get("selector") or "").strip()
+            label = str(req.get("text") or "").strip()
+            if not selector and not label:
+                raise RequestError("bad_request", "wait_for requires a selector or text")
+            if selector:
+                page.wait_for_selector(selector, timeout=timeout_ms,
+                                       state=str(req.get("state") or "visible"))
+            else:
+                page.wait_for_selector(f"text={label}", timeout=timeout_ms)
+            result = _snapshot(page, req, notes, started, status)
+            result["waited_for"] = selector or label
+
+        elif action == "cookies":
+            if req.get("clear"):
+                context.clear_cookies()
+            cookie = req.get("cookie")
+            if isinstance(cookie, dict) and cookie:
+                entry = dict(cookie)
+                if "url" not in entry and "domain" not in entry:
+                    entry["url"] = str(req.get("url") or page.url)
+                context.add_cookies([entry])
+            jar = context.cookies()
+            result = {"ok": True, "action": "cookies", "count": len(jar or []),
+                      "cookies": [{k: c.get(k) for k in ("name", "value", "domain", "path", "expires")}
+                                  for c in (jar or [])][:60],
+                      "notes": notes, "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "back":
+            response = page.go_back(timeout=timeout_ms)
+            status = getattr(response, "status", None)
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "forward":
+            response = page.go_forward(timeout=timeout_ms)
+            status = getattr(response, "status", None)
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "reload":
+            response = page.reload(timeout=timeout_ms)
+            status = getattr(response, "status", None)
+            result = _snapshot(page, req, notes, started, status)
+
+        elif action == "new_tab":
+            extra = context.new_page()
+            extra.set_default_timeout(timeout_ms)
+            if req.get("url"):
+                try:
+                    response = _navigate(extra, str(req["url"]), timeout_ms, notes)
+                    status = response.status if response else None
+                except Exception as exc:  # noqa: BLE001 - the tab still exists
+                    notes.append(f"new tab navigation failed: {type(exc).__name__}")
+            self.page = page = extra
+            result = _snapshot(page, req, notes, started, status)
+            result["tab_index"] = len(context.pages) - 1
+
+        elif action == "switch_tab":
+            index = int(req.get("tab") if req.get("tab") is not None else req.get("close_tab") or 0)
+            pages = context.pages
+            if not 0 <= index < len(pages):
+                raise RequestError("bad_request", f"tab {index} does not exist ({len(pages)} open)")
+            self.page = page = pages[index]
+            page.set_default_timeout(timeout_ms)
+            result = _snapshot(page, req, notes, started, status)
+            result["tab_index"] = index
+
+        elif action == "tabs":
+            if req.get("url"):
+                # Open a second tab so tab handling is meaningful: a session may need the
+                # original page kept open while a second one is inspected or scraped.
+                extra = context.new_page()
+                extra.set_default_timeout(timeout_ms)
+                try:
+                    extra.goto(str(req["url"]), wait_until="domcontentloaded", timeout=timeout_ms)
+                except Exception as exc:  # noqa: BLE001 - the first tab is still usable
+                    notes.append(f"secondary tab navigation failed: {type(exc).__name__}")
+            tabs = [{"index": i, "url": p.url, "title": _safe_title(p)} for i, p in enumerate(context.pages)]
+            if req.get("close_tab") is not None:
+                index = int(req["close_tab"])
+                if 0 <= index < len(context.pages) and len(context.pages) > 1:
+                    try:
+                        context.pages[index].close()
+                    except Exception:
+                        pass
+                    if self.page not in context.pages and context.pages:
+                        self.page = context.pages[0]
+                    tabs = [{"index": i, "url": p.url, "title": _safe_title(p)}
+                            for i, p in enumerate(context.pages)]
+            result = {"ok": True, "action": "tabs", "tabs": tabs, "notes": notes,
+                      "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "download":
+            if not req.get("url"):
+                raise RequestError("bad_request", "download requires a url")
+            target = str(req.get("download_path") or os.path.join("downloads", f"download-{time.time_ns()}"))
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            # Direct fetch through the browser's request context first: a plain-text URL
+            # renders inline, so waiting for a download event alone can hang until the
+            # tool-level timeout. Fall back to the event path for URLs that need it.
+            body, source = b"", "request"
+            try:
+                response = context.request.get(str(req["url"]), timeout=timeout_ms)
+                if response.ok:
+                    body = response.body()
+            except Exception:
+                body = b""
+            if not body:
+                source = "event"
+                with page.expect_download(timeout=min(30000, timeout_ms)) as info:
+                    try:
+                        page.goto(str(req["url"]), wait_until="domcontentloaded", timeout=timeout_ms)
+                    except Exception:
+                        pass
+                download = info.value
+                download.save_as(target)
+            else:
+                with open(target, "wb") as fh:
+                    fh.write(body)
+            result = {"ok": True, "action": "download", "path": target, "source": source,
+                      "bytes": os.path.getsize(target) if os.path.exists(target) else 0,
+                      "notes": notes, "elapsed_s": round(time.monotonic() - started, 2)}
+
+        elif action == "upload":
+            selector = str(req.get("selector") or "").strip()
+            path = str(req.get("path") or req.get("text") or "").strip()
+            if not selector or not path:
+                raise RequestError("bad_request", "upload requires a selector and a path")
+            _locator(page, selector).set_input_files(path, timeout=timeout_ms)
+            result = _snapshot(page, req, notes, started, status)
+            result["uploaded"] = path
+
+        elif action == "close":
+            result = {"ok": True, "action": "close", "closed": True, "notes": notes,
+                      "elapsed_s": round(time.monotonic() - started, 2)}
+
+        else:  # pragma: no cover - load_request rejects unknown actions first
+            raise RequestError("bad_request", f"unsupported action {action}")
+
+        if result.get("ok") and req.get("screenshot") and "screenshot" not in result and action != "screenshot":
+            _save_screenshot(page, req, result)
+        # Persist session state so a later call keeps cookies/logins.
+        result["session_state_saved"] = self.save_state()
+        return result
+
+
+def run_session(req: dict, notes: list, started: float) -> dict:
+    """One-shot mode: launch, act, close. Used by the CLI and by tests."""
+    session = Session(req, notes, started)
+    session.report_launch_notes = True
+    try:
+        session.start()
+        return session.execute(req)
+    finally:
+        session.teardown()
+
+
+# ------------------------------------------------------------------ daemon
+DEFAULT_SOCKET = "/tmp/blackthorn_browser/browse.sock"
+
+
+def _reply(conn, payload: dict) -> None:
+    conn.sendall((json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+
+
+def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
+          options: dict | None = None) -> None:
+    """Keep one browser alive and answer requests sent to a unix socket.
+
+    The socket is bound only once the browser is actually up, so the presence of the socket
+    means a request through it will be fast. A caller that polls ``status`` therefore learns
+    "not yet" instead of blocking for the length of a provisioning download.
+    """
+    import socket as unix
+    options = options or {}
+    os.makedirs(os.path.dirname(socket_path) or ".", exist_ok=True)
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
+    notes: list = []
+    session = None
+    try:
+        session = Session({"storage": options.get("storage") or DEFAULT_STORAGE,
+                           "headless": options.get("headless", True)}, notes).start()
+        warm_url = str(options.get("warm_url") or "")
+        if warm_url:
+            try:
+                session.execute({"action": "open", "url": warm_url, "timeout_ms": 20000,
+                                 "max_chars": 600})
+            except Exception as exc:  # noqa: BLE001 - a warm-up miss is not a failure
+                notes.append(f"warm-up navigation failed: {type(exc).__name__}")
+    except Exception as exc:  # noqa: BLE001 - reported to the caller, which falls back
+        out({"ok": False, "action": "daemon_ready", "error_kind": "dependency",
+             "error": f"{type(exc).__name__}: {str(exc)[:300]}", "notes": notes})
+        return
+    # The socket appears only once the browser is up, so "the socket exists" means "a call
+    # through it will be fast". Binding it first made callers wait on a connect that could
+    # not be answered until the whole provisioning download had finished.
+    server = unix.socket(unix.AF_UNIX, unix.SOCK_STREAM)
+    try:
+        server.bind(socket_path)
+    except OSError as exc:
+        out({"ok": False, "action": "daemon_ready", "error_kind": "already_running",
+             "error": f"{socket_path}: {str(exc)[:160]}"})
+        session.teardown()
+        return
+    os.chmod(socket_path, 0o600)
+    server.listen(16)
+    server.settimeout(2.0)
+    out({"ok": True, "action": "daemon_ready", "socket": socket_path, "pid": os.getpid(),
+         "notes": notes})
+
+    last_request = time.monotonic()
+    try:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except unix.timeout:
+                if time.monotonic() - last_request > idle_timeout:
+                    out({"ok": True, "action": "daemon_idle_exit"})
+                    return
+                continue
+            last_request = time.monotonic()
+            with conn:
+                conn.settimeout(600.0)
+                buffer = b""
+                try:
+                    while b"\n" not in buffer:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buffer += chunk
+                except OSError:
+                    continue
+                if not buffer.strip():
+                    continue
+                try:
+                    req = json.loads(buffer.split(b"\n")[0].decode("utf-8", "replace"))
+                    if not isinstance(req, dict):
+                        raise ValueError("request must be a JSON object")
+                except ValueError as exc:
+                    _reply(conn, {"ok": False, "error_kind": "bad_request", "error": str(exc)})
+                    continue
+                action = str(req.get("action") or "open").lower()
+                if action == "shutdown":
+                    _reply(conn, {"ok": True, "action": "shutdown", "stopped": True})
+                    return
+                if req.get("storage") and session is not None:
+                    session.storage = str(req["storage"])
+                try:
+                    verify_request(req)
+                    if session is None:
+                        session = Session({"storage": options.get("storage") or DEFAULT_STORAGE,
+                                           "headless": options.get("headless", True)}, notes).start()
+                    result = session.execute(req)
+                except RequestError as exc:
+                    result = {"ok": False, "error_kind": exc.kind, "error": str(exc)}
+                except SystemExit:  # noqa: BLE001 - never let a request kill the session
+                    result = {"ok": False, "error_kind": "error", "error": "request aborted"}
+                except Exception as exc:  # noqa: BLE001 - classified, not swallowed
+                    kind = ("timeout" if _is_timeout(exc) else
+                            "browser_crashed" if _is_crash(exc) else
+                            "dependency" if _is_bundle_damage(exc) else "browser_error")
+                    if session is not None and kind in ("browser_crashed", "dependency", "timeout"):
+                        # Drop the session so the next request relaunches instead of
+                        # failing forever against a dead browser.
+                        try:
+                            session.teardown()
+                        except Exception:
+                            pass
+                        session = None
+                    result = {"ok": False, "error_kind": kind, "error": str(exc)[:400],
+                              "notes": notes[-5:]}
+                _reply(conn, result)
+                if action == "close" or session is None or not session.alive:
+                    # The daemon stays up so the next request starts a browser immediately;
+                    # relaunching here would pay for a browser nobody has asked for yet.
+                    try:
+                        session.teardown()
+                    except Exception:
+                        pass
+                    session = None
+    finally:
+        try:
+            if session is not None:
+                session.teardown()
+        except Exception:
+            pass
+        try:
+            server.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(socket_path)
+        except OSError:
+            pass
+
+
+def send(socket_path: str, req: dict, timeout: float = 600.0) -> dict:
+    """Send one request to a running session and return its reply."""
+    import socket as unix
+    try:
+        client = unix.socket(unix.AF_UNIX, unix.SOCK_STREAM)
+    except OSError as exc:
+        return {"ok": False, "error_kind": "no_session", "error": str(exc)[:200]}
+    with client:
+        client.settimeout(timeout)
+        try:
+            client.connect(socket_path)
+        except OSError as exc:
+            return {"ok": False, "error_kind": "no_session",
+                    "error": f"no live browser session at {socket_path}: {str(exc)[:160]}"}
+        client.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        buffer = b""
+        while b"\n" not in buffer:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            buffer += chunk
+    line = buffer.split(b"\n")[0].decode("utf-8", "replace").strip()
+    if not line:
+        return {"ok": False, "error_kind": "no_response",
+                "error": "the browser session closed without replying"}
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {"ok": False, "error_kind": "no_response",
+                "error": f"unreadable reply: {line[:200]}"}
 
 
 def _safe_title(page) -> str:
@@ -858,19 +1338,40 @@ WARM_URL = "https://example.com"
 
 def main() -> None:
     started = time.monotonic()
-    if len(sys.argv) > 1 and sys.argv[1] == "--warm":
-        # Provisioning mode: install the package, fetch the bundle and open one page, so the first
-        # real browse does not pay for all of it while its caller waits.
-        warm = {"action": "open", "url": WARM_URL, "timeout_ms": 20000, "max_chars": 200,
-                "storage": "/tmp/blackthorn_browser/storage.json"}
-        sys.argv = [sys.argv[0], base64.b64encode(json.dumps(warm).encode()).decode()]
-    req = load_request()
+    args = sys.argv[1:]
+    if args and args[0] == "serve":
+        options = _json_arg(args[1] if len(args) > 1 else "")
+        serve(str(options.get("socket") or DEFAULT_SOCKET), int(options.get("idle") or 900), options)
+        return
+    if args and args[0] == "send":
+        if len(args) < 2:
+            out({"ok": False, "error_kind": "bad_request", "error": "send requires a socket path"})
+            return
+        payload = _json_arg(args[2] if len(args) > 2 else "")
+        out(send(args[1], payload, float(payload.get("_timeout") or 600.0)))
+        return
+    if args and args[0] == "--warm":
+        # Provisioning mode: install the package, fetch the bundle, open one page and keep
+        # serving, so the first real browse finds a warm browser instead of paying for all
+        # of it while its caller waits.
+        serve(str(os.environ.get("BT_BROWSE_SOCKET") or DEFAULT_SOCKET),
+              int(os.environ.get("BT_BROWSE_IDLE") or 900),
+              {"warm_url": WARM_URL, "storage": DEFAULT_STORAGE})
+        return
+    try:
+        req = load_request()
+    except RequestError as exc:
+        out({"ok": False, "error_kind": exc.kind, "error": str(exc)[:400]})
+        return
     notes: list = []
     attempts = 0
     while True:
         attempts += 1
         try:
             out(run_session(req, notes, started))
+            return
+        except RequestError as exc:
+            out({"ok": False, "error_kind": exc.kind, "error": str(exc)[:400]})
             return
         except SystemExit:
             raise

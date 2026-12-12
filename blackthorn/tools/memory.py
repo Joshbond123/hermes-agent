@@ -23,7 +23,7 @@ async def session_search(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     except Exception:
         return ToolResult.failure("Past conversation search is unavailable; do not guess its results.")
     if not rows:
-        return ToolResult(ok=True, content="No matching saved Blackthorn conversation messages.", summary="no matches")
+        return ToolResult(ok=True, content="No matching saved conversation messages.", summary="no matches")
     lines = []
     for row in rows:
         # A prior assistant's prose is not evidence that a command actually ran.
@@ -43,7 +43,7 @@ def specs() -> List[ToolSpec]:
                      "preference is stated.",
                      SCHEMA, remember, timeout=30.0, kind="memory", describe=lambda a: str(a.get("note") or "")),
             ToolSpec("session_search",
-                     "Search actual saved Blackthorn messages across past conversations when the user asks what "
+                     "Search actual saved messages across past conversations when the user asks what "
                      "happened earlier. Results from assistant messages are claims, not proof of a tool action; "
                      "verify consequential results before reporting them. This is literal search, not semantic search.",
                      {"type": "object", "properties": {

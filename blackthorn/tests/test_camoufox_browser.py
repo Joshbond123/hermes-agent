@@ -48,6 +48,11 @@ class _Info:
     def __enter__(self): return self
     def __exit__(self, *a): return False
 
+class _Keyboard:
+    def __init__(self, page): self.page = page
+    def press(self, key): self.page.pressed.append(key)
+
+
 class _Mouse:
     def __init__(self, page): self.page = page
     def wheel(self, _x, dy): self.page.scrolled += dy
@@ -64,7 +69,14 @@ class _Locator:
         if "missing" in self.selector: raise TimeoutError("locator.click: Timeout 3000ms exceeded")
         self.page.clicked.append(self.selector)
     def fill(self, text, timeout=None): self.page.filled[self.selector] = text
-    def press(self, key): self.page.pressed.append(key)
+    def press(self, key, timeout=None): self.page.pressed.append(key)
+    def hover(self, timeout=None): self.page.hovered.append(self.selector)
+    def select_option(self, value, timeout=None):
+        self.page.selected[self.selector] = value
+        return [value]
+    def scroll_into_view_if_needed(self, timeout=None): self.page.scrolled += 1
+    def inner_text(self, timeout=None): return self.page.body
+    def set_input_files(self, path, timeout=None): self.page.uploaded.append(path)
 
 class Page:
     def __init__(self, context):
@@ -72,6 +84,9 @@ class Page:
         self.body, self.clicked, self.filled, self.pressed = "", [], {}, []
         self.scrolled, self.screenshots, self.history = 0, [], []
         self.mouse = _Mouse(self)
+        self.keyboard = _Keyboard(self)
+        self.hovered, self.selected, self.uploaded = [], {}, []
+        self._closed = False
         # Newer Playwright builds removed Page.accessibility entirely; the controller has
         # to fall back, and this switch reproduces that build.
         self.accessibility = None if os.environ.get("FAKE_BROWSER_NO_A11Y") == "1" else _Accessibility(self)
@@ -106,7 +121,22 @@ class Page:
         if "querySelectorAll" in script:
             return [{"text": "More", "href": self.url.rstrip('/') + "/more"}]
         if "innerText" in script: return self.body
+        if args: return "eval:" + str(args[0])
         return None
+    def is_closed(self): return self._closed
+    def get_by_text(self, label):
+        class _ByText:
+            def __init__(self, loc): self.first = loc
+        return _ByText(_Locator(self, "text=" + label))
+    def content(self): return "<html><body>" + self.body + "</body></html>"
+    def go_back(self, timeout=None):
+        self.url = "http://back.example/"; return _Response(200)
+    def go_forward(self, timeout=None):
+        self.url = "http://forward.example/"; return _Response(200)
+    def reload(self, timeout=None): return _Response(200)
+    def wait_for_selector(self, selector, timeout=None, state=None):
+        if "missing" in selector: raise TimeoutError("wait_for_selector: Timeout")
+        return object()
     def query_selector(self, selector):
         if "recaptcha" in selector and "recaptcha" in self.body: return object()
         if "hcaptcha" in selector: return None
@@ -127,7 +157,9 @@ class Page:
         self.screenshots.append(path)
     def expect_download(self, timeout=None):
         return _Info(_Download("x", getattr(self, "_download", b"data")))
-    def close(self): self.context.closed_pages.append(self)
+    def close(self):
+        self._closed = True
+        self.context.closed_pages.append(self)
 
 class _RequestResponse:
     ok = True
@@ -142,6 +174,7 @@ class _Request:
 class Context:
     def __init__(self, **kw):
         self.kw, self.pages, self.closed_pages, self.saved = kw, [], [], None
+        self.jar = [{"name": "sid", "value": "1", "domain": "example.com", "path": "/"}]
         self.request = None if os.environ.get("FAKE_BROWSER_NO_REQUEST") == "1" else _Request()
         self.pages.append(Page(self))
     def new_page(self):
@@ -153,11 +186,21 @@ class Context:
             pathlib.Path(path).write_text(json.dumps({"cookies": [], "origins": []}))
             self.saved = path
         return {"cookies": [], "origins": []}
+    def cookies(self): return list(self.jar)
+    def add_cookies(self, entries):
+        self.jar.extend(entries or [])
+        return None
+    def clear_cookies(self): self.jar = []
     def close(self): self.closed = True
 
 class Browser:
     def __init__(self, **kw):
         self.kw, self.contexts = kw, []
+        # A file the tests can read to prove how many browsers were actually launched.
+        launches = os.environ.get("FAKE_BROWSER_LAUNCHES")
+        if launches:
+            with open(launches, "a") as fh:
+                fh.write("x\n")
         if os.environ.get("FAKE_BROWSER_CRASH_ONCE") == "1":
             os.environ["FAKE_BROWSER_CRASH_ONCE"] = "0"
             raise RuntimeError("Target page, context or browser has been closed")

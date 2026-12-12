@@ -29,12 +29,12 @@ GATED_FILE = "Qwen3.8-27B-Uncensored-Q4_K_M.gguf"
 FOOTER = """
 
 def _log(msg):
-    print(f"[blackthorn {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    print(f"[kernel {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 """
 
 
 def _header(cfg: Dict[str, Any], doc: str) -> str:
-    return (f'"""Blackthorn Kaggle kernel — generated at push time; do not edit by hand.\n\n{doc}\n"""\n'
+    return (f'"""Kaggle kernel — generated at push time; do not edit by hand.\n\n{doc}\n"""\n'
             "import json, os, shutil, subprocess, sys, time, threading, urllib.request, urllib.error, glob\n\n"
             f"CFG = json.loads({json.dumps(json.dumps(cfg))})\n" + FOOTER)
 
@@ -377,7 +377,7 @@ def main():
                                "version": "1", "loaded_seconds": round(time.time() - boot, 1),
                                "weights_source": f"persistent cache ({os.path.basename(gguf)})",
                                "tool_call_ok": tool_ok})
-    _log("registered with Blackthorn; heartbeating until told to stop")
+    _log("registered with the controller; heartbeating until told to stop")
     while True:
         time.sleep(30)
         if SERVER.poll() is not None:

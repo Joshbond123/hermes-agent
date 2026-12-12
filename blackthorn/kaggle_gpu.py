@@ -149,7 +149,7 @@ class KaggleAPI:
         return await self.http.request(method, f"{KAGGLE_API}{path}", json=body, timeout=60.0,
                                        headers={"Authorization": f"Bearer {self.key}",
                                                 "Content-Type": "application/json",
-                                                "User-Agent": "Blackthorn-KaggleGPU"})
+                                                "User-Agent": "gpu-worker/1"})
 
     async def push_kernel(self, *, slug: str, title: str, source: str, dataset_sources: List[str],
                           enable_gpu: bool, kernel_sources: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -174,8 +174,8 @@ class KaggleGPU:
     """Power state, endpoint registry, idle policy and measured usage for the Kaggle GPU."""
 
     def __init__(self, store: Any, http: httpx.AsyncClient, *, runs: Any = None,
-                 username: str = "", key: str = "", dataset: str = "", serve_slug: str = "blackthorn-qwen-serve",
-                 install_slug: str = "blackthorn-qwen-install", public_url: str = "",
+                 username: str = "", key: str = "", dataset: str = "", serve_slug: str = "qwen-serve",
+                 install_slug: str = "qwen-install", public_url: str = "",
                  kernel_token: str = "", hf_token: str = "",
                  model_key: str = "orcarouter/Qwen3.8-27B-Uncensored",
                  kaggle_fallbacks: Optional[List[tuple]] = None):
@@ -343,7 +343,7 @@ class KaggleGPU:
             dataset_sources = [cache] if self.dataset and "/" in cache and not cache.startswith(self.username) else []
             kernel_sources = [cache] if not dataset_sources else []
             try:
-                await self.api.push_kernel(slug=self.serve_slug, title="Blackthorn Qwen serve",
+                await self.api.push_kernel(slug=self.serve_slug, title="Qwen serve",
                                            source=source, dataset_sources=dataset_sources,
                                            kernel_sources=kernel_sources, enable_gpu=True)
             except GPUError as exc:
@@ -567,7 +567,7 @@ class KaggleGPU:
         if not self.api.configured:
             raise GPUError("kaggle_unconfigured", "Kaggle is not configured on this server.")
         source = install_source({"hf_token": self.hf_token, "kaggle_user": self.username})
-        await self.api.push_kernel(slug=self.install_slug, title="Blackthorn Qwen install",
+        await self.api.push_kernel(slug=self.install_slug, title="Qwen install",
                                    source=source, dataset_sources=[], enable_gpu=False)
         state = await self._state()
         state.update({"install_started_at": time.time(), "install_kernel": f"{self.api.owner}/{self.install_slug}"})

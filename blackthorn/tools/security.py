@@ -20,11 +20,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
 import shlex
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .base import ToolContext, ToolResult, ToolSpec, clip
 
@@ -168,136 +169,187 @@ async def tool_search(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                             "runnable": [r.get("id") for r in data.get("results", []) if r.get("runnable")][:10]})
 
 
-async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
-    """Drive Camoufox on the computer: navigate, click, type, scroll, screenshot, tabs, download."""
+BROWSE_ACTIONS = ("open", "click", "type", "press", "hover", "select", "scroll", "screenshot",
+                  "accessibility", "tabs", "new_tab", "switch_tab", "download", "upload", "eval",
+                  "wait_for", "text", "html", "cookies", "back", "forward", "reload", "status", "close")
+BROWSE_SOCKET = "/tmp/blackthorn_browser/browse.sock"
+BROWSE_STORAGE = "/tmp/blackthorn_browser/storage.json"
+BROWSE_LOG = "/tmp/bt_browse_daemon.log"
+
+
+def _browse_request(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate tool arguments into a controller request."""
     action = str(args.get("action") or "open").lower()
-    if action not in ("open", "click", "type", "scroll", "screenshot", "accessibility", "tabs", "download", "close"):
-        return _fail("action must be one of open, click, type, scroll, screenshot, accessibility, tabs, download, close")
-    url = str(args.get("url") or "").strip()
-    if action in ("open", "download"):
-        if not url.startswith(("http://", "https://")) or len(url) > 2000:
-            return _fail("url must start with http:// or https://")
-    elif url and not url.startswith(("http://", "https://")):
-        return _fail("url must start with http:// or https://")
-    if action in ("click", "type") and not str(args.get("selector") or "").strip():
-        return _fail(f"{action} requires a CSS selector")
-    timeout_ms = max(3000, min(90000, int(args.get("timeout_ms") or 25000)))
     request: Dict[str, Any] = {
-        "action": action, "timeout_ms": timeout_ms, "max_chars": 6000,
-        "storage": "/tmp/blackthorn_browser/storage.json",
+        "action": action,
+        "timeout_ms": max(3000, min(90000, int(args.get("timeout_ms") or 25000))),
+        "max_chars": int(args.get("max_chars") or 6000),
+        "storage": BROWSE_STORAGE,
     }
-    for key in ("url", "selector", "text", "scroll_px", "wait_ms", "full_page", "download_path", "close_tab"):
+    for key in ("url", "selector", "text", "value", "script", "key", "path", "state",
+                "scroll_px", "wait_ms", "full_page", "download_path", "close_tab", "tab",
+                "depth", "cookie", "clear", "submit"):
         if args.get(key) not in (None, ""):
             request[key] = args[key]
-    if args.get("submit"):
-        request["submit"] = True
     if args.get("screenshot"):
         request["screenshot"] = f"{SCREENSHOT_DIR}/shot-{time.time_ns()}.png"
-    await _upload(ctx, "browse.py")
-    # A fresh sandbox has neither the Camoufox package nor its bundle, and paying for both inside
-    # this call outlasts the tool's budget. The warm-up job provisions them once and leaves a
-    # marker; this call waits for that marker rather than racing it.
-    ready = "/workspace/.blackthorn/browser_ready"
-    probe = await ctx.computer.call(
-        "/computer/exec",
-        {"command": f"test -s {ready} && echo ready; pgrep -f 'browse[.]py --warm' >/dev/null && echo warming",
-         "timeout_seconds": 20, "cwd": "."}, timeout=60.0, idempotent=True)
-    state = str(probe.get("output") or "")
-    if "ready" not in state:
-        if "warming" not in state:
-            warm = (f"mkdir -p {REMOTE_BIN} && nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 {REMOTE_BIN}/browse.py "
-                    f"--warm > /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
-            await ctx.computer.call("/computer/exec", {"command": warm, "timeout_seconds": 30, "cwd": "."},
-                                    timeout=90.0, idempotent=False)
-        for _ in range(96):  # a cold sandbox provisions once; later calls see the marker
-            await asyncio.sleep(5)
-            check = await ctx.computer.call(
-                "/computer/exec", {"command": f"test -s {ready} && echo ready", "timeout_seconds": 20, "cwd": "."},
-                timeout=60.0, idempotent=True)
-            if "ready" in str(check.get("output") or ""):
-                break
-    payload = base64.b64encode(json.dumps(request).encode()).decode()
-    out, rc = "/tmp/bt_browse.out", "/tmp/bt_browse.rc"
-    # Run detached and poll. One request held open for the whole browser start is at the mercy of
-    # the transport: a single dropped connection lost a completed session and reported ReadError
-    # with no page. Short polls also survive a sandbox that pauses mid-call, because the job keeps
-    # running on the computer. The result is the JSON line itself, so a missing exit-code file
-    # (the job was killed with the shell) is not mistaken for a missing result.
-    # Every exec carries the identity shim in LD_PRELOAD, and a Python process started with it
-    # hangs part-way through the browser launch (a 6-second page became an unbounded wait).
-    # The browser does not need the shim: Camoufox spoofs the fingerprint it exists to hide.
-    script = f"env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py {payload}"
-    cmd = (f"mkdir -p {SCREENSHOT_DIR} && rm -f {out} {rc} && "
-           f"nohup bash -c 'timeout 330 {script} > {out} 2>&1; echo $? > {rc}' >/dev/null 2>&1 & echo started")
-    started = await ctx.computer.call("/computer/exec", {"command": cmd, "timeout_seconds": 30, "cwd": "."},
-                                      timeout=90.0, idempotent=False)
-    if "started" not in str(started.get("output") or ""):
-        started = None
-    output = ""
-    found = None
-    for attempt in range(170):
-        await asyncio.sleep(2)
-        if started is None and attempt >= 3:
-            # The detached job never began; run it in the foreground instead of waiting for nothing.
-            data = await ctx.computer.call("/computer/exec",
-                                           {"command": f"timeout 330 {script}", "timeout_seconds": 340, "cwd": "."},
-                                           timeout=360.0, idempotent=False)
-            output = str(data.get("output") or "")
-            break
+    return request
+
+
+def _last_json(text: str) -> Optional[Dict[str, Any]]:
+    for line in reversed(str(text or "").strip().splitlines()):
         try:
-            poll = await ctx.computer.call("/computer/exec",
-                                           {"command": f"cat {rc} 2>/dev/null; echo __SEP__; cat {out} 2>/dev/null",
-                                            "timeout_seconds": 30, "cwd": "."},
-                                           timeout=60.0, idempotent=True)
-        except Exception:  # noqa: BLE001 - a dropped poll is not a failed browse
-            continue
-        text = str(poll.get("output") or "")
-        done, _, body = text.partition("__SEP__")
-        output = body
-        for line in reversed(body.strip().splitlines()):
-            try:
-                candidate = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(candidate, dict) and "ok" in candidate:
-                found = candidate
-                break
-        if found is not None or done.strip():
-            break
-    data = {"output": output}
-    raw = str(data.get("output") or "").strip().splitlines()
-    result = None
-    for line in reversed(raw):
-        try:
-            parsed = json.loads(line)
+            candidate = json.loads(line)
         except ValueError:
             continue
-        if isinstance(parsed, dict) and "ok" in parsed:
-            result = parsed
-            break
+        if isinstance(candidate, dict) and "ok" in candidate:
+            return candidate
+    return None
+
+
+async def _browse_send(ctx: ToolContext, request: Dict[str, Any], timeout: float = 220.0) -> Optional[Dict[str, Any]]:
+    """Ask the live browser session, if one is running."""
+    payload = base64.b64encode(json.dumps(request).encode()).decode()
+    data = await ctx.computer.call(
+        "/computer/exec",
+        {"command": f"env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py send {BROWSE_SOCKET} {payload}",
+         "timeout_seconds": int(timeout), "cwd": "."},
+        timeout=timeout + 40, idempotent=True)
+    return _last_json(str(data.get("output") or ""))
+
+
+def _daemon_ready_failure(text: str) -> Optional[str]:
+    """Return the reason a session daemon said it could not start, if it said so.
+
+    Without this the tool polls a socket that will never appear for the whole timeout and
+    reports "did not start in time", which hides the actual cause (a missing library, no
+    disk space) that the daemon had already printed.
+    """
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if payload.get("action") == "daemon_ready" and payload.get("ok") is False:
+            return str(payload.get("error") or "the browser session refused to start")[:300]
+    return None
+
+
+async def _browse_start(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, Any]:
+    """Start the session daemon (it provisions the browser on a cold computer)."""
+    options = base64.b64encode(json.dumps(
+        {"socket": BROWSE_SOCKET, "idle": 1800, "storage": BROWSE_STORAGE}).encode()).decode()
+    command = (f"mkdir -p {REMOTE_BIN} {os.path.dirname(BROWSE_SOCKET)} {SCREENSHOT_DIR} && "
+               f"nohup env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py serve {options} "
+               f">> {BROWSE_LOG} 2>&1 & echo started")
+    await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": "."},
+                            timeout=120.0, idempotent=False)
+    deadline = time.monotonic() + wait_s
+    delay = 2.0
+    while time.monotonic() < deadline:
+        await asyncio.sleep(delay)
+        log = await ctx.computer.call("/computer/exec",
+                                      {"command": f"tail -c 4000 {BROWSE_LOG} 2>/dev/null",
+                                       "timeout_seconds": 20, "cwd": "."},
+                                      timeout=60.0, idempotent=True)
+        failure = _daemon_ready_failure(str(log.get("output") or ""))
+        if failure:
+            return {"ok": False, "error": failure}
+        delay = min(10.0, delay + 1.0)
+        probe = await _browse_send(ctx, {"action": "status"}, timeout=60)
+        if probe and probe.get("ok"):
+            return {"ok": True, "status": probe}
+        if probe and probe.get("error_kind") not in (None, "no_session"):
+            return {"ok": False, "error": probe.get("error") or "browser session failed to start"}
+    return {"ok": False, "error": "the browser session did not start in time"}
+
+
+async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Drive Camoufox on the computer: one browser, many steps."""
+    action = str(args.get("action") or "open").lower()
+    if action not in BROWSE_ACTIONS:
+        return _fail("action must be one of " + ", ".join(BROWSE_ACTIONS))
+    url = str(args.get("url") or "").strip()
+    if url and (not url.startswith(("http://", "https://")) or len(url) > 2000):
+        return _fail("url must start with http:// or https://")
+    if action in ("open", "download") and not url:
+        return _fail(f"{action} requires a url")
+    if action in ("click", "type", "select", "hover", "wait_for") and not (
+            str(args.get("selector") or "").strip() or str(args.get("text") or "").strip()):
+        return _fail(f"{action} requires a selector (or text to target)")
+    if action == "press" and not str(args.get("key") or "").strip():
+        return _fail("press requires a key such as Enter or Tab")
+    if action == "eval" and not str(args.get("script") or "").strip():
+        return _fail("eval requires a script")
+    if action == "upload" and not (str(args.get("selector") or "").strip()
+                                   and str(args.get("path") or "").strip()):
+        return _fail("upload requires a selector and a path")
+
+    await _upload(ctx, "browse.py")
+    request = _browse_request(args)
+    notes: List[str] = []
+
+    # Warm path: one round trip to the session that is already running. A session lives for
+    # 30 idle minutes, so every step after the first is a sub-second call instead of a browser
+    # launch, and — the actual point — the page from the previous step is still there.
+    result = await _browse_send(ctx, request)
+    if result is None or result.get("error_kind") == "no_session":
+        started = await _browse_start(ctx)
+        if not started.get("ok"):
+            return _fail(f"browser session unavailable: {started.get('error')}",
+                         {"kind": "browser_session"})
+        notes.append("started the browser session")
+        result = await _browse_send(ctx, request, timeout=300)
     if result is None:
-        return _fail("browser produced no result", {"kind": "browser", "output": "\n".join(raw)[-300:]})
+        return _fail("browser produced no result", {"kind": "browser"})
+
     if not result.get("ok"):
-        kind = str(result.get("error_kind", "error"))
-        detail = str(result.get("error", ""))[:300]
-        notes = "; ".join(result.get("notes") or [])
+        kind = str(result.get("error_kind") or "error")
+        detail = str(result.get("error") or "")[:300]
+        if kind == "no_session":
+            return _fail("the browser session was not reachable; retry the call", {"kind": "browser_session"})
         if kind in ("dependency", "error") and ("launch" in detail.lower() or "browser process" in detail.lower()):
             # The browser repairs itself (temp roots, system libraries, bundle refetch) and retries
             # before this point, so a launch error here means the repair did not hold. Say what is
             # wrong in terms the next step can act on, instead of pasting a driver traceback.
             kind = "dependency"
             detail = ("the browser could not start on the computer after automatic repair "
-                      f"({detail[:180]}). Notes: {notes[:200] or 'none'}")
+                      f"({detail[:180]}). Notes: {'; '.join(result.get('notes') or [])[:200] or 'none'}")
         return _fail(f"browse {kind}: {detail}",
-                     data={"kind": "browser_" + kind, "attempts": result.get("attempts"),
-                           "notes": notes[:400]})
-    notes = "; ".join(result.get("notes") or [])
-    if action in ("tabs", "download", "close"):
-        return ToolResult(ok=True, content=json.dumps({k: v for k, v in result.items() if k != "notes"},
-                                                      ensure_ascii=False)[:4000],
-                          summary=f"browser {action}", data={"action": action, **{k: result.get(k) for k in
-                                 ("path", "bytes", "closed") if k in result}})
-    text, cut = clip(str(result.get("text") or ""), ctx.settings.tool_result_chars, "ends")
+                     data={"kind": "browser_" + kind, "notes": "; ".join(result.get("notes") or [])[:400]})
+
+    notes.extend(str(note) for note in (result.get("notes") or []))
+    note_text = f" | notes: {'; '.join(notes)}" if notes else ""
+    session = result.get("session") or {}
+    steps = f" (browser step {session.get('actions')}, session up {session.get('uptime_s')}s)" if session else ""
+
+    if action == "status":
+        return ToolResult(ok=True, summary=f"browser session live={result.get('live')}",
+                          content=(f"Browser session live={result.get('live')} url={result.get('url')} "
+                                   f"tabs={result.get('tabs')} steps={result.get('actions')} "
+                                   f"uptime={result.get('uptime_s')}s{note_text}"),
+                          data={"action": "status", "live": result.get("live"), "url": result.get("url")})
+    if action in ("tabs", "download", "close", "cookies", "new_tab", "switch_tab", "press",
+                  "hover", "select", "upload", "wait_for", "back", "forward", "reload"):
+        body = json.dumps({k: v for k, v in result.items() if k not in ("notes", "session")},
+                          ensure_ascii=False)
+        return ToolResult(ok=True, content=body[:4000],
+                          summary=f"browser {action}{steps}",
+                          data={"action": action, **{k: result.get(k) for k in ("path", "bytes", "closed",
+                                                                                "count", "tab_index")
+                                                     if k in result}})
+    if action in ("text", "html", "eval"):
+        key = {"text": "text", "html": "html", "eval": "value"}[action]
+        value = result.get(key)
+        rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        rendered = clip(rendered or "", ctx.settings.tool_result_chars, "ends")[0]
+        return ToolResult(ok=True, content=f"{result.get('url') or ''}{note_text}\n\n{rendered}",
+                          summary=f"browser {action}{steps}", data={"action": action})
+
+    text, _cut = clip(str(result.get("text") or ""), ctx.settings.tool_result_chars, "ends")
     links = "\n".join(f"- {l.get('text') or '(no text)'} {l.get('href')}" for l in (result.get("links") or [])[:15])
     shot = f"\nScreenshot saved: {result['screenshot']}" if result.get("screenshot") else ""
     captcha = result.get("captcha") or {}
@@ -306,13 +358,10 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     accessibility = (f"\nAccessibility snapshot:\n{json.dumps(result.get('accessibility'), ensure_ascii=False)[:1800]}"
                      if result.get("accessibility") else "")
     content = (f"{result.get('title')}\nURL: {result.get('final_url')} (HTTP {result.get('status')})"
-               f"{' | notes: ' + notes if notes else ''}{shot}{challenge}{accessibility}\n\n{text}\n\nLinks:\n{links}")
-    return ToolResult(ok=True, content=content, summary=f"browsed {result.get('final_url', url)}",
-                      truncated=cut or bool(result.get("text_truncated")),
-                      data={"final_url": result.get("final_url"), "status": result.get("status"),
-                            "screenshot": result.get("screenshot"), "elapsed_s": result.get("elapsed_s"),
-                            "captcha": bool(captcha.get("present")),
-                            "text": str(result.get("text") or "")[:2000]})
+               f"{note_text}{steps}{shot}{challenge}{accessibility}\n\n{text}\n\nLinks:\n{links}")
+    return ToolResult(ok=True, content=content,
+                      summary=f"browsed {result.get('final_url') or url}{steps}",
+                      data={"action": action, "url": result.get("final_url"), "status": result.get("status")})
 
 
 async def cyber_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -541,26 +590,38 @@ def specs() -> List[ToolSpec]:
                  {"type": "object", "properties": {}}, cyber_preflight, timeout=330.0,
                  describe=lambda a: "registry preflight"),
         ToolSpec("browse",
-                 "Drive the Camoufox stealth browser on the computer. action=open navigates and returns title, URL, "
-                 "status, visible text, links and any bot-challenge it detects; click/type/scroll interact with a "
-                 "page (>selector<, >text<); screenshot saves a PNG; accessibility returns a bounded accessibility "
-                 "tree; tabs lists/closes tabs; download saves a file under the workspace. Use web_search for plain "
-                 "research and browse for JavaScript pages, logins and forms.",
+                 "Control the Camoufox stealth browser on the computer. One browser stays open between calls, so you "
+                 "can drive it step by step: open a page, then click/type/press/select/hover on it, read it back with "
+                 "text/html/eval, and open extra tabs — each call acts on the same live session (no url needed after "
+                 "open). open returns title, URL, status, visible text, links and any bot-challenge; eval runs "
+                 "JavaScript and returns its value; cookies reads/writes the session cookies (logins persist); "
+                 "screenshot saves a PNG; accessibility returns a bounded accessibility tree; download saves a file; "
+                 "upload fills a file input; status reports the live session. Use web_search for plain research and "
+                 "browse for JavaScript pages, logins, forms and multi-step workflows.",
                  {"type": "object", "properties": {
-                     "url": {"type": "string", "maxLength": 2000},
-                     "action": {"type": "string", "enum": ["open", "click", "type", "scroll", "screenshot",
-                                                           "accessibility", "tabs", "download", "close"],
-                                "default": "open"},
-                     "selector": {"type": "string", "maxLength": 300},
-                     "text": {"type": "string", "maxLength": 4000},
+                     "url": {"type": "string", "maxLength": 2000,
+                             "description": "Page to open. Optional on most actions; omit after open to stay put."},
+                     "action": {"type": "string", "enum": list(BROWSE_ACTIONS), "default": "open"},
+                     "selector": {"type": "string", "maxLength": 300,
+                                  "description": "CSS selector of the element to act on."},
+                     "text": {"type": "string", "maxLength": 4000,
+                              "description": "For type: the text to enter. For click/hover/wait_for: visible text to target."},
+                     "value": {"type": "string", "maxLength": 500, "description": "Option value for select."},
+                     "script": {"type": "string", "maxLength": 4000, "description": "JavaScript for eval."},
+                     "key": {"type": "string", "maxLength": 40, "description": "Key name for press, e.g. Enter, Tab, Escape."},
+                     "path": {"type": "string", "maxLength": 500, "description": "Local file path for upload."},
+                     "cookie": {"type": "object", "description": "Cookie to set, e.g. {name, value}. Domain/url is filled in."},
+                     "clear": {"type": "boolean", "default": False, "description": "With cookies: clear the jar."},
+                     "tab": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Tab index for switch_tab."},
                      "submit": {"type": "boolean", "default": False},
                      "scroll_px": {"type": "integer", "minimum": -20000, "maximum": 20000, "default": 800},
                      "wait_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
                      "download_path": {"type": "string", "maxLength": 300},
                      "close_tab": {"type": "integer", "minimum": 0, "maximum": 50},
                      "full_page": {"type": "boolean", "default": False},
+                     "max_chars": {"type": "integer", "minimum": 500, "maximum": 20000, "default": 6000},
                      "timeout_ms": {"type": "integer", "minimum": 3000, "maximum": 90000, "default": 25000},
                      "screenshot": {"type": "boolean", "default": False}},
                   "required": []},
-                 browse, timeout=900.0, kind="net", describe=lambda a: str(a.get("url") or "")),
+                 browse, timeout=900.0, kind="net", describe=lambda a: str(a.get("url") or a.get("action") or "")),
     ]

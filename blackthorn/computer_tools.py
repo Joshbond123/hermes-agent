@@ -19,11 +19,19 @@ from typing import Any, Dict, Optional
 log = logging.getLogger("blackthorn.tools")
 
 ASSETS = Path(__file__).with_name("computer_assets") / "tools"
+# browse.py sits one level up from the tool scripts, not with them.
+BROWSER_ASSET = Path(__file__).with_name("computer_assets") / "browse.py"
 STATE_DIR = ".blackthorn-tools"
 MARKER = "ready.json"
 CHUNK = 32_000
 REQUIRED_BINARIES = ("nmap", "sqlmap", "hydra", "gobuster", "ffuf", "john", "dirb", "tcpdump",
                      "whois", "nc", "masscan", "dig", "rg", "jq")
+# The browser lives beside the toolset so boot can warm it: cold, Camoufox costs a pip install
+# plus a ~200 MB bundle download, and paying that inside the first browse made a single page
+# visit take ten minutes.
+BROWSER_HOME = ".blackthorn/bin"
+BROWSER_SOCKET = "/tmp/blackthorn_browser/browse.sock"
+BROWSER_STORAGE = "/tmp/blackthorn_browser/storage.json"
 REQUIRED_REPOS = ("claude-red", "hackingtool", "anthropic-cyber")
 INSTALL_TIMEOUT_S = 1500.0
 
@@ -110,6 +118,36 @@ class ToolsProvisioner:
             problems.append("skill count changed")
         return {"ok": not problems, "problems": problems, "skills": skills}
 
+    async def prewarm_browser(self, shell: Any) -> Dict[str, Any]:
+        """Start the Camoufox session in the background so the first browse is not a cold start.
+
+        Returns as soon as the job is detached: the browser finishes provision+launch on the
+        machine while the rest of the boot runs, and the ``browse`` tool then finds a live
+        session instead of waiting for a download.
+        """
+        try:
+            await self._put(shell, f"{self.workspace}/{BROWSER_HOME}/browse.py",
+                            BROWSER_ASSET.read_bytes())
+        except Exception as exc:  # noqa: BLE001 - a warm-up miss must never break the boot
+            log.warning("browser controller upload failed: %s", type(exc).__name__)
+            return {"ok": False, "error": f"upload failed: {type(exc).__name__}"}
+        options = base64.b64encode(json.dumps({"socket": BROWSER_SOCKET, "idle": 1800,
+                                               "storage": BROWSER_STORAGE,
+                                               "warm_url": "https://example.com"}).encode()).decode()
+        command = (
+            f"mkdir -p /tmp/blackthorn_browser && "
+            f"if pgrep -f 'browse[.]py serve' >/dev/null; then echo running; else "
+            f"nohup env -u LD_PRELOAD python3 {self.workspace}/{BROWSER_HOME}/browse.py serve {options} "
+            f"> /tmp/bt_browse_daemon.log 2>&1 & echo started; fi")
+        try:
+            res = await shell.exec(command, timeout=120)
+        except Exception as exc:  # noqa: BLE001 - same
+            log.warning("browser prewarm failed: %s", type(exc).__name__)
+            return {"ok": False, "error": f"{type(exc).__name__}"}
+        state = "running" if "running" in str(res.get("stdout") or "") else "started"
+        log.info("browser prewarm on %s: %s", self.workspace, state)
+        return {"ok": True, "state": state}
+
     async def ensure(self, shell: Any, boot: str = "", force: bool = False) -> Dict[str, Any]:
         """Make the toolset present. Cheap on a machine that already has it."""
         async with self._lock:
@@ -127,6 +165,10 @@ class ToolsProvisioner:
                 if check.get("ok"):
                     self._done = boot
                     self.last = {"skills": check.get("skills"), "cached": True}
+                    # Warm the browser even when the toolset is already present: the tools
+                    # live on the image, the browser cache on the volume, and the sandbox may
+                    # have been resumed under a new container.
+                    await self.prewarm_browser(shell)
                     return {"ok": True, **self.last}
             try:
                 await self._put(shell, f"{self.workspace}/{STATE_DIR}/provision.sh", _asset("provision.sh"))
@@ -146,6 +188,7 @@ class ToolsProvisioner:
                 except ValueError:
                     continue
             if info.get("ok"):
+                await self.prewarm_browser(shell)
                 record = {"version": version, "skills": info.get("skills"),
                           "binaries": info.get("binaries"), "repos": info.get("repos")}
                 await self._put(shell, f"{self.workspace}/{STATE_DIR}/{MARKER}",
