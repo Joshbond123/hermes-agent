@@ -67,7 +67,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     # workspace, the installed software and the privacy layer's keys and binaries.
     from .computer_tools import ToolsProvisioner
     from .openhands_computer import CheckpointStore, OpenHandsComputer, SandboxAPI, UnconfiguredComputer
-    from .privacy import PrivacyManager
+    from .privacy import DEFAULT_MODE, PrivacyManager
 
     def _env(*names: str) -> str:
         """First non-empty spelling wins; Proton's config files use the short names."""
@@ -80,9 +80,10 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
     oh_key = _env("OPENHANDS_API_KEY")
     privacy = PrivacyManager(
         store=store,
-        # vpn is the default: a Proton WireGuard exit is not a Tor exit, so services do not refuse
-        # it by address. vpn+tor is one setting away for stronger anonymity.
-        mode=(os.environ.get("BLACKTHORN_PRIVACY_MODE") or "vpn").strip(),
+        # Tor is the exit for everything by default (vpn+tor: a Tor circuit carried over the Proton
+        # tunnel). A site that refuses Tor exits is the one reason to choose plain "vpn"; that is a
+        # single environment variable away, and the layer keeps failing closed either way.
+        mode=(os.environ.get("BLACKTHORN_PRIVACY_MODE") or DEFAULT_MODE).strip(),
         kill_switch=(os.environ.get("BLACKTHORN_PRIVACY_KILL_SWITCH") or "1").strip() not in ("0", "false", "no"),
         proton_private_key=_env("PROTON_WG_PRIVATE_KEY", "PROTON_PRIVATE_KEY"),
         proton_peer_public_key=_env("PROTON_WG_PEER_PUBLIC_KEY", "PROTON_PEER_PUBLIC_KEY"),

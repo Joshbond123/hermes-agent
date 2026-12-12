@@ -37,6 +37,11 @@ ASSET_DIR = Path(__file__).resolve().parent / "computer_assets" / "privacy"
 REMOTE_DIR = "/workspace/privacy"
 REMOTE_SCRIPT = f"{REMOTE_DIR}/privacy.sh"
 MODES = ("vpn", "vpn+tor")
+# Tor is the exit by default: every outbound connection from the computer leaves through a Tor
+# circuit, carried over the Proton tunnel (vpn+tor), so the exit a site sees is a Tor exit and the
+# path to it is a VPN rather than the sandbox's own address. ``vpn`` remains one setting away for a
+# site that refuses Tor exits; ``BLACKTHORN_PRIVACY_MODE`` overrides this on a deployment.
+DEFAULT_MODE = "vpn+tor"
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -70,7 +75,7 @@ class PrivacyError(RuntimeError):
 class PrivacyManager:
     """Owns the privacy layer of one computer (upload, apply, report, switch mode)."""
 
-    def __init__(self, *, store: Any = None, mode: str = "vpn+tor", kill_switch: bool = True,
+    def __init__(self, *, store: Any = None, mode: str = DEFAULT_MODE, kill_switch: bool = True,
                  proton_private_key: str = "", proton_peer_public_key: str = "", proton_endpoint: str = "",
                  proton_address: str = "10.2.0.2/32", proton_dns: str = "10.2.0.1",
                  exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR, verify_ttl: int = 1800):
