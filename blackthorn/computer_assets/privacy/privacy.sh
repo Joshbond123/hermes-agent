@@ -38,6 +38,9 @@ TOR_CONTROL_PORT=9051
 PRIVOXY_PORT=8118
 # Where the firewall sends the agent runtime's own TLS connections; tunnel_proxy.py carries them into the tunnel.
 TUNNEL_PROXY_PORT=25346
+# A second relay, for traffic that would otherwise bypass the proxy entirely (curl --noproxy,
+# a program with its own stack): it reads the original destination and dials Tor's SOCKS port.
+TOR_RELAY_PORT=9041
 BIN="$STATE_DIR/bin"
 WP_CONF="$STATE_DIR/proton.conf"
 TORRC="$STATE_DIR/torrc"
@@ -309,6 +312,30 @@ start_tunnel_proxy() {
   return 1
 }
 
+# Traffic that ignores the proxy still has to leave through Tor. This relay is the transparent
+# path: nftables redirects the connection here, the relay recovers the address the program meant
+# to reach and dials it through Tor's SOCKS port.
+tor_relay_running() { port_up "$TOR_RELAY_PORT"; }
+
+start_tor_relay() {
+  tor_relay_running && return 0
+  setsid python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" serve --listen "127.0.0.1:$TOR_RELAY_PORT" \
+    --socks "127.0.0.1:$TOR_SOCKS_PORT" >> "$STATE_DIR/tor_relay.log" 2>&1 < /dev/null 9>&- &
+  local i=0
+  while [ "$i" -lt 10 ]; do
+    tor_relay_running && return 0
+    sleep 0.5
+    i=$((i + 1))
+  done
+  log "tor relay did not start"
+  return 1
+}
+
+stop_tor_relay() {
+  pkill -f "tunnel_proxy.py serve --listen 127.0.0.1:$TOR_RELAY_PORT" >/dev/null 2>&1 || true
+  return 0
+}
+
 # A connection the agent runtime opened before the rules existed keeps its route until it is
 # closed. Closing it is safe: the runtime opens it again, and this time the firewall sends it
 # through the tunnel.
@@ -327,6 +354,14 @@ apply_kill() {
   ip="$(endpoint_ip)"
   port="$(endpoint_port)"
   [ -n "$ip" ] && [ -n "$port" ] || { log "cannot read the WireGuard endpoint; kill switch not applied"; return 1; }
+  # Where unproxied TCP goes. With Tor as the exit it goes to the Tor relay, so a program that
+  # ignores the proxy cannot leave by the VPN instead; in plain vpn mode the tunnel's own proxy
+  # keeps that traffic on the VPN. Root stays unredirected in both modes: the leak probe runs as
+  # root and must keep measuring the rule, not the relay.
+  local redirect_to="$TUNNEL_PROXY_PORT"
+  if [ "$MODE" = "vpn+tor" ]; then
+    redirect_to="$TOR_RELAY_PORT"
+  fi
   as_root nft delete table inet blackthorn >/dev/null 2>&1
   as_root nft -f - <<EOF
 table inet blackthorn {
@@ -338,7 +373,9 @@ table inet blackthorn {
     # without using the proxy. Those are the only connections a regular user makes unproxied, so
     # send them through the tunnel instead of letting them leave directly. Root is not redirected:
     # the leak check's own direct probe runs as root and must keep measuring the rule, not the relay.
-    meta skuid != 0 ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16 } tcp dport 443 redirect to :$TUNNEL_PROXY_PORT
+    # Every port, not just 443: the exit is a property of the machine, not of one well-known port.
+    # DNS (53) is handled by the rule above.
+    meta skuid != 0 ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16 } tcp dport != 53 redirect to :$redirect_to
   }
   chain in {
     type filter hook input priority 0; policy drop;
@@ -542,8 +579,9 @@ emit_status() {
       ok="true"
     fi
   fi
-  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
+  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","tor_relay":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
     "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" "$(proxy_running && echo up || echo down)" \
+    "$(tor_relay_running && echo up || echo down)" \
     "$exit_ip" "$tor_ip" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
     "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" \
     "$tundns" "$fails" "$restarts" > "$STATUS.tmp"
@@ -598,6 +636,32 @@ verify() {
   # environment: without both, this "direct" probe silently measures the proxy and reports a leak
   # that is not there (found live: it returned a Tor exit address).
   direct="$(curl -q --noproxy '*' -s --connect-timeout 4 --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+  # The exit is Tor for *all* traffic only if a program that ignores the proxy still leaves by
+  # Tor. Measured as the sandbox user, because root is deliberately unredirected so the probe
+  # above can measure the rule. With Tor as the exit the redirect must land the request on a Tor
+  # exit; anything else (the VPN's address, the sandbox's own) breaks the promise.
+  local bypass_ip="" bypass="skipped"
+  if [ "$MODE" = "vpn+tor" ]; then
+    local as_agent=()
+    if command -v setpriv >/dev/null 2>&1; then
+      as_agent=(setpriv --reuid=openhands --regid=openhands --clear-groups)
+    elif command -v runuser >/dev/null 2>&1; then
+      as_agent=(runuser -u openhands --)
+    fi
+    if [ "${#as_agent[@]}" -gt 0 ]; then
+      local bypass_out
+      bypass_out="$("${as_agent[@]}" curl -q --noproxy '*' -s --connect-timeout 6 --max-time 30 \
+        https://check.torproject.org/api/ip 2>/dev/null || true)"
+      bypass_ip="$(printf '%s' "$bypass_out" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
+      if printf '%s' "$bypass_out" | grep -q '"IsTor":true'; then
+        bypass="tor"
+      elif [ -n "$bypass_out" ]; then
+        bypass="leaked"
+      else
+        bypass="blocked"
+      fi
+    fi
+  fi
   while [ "$i" -lt 8 ]; do
     vpn="$(exit_ip_via_tunnel)"
     [ -n "$vpn" ] && break
@@ -699,12 +763,18 @@ verify() {
   [ "$failover" = held ] || passed=false
   if [ "$MODE" = "vpn+tor" ]; then
     { [ "$tor_ok" = true ] && [ -n "$tor" ]; } || passed=false
+    # A bypass that turns out blocked is acceptable (nothing left); one that leaves by anything
+    # other than Tor is not, and neither is a probe that could not be run at all.
+    case "$bypass" in
+      tor|blocked) ;;
+      *) passed=false ;;
+    esac
   fi
   case "$webrtc" in LEAK*|not_verified*) passed=false ;; esac
   cat > "$STATE_DIR/verify.json.tmp" <<EOF
 {"passed":$passed,"at":$now,"boot_id":"$boot","profile_sha":"$(profile_sha)","mode":"$MODE",
  "direct_egress":"$([ -z "$direct" ] && echo blocked || echo "$direct")",
- "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,
+ "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,"proxy_bypass":"$bypass","proxy_bypass_exit_ip":"$bypass_ip",
  "dns_resolver_ip":"$dns_ip","dns_tunneled":$dns_ok,
  "ipv6_egress":"$([ -z "$v6" ] && echo blocked || echo "$v6")",
  "kill_switch":$ks,"kill_switch_failover":"$failover","tunnel_dns":"$tundns","restarts":$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0),
@@ -757,8 +827,10 @@ apply() {
   start_tor || log "tor did not bootstrap; system DNS will be unavailable"
   if [ "$MODE" = "vpn+tor" ]; then
     start_privoxy || log "privoxy did not start"
+    start_tor_relay || log "tor relay did not start; unproxied traffic would not exit through Tor"
   else
     stop_privoxy || true
+    stop_tor_relay || true
   fi
   write_proxy_env
   write_installer_proxy "$( [ "$MODE" = "vpn+tor" ] && echo "http://127.0.0.1:$PRIVOXY_PORT" || echo "http://127.0.0.1:$WP_HTTP_PORT" )"
@@ -892,6 +964,7 @@ off() {
   pkill -x wireproxy >/dev/null 2>&1
   pkill -x tor >/dev/null 2>&1
   as_root pkill -x privoxy >/dev/null 2>&1
+  stop_tor_relay || true
   log "privacy layer stopped"
 }
 

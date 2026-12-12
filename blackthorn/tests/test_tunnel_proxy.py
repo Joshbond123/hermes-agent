@@ -92,14 +92,20 @@ async def test_handshake_fails_when_the_tunnel_cannot_reach_the_destination():
         writer.close()
 
 
-def test_firewall_redirects_only_regular_users_tls_and_only_to_public_addresses():
+def test_firewall_redirects_only_regular_users_traffic_and_only_to_public_addresses():
     rules = PRIVACY_SH[PRIVACY_SH.index("apply_kill() {"):PRIVACY_SH.index("drop_kill() {")]
-    line = next(l.strip() for l in rules.splitlines() if "redirect to :$TUNNEL_PROXY_PORT" in l)
+    line = next(l.strip() for l in rules.splitlines() if "redirect to :$redirect_to" in l)
     # Root is excluded so the leak check's direct probe keeps measuring the firewall itself.
     assert line.startswith("meta skuid != 0 ")
-    assert "tcp dport 443 redirect to :$TUNNEL_PROXY_PORT" in line
+    # Every port but 53 (which the DNS rule above owns): the exit is a property of the machine,
+    # not of one well-known port, so `curl --noproxy` cannot pick a different door.
+    assert "tcp dport != 53 redirect to :$redirect_to" in line
     for private in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8"):
         assert private in line, private
+    # Where it points is the mode's decision: the tunnel proxy when the VPN is the exit, the Tor
+    # relay when Tor is (the relay dials Tor's SOCKS port, so the request really leaves by Tor).
+    assert 'local redirect_to="$TUNNEL_PROXY_PORT"' in rules
+    assert 'redirect_to="$TOR_RELAY_PORT"' in rules
     # The two drop rules the security policy verifies are still there.
     assert "ip daddr 169.254.0.0/16 drop" in rules and "ip daddr 10.0.0.0/8 drop" in rules
 

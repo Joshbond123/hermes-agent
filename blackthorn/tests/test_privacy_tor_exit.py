@@ -145,3 +145,45 @@ def test_a_sandbox_that_remembers_another_mode_is_told_the_new_one():
     except RuntimeError:
         pass
     assert any("mode vpn+tor" in c for c in shell.commands), shell.commands
+
+
+# ------------------------------------------------------- every exit, not just the polite ones
+def _script() -> str:
+    from blackthorn.privacy import ASSET_DIR
+
+    return (ASSET_DIR / "privacy.sh").read_text()
+
+
+def test_unproxied_traffic_is_redirected_into_tor_not_into_the_vpn():
+    """Found live: `curl --noproxy` left by the VPN address while the report said Tor."""
+    source = _script()
+    assert 'redirect_to="$TUNNEL_PROXY_PORT"' in source
+    assert 'if [ "$MODE" = "vpn+tor" ]; then\n    redirect_to="$TOR_RELAY_PORT"' in source
+    assert "redirect to :$redirect_to" in source
+    assert "redirect to :$TUNNEL_PROXY_PORT" not in source, "the tunnel proxy must not be the fixed target"
+
+
+def test_the_redirect_covers_every_port_and_leaves_root_alone():
+    source = _script()
+    assert "tcp dport != 53 redirect to :$redirect_to" in source, "53 belongs to the DNS rule"
+    assert "meta skuid != 0" in source, "root stays unredirected so the leak probe measures the rule"
+
+
+def test_a_second_relay_carries_bypass_traffic_through_tor_socks():
+    source = _script()
+    assert "TOR_RELAY_PORT=9041" in source
+    assert '--listen "127.0.0.1:$TOR_RELAY_PORT"' in source
+    assert '--socks "127.0.0.1:$TOR_SOCKS_PORT"' in source
+    assert "start_tor_relay" in source and "stop_tor_relay" in source
+
+
+def test_the_leak_probe_measures_a_proxy_bypassing_request_as_the_sandbox_user():
+    source = _script()
+    assert 'bypass_out="$("${as_agent[@]}" curl -q --noproxy' in source.replace("\n        ", "")
+    assert 'bypass="leaked"' in source
+    assert 'case "$bypass" in\n      tor|blocked)' in source, "a leak must fail the gate"
+    assert '"proxy_bypass":"$bypass"' in source
+
+
+def test_status_reports_the_tor_relay():
+    assert '"tor_relay":"%s"' in _script()
