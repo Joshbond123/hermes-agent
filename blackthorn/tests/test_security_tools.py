@@ -231,3 +231,72 @@ def test_browser_skips_install_when_rebuildable_cache_is_present(tmp_path, monke
     notes = []
     helper._ensure_runtime(notes)
     assert not any('restored' in note or 'downloaded' in note for note in notes)
+
+
+@pytest.mark.asyncio
+async def test_the_browser_script_is_uploaded_once_per_process(fixture_root):
+    """Re-uploading 60 KB on every action was most of a browse call's latency."""
+    from blackthorn.tools import security as sec
+
+    uploads = []
+
+    class Computer:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, path, payload=None, *, method="POST", timeout=90.0, idempotent=True):
+            self.calls.append((path, payload))
+            if path == "/computer/write_file":
+                uploads.append(payload["path"])
+                return {"ok": True, "path": payload["path"], "bytes": 1}
+            command = str(payload.get("command") or "")
+            if "test -s" in command:          # the upload's own verification
+                return {"ok": True, "exit_code": 0, "output": "present"}
+            return {"ok": True, "exit_code": 0,
+                    "output": '{"ok": true, "action": "status", "live": true, "actions": 1}'}
+
+    sec._BROWSE_SYNCED.clear()
+    comp = Computer()
+    ctx = _ctx(comp)
+    first = await sec.browse({"action": "status"}, ctx)
+    after_first = len(comp.calls)
+    second = await sec.browse({"action": "status"}, ctx)
+    assert first.ok and second.ok
+    assert uploads == [f"{sec.REMOTE_BIN}/browse.py"], uploads
+    # The first call uploads (write + verification) and then asks the session; every call
+    # after it is a single exec, which is what makes a step fast.
+    later = comp.calls[after_first:]
+    assert [c[0] for c in later] == ["/computer/exec"], later
+
+
+@pytest.mark.asyncio
+async def test_a_lost_session_re_uploads_the_script_before_starting(fixture_root):
+    """A sandbox that lost browse.py repairs itself instead of failing forever."""
+    from blackthorn.tools import security as sec
+
+    uploads = []
+    state = {"sends": 0}
+
+    class Computer:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, path, payload=None, *, method="POST", timeout=90.0, idempotent=True):
+            self.calls.append((path, payload))
+            if path == "/computer/write_file":
+                uploads.append(payload["path"])
+                return {"ok": True, "path": payload["path"], "bytes": 1}
+            command = str(payload.get("command") or "")
+            if " send " in command:
+                state["sends"] += 1
+                if state["sends"] == 1:      # first probe: nothing is listening
+                    return {"ok": True, "exit_code": 0,
+                            "output": '{"ok": false, "error_kind": "no_session", "error": "none"}'}
+                return {"ok": True, "exit_code": 0, "output": '{"ok": true, "action": "status", "live": true}'}
+            return {"ok": True, "exit_code": 0, "output": "started"}
+
+    sec._BROWSE_SYNCED.clear()
+    comp = Computer()
+    result = await sec.browse({"action": "status"}, _ctx(comp))
+    assert result.ok, result.content
+    assert uploads.count(f"{sec.REMOTE_BIN}/browse.py") >= 2, uploads

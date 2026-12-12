@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -196,6 +197,22 @@ def _browse_request(args: Dict[str, Any]) -> Dict[str, Any]:
     return request
 
 
+# browse.py is 60 KB; re-uploading it on every action cost two round trips per step (about
+# 2-3 s of a 4 s call) and the content only changes when the app does. The digest is cached
+# per process; a sandbox that lost the file makes the session unreachable, which is the path
+# that re-uploads it before starting.
+_BROWSE_SYNCED: set = set()
+
+
+async def _sync_browse_script(ctx: ToolContext, force: bool = False) -> str:
+    content = _asset("browse.py")
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    if force or digest not in _BROWSE_SYNCED:
+        await _upload(ctx, "browse.py")
+        _BROWSE_SYNCED.add(digest)
+    return digest
+
+
 def _last_json(text: str) -> Optional[Dict[str, Any]]:
     for line in reversed(str(text or "").strip().splitlines()):
         try:
@@ -245,6 +262,7 @@ async def _browse_start(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, An
     command = (f"mkdir -p {REMOTE_BIN} {os.path.dirname(BROWSE_SOCKET)} {SCREENSHOT_DIR} && "
                f"nohup env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py serve {options} "
                f">> {BROWSE_LOG} 2>&1 & echo started")
+    await _sync_browse_script(ctx, force=True)
     await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": "."},
                             timeout=120.0, idempotent=False)
     deadline = time.monotonic() + wait_s
@@ -288,7 +306,7 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                                    and str(args.get("path") or "").strip()):
         return _fail("upload requires a selector and a path")
 
-    await _upload(ctx, "browse.py")
+    await _sync_browse_script(ctx)
     request = _browse_request(args)
     notes: List[str] = []
 

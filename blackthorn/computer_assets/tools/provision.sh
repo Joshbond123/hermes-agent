@@ -155,7 +155,7 @@ write_index() {
   bin="$(binaries)"
 
   cat > "$INDEX" <<EOF
-# Blackthorn computer — installed tools and skills
+# Installed tools and skills on this computer
 
 $total skills on this machine, offensive and defensive. Use them without asking the user to run anything.
 
