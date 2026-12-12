@@ -209,6 +209,7 @@ def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
     assert calls["restart"] == [True]          # rebuilt, and on the resolving proxy
     # The note names the host that failed, so a failure in the field is diagnosable.
     assert any("could not resolve the name www.armorcode.com" in note for note in calls["notes"])
+    assert session.recovery_notes and "HTTP proxy" in session.recovery_notes[0]
 
 
 def test_a_name_failure_on_a_non_navigation_action_is_reported_not_retried():
@@ -251,3 +252,17 @@ async def test_status_reports_which_exit_the_browser_was_given():
     assert result.ok, result.content
     assert "proxy=socks5://127.0.0.1:9050" in result.content
     assert result.data["proxy"] == "socks5://127.0.0.1:9050"
+
+
+def test_the_error_reply_carries_what_the_recovery_attempted():
+    """A caller that only gets the failure still learns that a rebuild happened."""
+    session = _bare_session()
+    session._act = lambda req, notes, started: (_ for _ in ()).throw(
+        RuntimeError("Page.goto: NS_ERROR_UNKNOWN_HOST"))
+    session.restart = lambda notes: session
+    with pytest.raises(RuntimeError):
+        session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert session.recovery_notes
+    assert "HTTP proxy" in session.recovery_notes[0]
+    # The one-shot path reports this list, so the note survives the raise.
+    assert any("HTTP proxy" in note for note in session.launch_notes)

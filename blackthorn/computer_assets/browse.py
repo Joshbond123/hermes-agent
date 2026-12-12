@@ -858,6 +858,9 @@ class Session:
         # Set when a navigation could not resolve its name: the relaunch then resolves names
         # through the HTTP proxy, which does its own lookup instead of asking SOCKS.
         self.prefer_http_proxy = False
+        # What the browser did to recover, kept on the session so a caller that only sees the
+        # error still learns that a rebuild was tried (and on which exit it ended up).
+        self.recovery_notes: list = []
         self.actions = 0
         self.started_at = time.time()
         # One-shot callers get the launch/provisioning notes in their single reply; a daemon
@@ -954,11 +957,23 @@ class Session:
                 if attempts < 2 and (_is_crash(exc) or (_is_dns_error(exc) and navigates)):
                     if _is_dns_error(exc):
                         self.prefer_http_proxy = True
-                        notes.append(f"the browser could not resolve the name {_host_hint(req)}; "
-                                     "relaunching on the HTTP proxy that resolves it")
+                        self._recover(notes, f"the browser could not resolve the name {_host_hint(req)}; "
+                                             "it was rebuilt on the HTTP proxy that resolves names")
                     self.restart(notes)
                     continue
+                if _is_dns_error(exc) and self.recovery_notes:
+                    self._recover(notes, f"the name {_host_hint(req)} still would not resolve after "
+                                         "the rebuild; the site itself may be down")
+                # A one-shot caller only sees the notes list it handed in, so recovery travel
+                # with the failure instead of staying inside this call.
+                self.launch_notes.extend(n for n in self.recovery_notes if n not in self.launch_notes)
                 raise
+
+    def _recover(self, notes: list, text: str) -> None:
+        """Record a recovery step both in this call's notes and on the session."""
+        if text not in self.recovery_notes:
+            self.recovery_notes.append(text)
+        notes.append(text)
 
     def status(self) -> dict:
         tabs = []
@@ -1380,8 +1395,9 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                         except Exception:
                             pass
                         session = None
+                    recovered = list(getattr(session, "recovery_notes", None) or [])
                     result = {"ok": False, "error_kind": kind, "error": str(exc)[:400],
-                              "notes": notes[-5:]}
+                              "notes": (recovered + notes)[-5:]}
                 _reply(conn, result)
                 if action == "close" or session is None or not session.alive:
                     # The daemon stays up so the next request starts a browser immediately;
