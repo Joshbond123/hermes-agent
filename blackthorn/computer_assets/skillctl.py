@@ -158,7 +158,18 @@ def _rootify(cmd: str) -> str:
 # apt is the most common installer here and its two failure modes are always the same: a lock
 # another apt run holds, and an index that has never been updated on this boot.
 APT_LOCK = "-o DPkg::Lock::Timeout=300"
-APT_ENV = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
+# The image's apt sources list only `main`, so `apt-get install nikto` answered "Unable to locate
+# package" - the escalation was right and the package was simply not in the index. universe is
+# where nikto, gobuster, ffuf and most of the catalogue live, so it is enabled once, idempotently.
+UNIVERSE = ("if grep -qs '^ID=ubuntu' /etc/os-release && ! grep -rsq ' universe' /etc/apt/sources.list "
+            "/etc/apt/sources.list.d/ 2>/dev/null; then "
+            "sed -i -E 's/^(deb .*[[:space:]]main)([[:space:]]*)$/\\1 universe\\2/' /etc/apt/sources.list 2>/dev/null; "
+            "find /etc/apt/sources.list.d -name '*.sources' -exec "
+            "sed -i -E 's/^Components:[[:space:]]*(.*)$/Components: \\1 universe/' {} + 2>/dev/null; "
+            "fi; ")
+# Exported rather than prefixed with `env`: the universe check is a shell construct that must come
+# before any command, and `env X=1 if ...` is not a command at all.
+APT_ENV = "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none;"
 
 
 def _harden_apt(cmd: str) -> str:
@@ -173,11 +184,13 @@ def _harden_apt(cmd: str) -> str:
         else re.sub(r"\bapt\b", "apt-get " + APT_LOCK, cmd)
     if re.search(r"\binstall\b", out) and not re.search(r"(\s-y\b|--yes\b|--assume-yes\b)", out):
         out = re.sub(r"\binstall\b", "install -y", out, count=1)
+    prefix = APT_ENV + " "
     if "update" not in out:
         # A fresh sandbox has never run an update; installing from that index fails with
         # "Unable to locate package". The lock option is already on both commands.
+        prefix += UNIVERSE
         out = f"apt-get {APT_LOCK} update >/dev/null 2>&1; {out}"
-    return APT_ENV + " " + out
+    return prefix + out
 
 
 # Perl modules are where a recipe quietly dies: the distro package is a one-line install, while
@@ -274,7 +287,17 @@ REMEDIES: dict[str, list[str]] = {
         "python3 -c \"import zipfile;zipfile.ZipFile('/tmp/nuclei.zip').extractall('/tmp/nuclei-bin')\" && "
         "install -m 0755 /tmp/nuclei-bin/nuclei /usr/local/bin/nuclei",
     ],
-    "nikto": ["apt-get install -y nikto libxml-writer-perl"],
+    "nikto": [
+        "apt-get install -y nikto libxml-writer-perl",
+        # The upstream tree, with the one Perl module it needs: this is the path that worked on
+        # the live sandbox when the package was not in the index at all.
+        "(apt-get install -y libxml-writer-perl || cpanm --notest --no-man-pages XML::Writer) && "
+        "curl -fsSL --retry 3 -o /tmp/nikto.tgz "
+        "https://github.com/sullo/nikto/archive/refs/heads/master.tar.gz && "
+        "mkdir -p /opt/nikto && tar -xzf /tmp/nikto.tgz -C /opt/nikto --strip-components=1 && "
+        "printf '#!/bin/sh\\nexec perl /opt/nikto/program/nikto.pl \"$@\"\\n' > /usr/local/bin/nikto && "
+        "chmod 0755 /usr/local/bin/nikto /opt/nikto/program/nikto.pl",
+    ],
     "nmap": ["apt-get install -y nmap"],
     "sqlmap": ["apt-get install -y sqlmap"],
     "gobuster": ["apt-get install -y gobuster"],

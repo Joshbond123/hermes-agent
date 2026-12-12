@@ -141,3 +141,30 @@ def _run(root: Path, *args: str, extra_path: str = "", timeout: int = 120) -> di
     lines = [line for line in proc.stdout.strip().splitlines() if line.startswith("{")]
     assert lines, proc.stdout + proc.stderr
     return json.loads(lines[-1])
+
+
+def test_the_generated_install_shell_is_valid_and_enables_universe(escalated):
+    """`env X=1 if ...` is not a command: the universe check must be a real shell prefix.
+
+    The live failure behind this: apt ran as root and answered "Unable to locate package nikto",
+    because the image lists only `main`. The fix has to be syntactically valid shell or the whole
+    install dies before apt starts.
+    """
+    import shlex
+    import subprocess
+
+    prepared = escalated._prepare_install("apt-get install -y nikto")
+    assert "/bin/bash -c " in prepared, prepared
+    script = shlex.split(prepared.split("/bin/bash -c ", 1)[1])[0]
+    assert "universe" in script
+    assert script.startswith("export DEBIAN_FRONTEND"), script[:80]
+    check = subprocess.run(["bash", "-n", "-c", script], capture_output=True, text=True)
+    assert check.returncode == 0, check.stderr[-300:]
+
+
+def test_nikto_has_an_upstream_fallback_when_the_package_is_absent(escalated):
+    """The live sandbox had no nikto package at all; the upstream tree plus its Perl module works."""
+    commands = escalated.REMEDIES["nikto"]
+    assert len(commands) >= 2
+    assert "sullo/nikto" in " ".join(commands)
+    assert "XML::Writer" in " ".join(commands)
