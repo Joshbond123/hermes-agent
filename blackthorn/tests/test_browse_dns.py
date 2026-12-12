@@ -1,0 +1,227 @@
+"""Proxy selection and name-resolution recovery for the browser.
+
+The browser once reported ``NS_ERROR_UNKNOWN_HOST`` in under a second for two ordinary public
+sites while ``getent``, ``dig`` and ``curl`` in the same shell resolved and reached both of them.
+A SOCKS port that accepts a connection is not a proxy that can resolve names, and inside one
+browser a name that failed once keeps failing. These tests pin the selection rule and the
+recovery path so neither can regress silently.
+"""
+from __future__ import annotations
+
+import socket
+import threading
+
+import pytest
+
+from blackthorn.computer_assets import browse
+
+
+# --------------------------------------------------------------------------- fake SOCKS5
+class FakeSocks(threading.Thread):
+    """A SOCKS5 endpoint that either completes the CONNECT or refuses it, by name only."""
+
+    daemon = True
+
+    def __init__(self, status: int = 0):
+        super().__init__()
+        self.status = status
+        self.seen: list = []
+        self._server = socket.socket()
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(1)
+        self.port = self._server.getsockname()[1]
+        self._stop = False
+
+    def run(self) -> None:
+        try:
+            conn, _ = self._server.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(5)
+            greeting = conn.recv(3)
+            self.seen.append(greeting)
+            conn.sendall(b"\x05\x00")
+            header = conn.recv(4)
+            if len(header) < 4 or header[3] != 3:
+                return
+            length = conn.recv(1)[0]
+            host = conn.recv(length).decode()
+            port = int.from_bytes(conn.recv(2), "big")
+            self.seen.append((host, port))
+            conn.sendall(b"\x05" + bytes([self.status]) + b"\x00\x01\x00\x00\x00\x00\x00\x00")
+
+    def stop(self) -> None:
+        self._stop = True
+        try:
+            self._server.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- canary
+def test_canary_accepts_a_proxy_that_resolves_the_name():
+    socks = FakeSocks(status=0)
+    socks.start()
+    try:
+        assert browse._socks_canary(port=socks.port, timeout=5) is True
+        socks.join(5)
+        # It must ask by name, not by address: that is what the browser does.
+        assert socks.seen[-1] == (browse.SOCKS_PROBE_HOST[0], browse.SOCKS_PROBE_HOST[1])
+    finally:
+        socks.stop()
+
+
+def test_canary_rejects_a_proxy_that_answers_host_unreachable():
+    socks = FakeSocks(status=4)          # Tor's "host unreachable": no circuit can resolve it
+    socks.start()
+    try:
+        assert browse._socks_canary(port=socks.port, timeout=5) is False
+    finally:
+        socks.stop()
+
+
+def test_canary_rejects_a_port_with_nothing_usable_behind_it():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    assert browse._socks_canary(port=port, timeout=1) is False
+
+
+# --------------------------------------------------------------------------- proxy choice
+@pytest.fixture
+def ports(monkeypatch):
+    """Drive port presence and the canary without touching the machine's real endpoints."""
+    state = {"open": set(), "canary": True, "waits": 0}
+
+    def fake_port_open(port: int) -> bool:
+        return port in state["open"]
+
+    monkeypatch.setattr(browse, "_port_open", fake_port_open)
+    monkeypatch.setattr(browse, "_socks_canary", lambda *a, **k: state["canary"])
+    monkeypatch.setattr(browse.time, "sleep", lambda seconds: state.__setitem__("waits",
+                                                                               state["waits"] + 1))
+    return state
+
+
+def test_tor_is_used_once_it_can_resolve(ports):
+    ports["open"] = {9050, 8118}
+    assert browse._browse_proxy() == {"server": "socks5://127.0.0.1:9050"}
+
+
+def test_a_socks_port_that_cannot_resolve_falls_back_to_the_http_proxy(ports):
+    ports["open"] = {9050, 8118}
+    ports["canary"] = False
+    notes: list = []
+    assert browse._browse_proxy(notes) == {"server": "http://127.0.0.1:8118"}
+    assert any("cannot resolve a test host" in note for note in notes)
+    # It waited for Tor to bootstrap before giving up on SOCKS.
+    assert ports["waits"] >= 1
+
+
+def test_prefer_http_skips_the_wait_and_says_why(ports):
+    ports["open"] = {9050, 8118}
+    notes: list = []
+    assert browse._browse_proxy(notes, prefer_http=True) == {"server": "http://127.0.0.1:8118"}
+    assert ports["waits"] == 0
+    assert any("name-resolution failure" in note for note in notes)
+
+
+def test_without_any_proxy_the_browser_is_left_alone(ports):
+    assert browse._browse_proxy() == {}
+
+
+# --------------------------------------------------------------------------- browser env
+def test_browser_env_drops_preload_hooks_and_proxy_variables(monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/usr/lib/libproxychains.so")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8118")
+    monkeypatch.setenv("all_proxy", "socks5h://127.0.0.1:9050")
+    monkeypatch.setenv("HOME", "/root")
+    env = browse._browser_env()
+    assert "LD_PRELOAD" not in env
+    assert not any(key.lower().endswith("_proxy") for key in env)
+    assert env["HOME"] == "/root"
+
+
+def test_browser_prefs_keep_name_resolution_local_and_doh_off():
+    prefs = browse._browser_prefs({"server": "socks5://127.0.0.1:9050"})
+    assert prefs["network.trr.mode"] == 5
+    assert prefs["network.proxy.socks_remote_dns"] is False
+    assert prefs["network.proxy.socks_version"] == 5
+    assert "network.proxy.socks_version" not in browse._browser_prefs({"server": "http://x:1"})
+
+
+# --------------------------------------------------------------------------- classification
+@pytest.mark.parametrize("message", [
+    "Page.goto: NS_ERROR_UNKNOWN_HOST",
+    "net::ERR_NAME_NOT_RESOLVED at https://pentest-tools.com",
+    "NS_ERROR_PROXY_CONNECTION_REFUSED",
+])
+def test_resolution_failures_are_recognised(message):
+    assert browse._is_dns_error(RuntimeError(message)) is True
+
+
+def test_other_failures_are_not_mistaken_for_resolution_failures():
+    assert browse._is_dns_error(RuntimeError("Page.goto: net::ERR_CONNECTION_RESET")) is False
+    assert browse._is_dns_error(RuntimeError("Timeout 25000ms exceeded")) is False
+
+
+def test_host_hint_names_the_site_in_the_note():
+    assert browse._host_hint({"url": "https://www.armorcode.com/blog/x"}) == "www.armorcode.com"
+    assert browse._host_hint({}) == "page"
+
+
+# --------------------------------------------------------------------------- recovery
+class _Page:
+    def is_closed(self) -> bool:
+        return False
+
+
+def _bare_session() -> browse.Session:
+    session = browse.Session({"storage": "/tmp/none.json"}, [])
+    session.page = _Page()
+    session.context = object()
+    return session
+
+
+def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
+    session = _bare_session()
+    calls = {"act": 0, "restart": [], "notes": []}
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        if calls["act"] == 1:
+            raise RuntimeError("Page.goto: NS_ERROR_UNKNOWN_HOST")
+        return {"ok": True, "url": req["url"]}
+
+    def fake_restart(notes):
+        calls["restart"].append(session.prefer_http_proxy)
+        calls["notes"] = list(notes)
+        notes.append("browser was restarted")
+        return session
+
+    session._act = fake_act
+    session.restart = fake_restart
+    result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert result["ok"] is True
+    assert calls["restart"] == [True]          # rebuilt, and on the resolving proxy
+    # The note names the host that failed, so a failure in the field is diagnosable.
+    assert any("could not resolve the name www.armorcode.com" in note for note in calls["notes"])
+
+
+def test_a_name_failure_on_a_non_navigation_action_is_reported_not_retried():
+    session = _bare_session()
+    calls = {"act": 0, "restart": 0}
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        raise RuntimeError("Page.goto: NS_ERROR_UNKNOWN_HOST")
+
+    session._act = fake_act
+    session.restart = lambda notes: calls.__setitem__("restart", calls["restart"] + 1) or session
+    with pytest.raises(RuntimeError):
+        session.execute({"action": "eval", "expression": "1+1"})
+    assert calls["act"] == 1                   # a retried click could submit twice
+    assert calls["restart"] == 0

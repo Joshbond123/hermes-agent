@@ -40,6 +40,7 @@ import subprocess
 import socket
 import sys
 import time
+import urllib.parse
 
 ALLOWED_SCHEMES = ("http://", "https://")
 DEFAULT_STORAGE = "/tmp/blackthorn_browser/storage.json"
@@ -439,6 +440,21 @@ def _port_open(port: int) -> bool:
         return False
 
 
+# The privacy layer's local endpoints: a Tor SOCKS port, and HTTP proxies in front of the same
+# Tor circuit (8118) or the tunnel (25345). Ports only say "something listens"; a canary decides
+# whether that something can actually resolve and reach.
+SOCKS_PORT = 9050
+HTTP_PROXY_PORTS = (8118, 25345)
+SOCKS_PROBE_HOST = ("example.com", 443)
+SOCKS_BOOTSTRAP_WAIT_S = 15.0
+BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
+BROWSER_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                     "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+DNS_MARKERS = ("unknown_host", "unknown host", "err_name_not_resolved", "name not resolved",
+               "name or service not known", "nodename nor servname",
+               "ns_error_unknown_proxy_host", "ns_error_proxy_connection_refused")
+
+
 def _download_proxy() -> str:
     """HTTP proxy for bulk downloads, preferring the VPN over Tor.
 
@@ -452,19 +468,87 @@ def _download_proxy() -> str:
     return ""
 
 
-def _browse_proxy() -> dict:
-    """Playwright proxy for the browser itself: Tor when it is up, else the VPN.
+def _socks_canary(port: int = SOCKS_PORT, timeout: float = 4.0) -> bool:
+    """Can this SOCKS proxy resolve a name and connect, the way the browser will ask it to?
+
+    Tor binds its SOCKS port seconds before a circuit exists, and a port that accepts a TCP
+    connection is not a proxy that works: the first navigation then fails with "unknown host" in
+    under a second while every name in the shell still resolves. Asking the proxy to reach a
+    host *by name* is the only check that separates "Tor is up" from "Tor is up and can work".
+    """
+    host, target = SOCKS_PROBE_HOST
+    name = host.encode("idna")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(b"\x05\x01\x00")            # one offered method: no authentication
+            if sock.recv(2) != b"\x05\x00":
+                return False
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+                         + target.to_bytes(2, "big"))
+            reply = sock.recv(4)
+    except OSError:
+        return False
+    return len(reply) == 4 and reply[0] == 5 and reply[1] == 0
+
+
+def _browse_proxy(notes: list | None = None, prefer_http: bool = False) -> dict:
+    """Playwright proxy for the browser: Tor when it can carry a connection, else its HTTP front.
 
     Playwright ignores proxy environment variables, so without this the browser dials the internet
     directly and the kill switch drops every connection — the page simply never loads.
+
+    The SOCKS proxy is the exit the browser is meant to use, but it is handed over only once it
+    proves it can resolve a name. While Tor bootstraps this waits briefly instead of launching a
+    browser that cannot resolve anything, and when SOCKS still cannot answer, the HTTP proxy in
+    front of the same circuit is used — it resolves names itself, so a broken SOCKS resolver no
+    longer breaks browsing. ``prefer_http`` skips that wait after a name failure.
     """
-    if _port_open(9050):
-        return {"server": "socks5://127.0.0.1:9050"}
-    if _port_open(8118):
-        return {"server": "http://127.0.0.1:8118"}
-    if _port_open(25345):
-        return {"server": "http://127.0.0.1:25345"}
+    if not prefer_http and _port_open(SOCKS_PORT):
+        deadline = time.monotonic() + SOCKS_BOOTSTRAP_WAIT_S
+        while True:
+            if _socks_canary(SOCKS_PORT):
+                return {"server": f"socks5://127.0.0.1:{SOCKS_PORT}"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(2.0)
+        if notes is not None:
+            notes.append("the Tor SOCKS port is open but cannot resolve a test host; "
+                         "the browser is using the Tor HTTP proxy instead")
+    for port in HTTP_PROXY_PORTS:
+        if _port_open(port):
+            if notes is not None and (prefer_http or _port_open(SOCKS_PORT)):
+                notes.append(f"browser proxy is the HTTP proxy on 127.0.0.1:{port}"
+                             + (" after a name-resolution failure" if prefer_http else ""))
+            return {"server": f"http://127.0.0.1:{port}"}
     return {}
+
+
+def _browser_env() -> dict:
+    """Environment for the browser process: no preload hooks, no proxy variables.
+
+    A preloaded proxy shim (proxychains and friends) intercepts connect() but not the browser's
+    own resolver, which is how a browser reports "unknown host" while curl in the same shell
+    succeeds; inherited proxy variables add a second hop on top of the one Playwright configures.
+    Both are removed so the browser resolves and connects exactly as the launch options say.
+    """
+    drop = set(BROWSER_ENV_DROP) | set(BROWSER_PROXY_ENV)
+    return {key: value for key, value in os.environ.items() if key not in drop}
+
+
+def _browser_prefs(proxy: dict) -> dict:
+    """Preferences that keep name resolution on the machine the browser runs on.
+
+    ``network.trr.mode=5`` turns DNS-over-HTTPS off: a DoH endpoint is an ordinary outbound
+    connection, the kill switch drops it, and Firefox turns that into an immediate unknown-host
+    error. ``network.proxy.socks_remote_dns=false`` makes the browser use the resolver that the
+    rest of the computer already proves works, instead of asking a SOCKS proxy to resolve names.
+    """
+    prefs = {"network.trr.mode": 5, "network.dns.disablePrefetch": True,
+             "network.proxy.socks_remote_dns": False}
+    if str(proxy.get("server", "")).startswith("socks"):
+        prefs["network.proxy.socks_version"] = 5
+    return prefs
 
 
 def _layer_proxy_env() -> dict:
@@ -556,6 +640,29 @@ def _is_crash(exc: Exception) -> bool:
     text = str(exc)[:400].lower()
     return ("target closed" in text or "browser has been closed" in text or "crashed" in text
             or "connection closed" in text or "browser closed" in text)
+
+
+def _is_dns_error(exc: Exception) -> bool:
+    """A name-resolution failure: retrying it against the same browser cannot work.
+
+    Firefox keeps the negative answer for the life of the process, and a proxy that could not
+    resolve a name will fail the same way again, so the session has to be rebuilt — and rebuilt
+    on a path that resolves names itself.
+    """
+    text = str(exc)[:400].lower()
+    return any(marker in text for marker in DNS_MARKERS)
+
+
+def _host_hint(req: dict) -> str:
+    """The host a note is about, so a failure says which name could not be resolved."""
+    url = str(req.get("url") or "")
+    if not url:
+        return "page"
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        host = ""
+    return host or url[:60]
 
 
 def _navigate(page, url: str, timeout_ms: int, notes: list):
@@ -747,6 +854,10 @@ class Session:
         self._manager = None
         self.context = None
         self.page = None
+        self.proxy = {}
+        # Set when a navigation could not resolve its name: the relaunch then resolves names
+        # through the HTTP proxy, which does its own lookup instead of asking SOCKS.
+        self.prefer_http_proxy = False
         self.actions = 0
         self.started_at = time.time()
         # One-shot callers get the launch/provisioning notes in their single reply; a daemon
@@ -759,9 +870,12 @@ class Session:
         _ensure_runtime(self.launch_notes)
         cache_root = os.environ.get("XDG_CACHE_HOME") or _prepare_disk([])
         launch_options = {"headless": self.headless, "humanize": False}
-        proxy = _browse_proxy()
+        proxy = _browse_proxy(self.launch_notes, prefer_http=self.prefer_http_proxy)
+        self.proxy = proxy
         if proxy:
             launch_options["proxy"] = proxy
+        launch_options["env"] = _browser_env()
+        launch_options["firefox_user_prefs"] = _browser_prefs(proxy)
         self._manager = _launch(cache_root, launch_options, self.launch_notes)
         browser = self._manager.__enter__()
         cookies = self.storage if os.path.exists(self.storage) else None
@@ -833,7 +947,15 @@ class Session:
             except (RequestError, SystemExit):
                 raise
             except Exception as exc:  # noqa: BLE001 - classified below
-                if attempts < 2 and _is_crash(exc):
+                # A name that failed once keeps failing inside the same browser (the negative
+                # answer is cached for the process), so a resolution failure gets a fresh browser
+                # on the proxy that resolves names itself instead of being replayed into the wall.
+                navigates = bool(req.get("url")) or action == "open"
+                if attempts < 2 and (_is_crash(exc) or (_is_dns_error(exc) and navigates)):
+                    if _is_dns_error(exc):
+                        self.prefer_http_proxy = True
+                        notes.append(f"the browser could not resolve the name {_host_hint(req)}; "
+                                     "relaunching on the HTTP proxy that resolves it")
                     self.restart(notes)
                     continue
                 raise
@@ -847,6 +969,7 @@ class Session:
             pass
         return {"ok": True, "action": "status", "live": bool(self.alive),
                 "pid": os.getpid(), "actions": self.actions,
+                "proxy": str(self.proxy.get("server") or "direct"),
                 "uptime_s": round(time.time() - self.started_at, 1),
                 "url": getattr(self.page, "url", "") if self.alive else "",
                 "tabs": len(tabs),
@@ -1246,8 +1369,10 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                 except Exception as exc:  # noqa: BLE001 - classified, not swallowed
                     kind = ("timeout" if _is_timeout(exc) else
                             "browser_crashed" if _is_crash(exc) else
+                            "dns" if _is_dns_error(exc) else
                             "dependency" if _is_bundle_damage(exc) else "browser_error")
-                    if session is not None and kind in ("browser_crashed", "dependency", "timeout"):
+                    if session is not None and kind in ("browser_crashed", "dependency", "timeout",
+                                                        "dns"):
                         # Drop the session so the next request relaunches instead of
                         # failing forever against a dead browser.
                         try:
@@ -1379,6 +1504,7 @@ def main() -> None:
             damaged = _is_bundle_damage(exc)
             kind = ("timeout" if _is_timeout(exc) else
                     "browser_crashed" if _is_crash(exc) else
+                    "dns" if _is_dns_error(exc) else
                     "dependency" if damaged or type(exc).__name__ in
                     ("ModuleNotFoundError", "ImportError", "FileNotFoundError")
                     else "browser_error")
@@ -1389,7 +1515,7 @@ def main() -> None:
                     notes.append("browser bundle refetched")
                     attempts -= 1
                     continue
-            if attempts < 2 and kind in ("browser_crashed", "timeout"):
+            if attempts < 2 and kind in ("browser_crashed", "timeout", "dns"):
                 notes.append(f"{kind}: relaunched the browser once")
                 continue
             out({"ok": False, "error_kind": kind, "error": str(exc)[:400], "notes": notes,
