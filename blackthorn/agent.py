@@ -22,7 +22,7 @@ import httpx
 
 from . import prompts, recovery
 from .llm import ContextOverflow, LLMError, backoff_delay, server_context, stream_chat
-from .route import DEFAULT_MODEL, RouteError, RouteResolver, fallback_model
+from .route import capacity_fallback_model, DEFAULT_MODEL, RouteError, RouteResolver, fallback_model
 from .runs import Run
 from .tools import ToolContext, ToolRegistry, ToolResult, loads_args, redact
 
@@ -101,6 +101,11 @@ MAX_STRIKES = int(__import__("os").environ.get("BLACKTHORN_MAX_STRIKES", "3") or
 # How many times one model step may wait out a provider throttle before the run-level supervisor
 # takes over (which persists and resumes instead of failing the task).
 RATE_LIMIT_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_RATE_LIMIT_ATTEMPTS", "6") or 6)
+# A 429 "no provider available" is a full pool, not our rate being exceeded. It is worth two
+# quick retries (it can clear in a second) and then one visible switch, not six exponential
+# backoffs inside six resumed runs — that path turned a two-word answer into 109 seconds.
+CAPACITY_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_CAPACITY_ATTEMPTS", "3") or 3)
+CAPACITY_WAIT_S = float(__import__("os").environ.get("BLACKTHORN_CAPACITY_WAIT_S", "1.0") or 1.0)
 # How many times a *run* may be resumed after a transient fault (throttle, dropped stream, provider
 # blip) instead of ending the task. Each resume continues from the exact message state.
 # 0 disables run-level resumption (the in-step retries remain); the default keeps a task alive
@@ -207,6 +212,7 @@ class AgentRun:
         # which emits a visible notice before it changes this field.
         self.requested_model = model
         self._fallback_used = False
+        self._capacity_fallback_used = False
         self.parts: List[Dict[str, Any]] = []
         self.ledger: List[Dict[str, Any]] = []              # what ran in THIS turn, in completion order
         self._epoch = 0                                     # bumped by a successful write
@@ -846,6 +852,10 @@ class AgentRun:
     def _resumable(self, exc: BaseException) -> bool:
         """Is this failure something a resumed run can survive without the user restarting?"""
         code = str(getattr(exc, "code", "") or "")
+        if code == "model_capacity":
+            # Handled in the step itself (short retries, then a visible switch). Resuming the run
+            # over and over is what made it slow; it cannot create a slot either.
+            return False
         if code in ("model_rate_limited", "model_unreachable", "model_dropped", "model_stalled",
                     "model_http", "tool_transient", "storage_unavailable"):
             return True
@@ -1379,6 +1389,35 @@ class AgentRun:
                 # Transport faults (edge timeout 524, dropped tunnel, stalled stream) are not
                 # the model failing: recover instead of killing a long run mid-task. A dead endpoint
                 # still fails fast (retryable=False on auth/protocol errors).
+                if exc.code == "model_capacity":
+                    # The pool behind this model has no free slot. Two quick retries, then answer
+                    # on the configured fallback model — visibly, once — instead of waiting out
+                    # backoffs that cannot succeed.
+                    if attempt < CAPACITY_ATTEMPTS:
+                        delay = CAPACITY_WAIT_S * attempt
+                        self.run.emit("notice", level="info", text=(
+                            f"{route.label or route.provider} has no free slot right now; retrying in "
+                            f"{delay:.1f}s (attempt {attempt} of {CAPACITY_ATTEMPTS})."))
+                        self.run.emit("internal.throttle", seconds=round(delay, 1), attempt=attempt,
+                                      limit=CAPACITY_ATTEMPTS, kind="capacity")
+                        await asyncio.sleep(delay)
+                        continue
+                    alt = capacity_fallback_model(self.requested_model)
+                    if alt and not self._capacity_fallback_used and _text_len() == before:
+                        self._capacity_fallback_used = True
+                        self.requested_model = alt
+                        self.run.emit("notice", level="info", text=(
+                            f"{route.label or route.provider} stayed at capacity for "
+                            f"{CAPACITY_ATTEMPTS} attempts, so this answer continues on {alt.split('/')[-1]}. "
+                            f"Pick a different model in the header to wait on the free pool instead."))
+                        self.deps.resolver.invalidate()
+                        continue
+                    raise LLMError("model_capacity",
+                                   f"{route.label or route.provider} has no free slot: every provider "
+                                   f"behind this free model is at capacity after {CAPACITY_ATTEMPTS} attempts "
+                                   f"(about {CAPACITY_ATTEMPTS * CAPACITY_WAIT_S:.0f}s). Try again in a minute, "
+                                   f"or pick a model with a dedicated route. The task is saved.",
+                                   retryable=False, status=exc.status) from exc
                 rate_limited = exc.code == "model_rate_limited"
                 transient = (exc.retryable or rate_limited or
                              exc.code in ("model_unreachable", "model_dropped", "model_stalled") or

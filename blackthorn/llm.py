@@ -171,6 +171,17 @@ def new_http_client() -> httpx.AsyncClient:
 # ==================================================================================================
 RATE_LIMIT_MIN_WAIT = 1.0
 RATE_LIMIT_MAX_WAIT = 120.0
+# A 429 that says "no provider available / at capacity" is the pool being full, not this account
+# being throttled: it clears in seconds or not at all, and waiting out a 2-minute backoff for it
+# is how a two-word answer took 109 seconds. It gets its own short, bounded wait.
+CAPACITY_RETRY_WAIT = 1.0
+
+
+def _is_capacity(detail: str) -> bool:
+    """Is this 429 the pool having no free slot (short wait) rather than our rate being exceeded?"""
+    text = (detail or "").lower()
+    return ("no_provider_available" in text or "at capacity" in text
+            or "no provider available" in text or "capacity" in text and "retry shortly" in text)
 
 
 def _int_env(name: str, default: int) -> int:
@@ -370,6 +381,14 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     if provider == "llamacpp":
         # llama.cpp keeps a model resident between requests; other providers reject the field.
         body.setdefault("keep_alive", "30m")
+    if provider == "malibu":
+        # This router reasons before it answers unless told not to, and that thinking is the
+        # difference between a ~2 s answer and a ~10 s one. "none" is the fast route; set
+        # MALIBU_REASONING_EFFORT to low/medium/high/max to get thinking back.
+        from .route import malibu_reasoning_effort
+        effort = malibu_reasoning_effort()
+        if effort:
+            body["reasoning_effort"] = effort
     if provider == "groq":
         # GroqCloud reasons about the request before it answers. "parsed" keeps that reasoning in
         # its own stream field, never inside the visible text ("raw" would put <think> tags in the
@@ -431,6 +450,15 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
                 raise LLMError("model_auth",
                                f"{route.label or route.provider} did not accept this request's access key{reason}.",
                                status=resp.status_code)
+            if resp.status_code == 429 and _is_capacity(detail):
+                # The free pool is out of slots. Ask again quickly and briefly; the caller decides
+                # how many times and what to do when it stays full.
+                wait = retry_after_seconds(resp, detail)
+                wait = CAPACITY_RETRY_WAIT if wait is None else max(0.2, min(wait, 5.0))
+                gate_for(route.url).cooldown(wait)
+                raise LLMError("model_capacity",
+                               f"{route.label or route.provider} has no free slot right now "
+                               f"(the pool is at capacity).", retryable=True, status=429, retry_after=wait)
             if resp.status_code == 429:
                 wait = retry_after_seconds(resp, detail)
                 gate_for(route.url).cooldown(wait if wait is not None else 5.0)

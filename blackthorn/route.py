@@ -489,6 +489,48 @@ def groq_reasoning_effort() -> str:
     return "medium"
 
 
+_MALIBU_REASONING_EFFORT = ""   # "" = the environment's, else "none"
+
+# The free SKU reasons before it answers unless told otherwise: measured first-token times on
+# glm-5.3-flash-uncensored were 5.1 s and 14.5 s with thinking on, 2.3 s and 3.1 s with it off.
+MALIBU_REASONING_EFFORTS = ("", "none", "low", "medium", "high", "max")
+
+
+def malibu_reasoning_effort() -> str:
+    """The reasoning effort sent to Malibu. Defaults to "none": fast, and the model still answers."""
+    if _MALIBU_REASONING_EFFORT:
+        return _MALIBU_REASONING_EFFORT
+    configured = (_env_or("MALIBU_REASONING_EFFORT") or "").strip().lower()
+    if configured in MALIBU_REASONING_EFFORTS and configured:
+        return configured
+    return "none"
+
+
+def set_malibu_reasoning_effort(value: str) -> None:
+    global _MALIBU_REASONING_EFFORT
+    value = (value or "").strip().lower()
+    _MALIBU_REASONING_EFFORT = value if value in MALIBU_REASONING_EFFORTS else ""
+
+
+def capacity_fallback_model(primary: str = "") -> str:
+    """The model to answer with when a capacity-limited free pool will not serve the request.
+
+    Malibu's free SKU is a community pool: it answers 429 "no provider available" after ~10 s
+    when every slot is taken, and no amount of client patience creates a slot. Rather than make
+    the user wait through retries that cannot succeed, one attempt is made on this model instead,
+    visibly. ``BLACKTHORN_CAPACITY_FALLBACK_MODEL=""`` disables the switch; a non-empty value
+    names the model to use.
+    """
+    primary = (primary or "").strip()
+    raw = os.environ.get("BLACKTHORN_CAPACITY_FALLBACK_MODEL")
+    if raw is not None and not raw.strip():
+        return ""
+    configured = (raw or "").strip() or fallback_model(primary)
+    if configured and configured != primary:
+        return configured
+    return ""
+
+
 def set_groq_reasoning_effort(value: str) -> None:
     global _GROQ_REASONING_EFFORT
     _GROQ_REASONING_EFFORT = value.strip().lower() if value and value.strip().lower() in GROQ_REASONING_EFFORTS else ""
