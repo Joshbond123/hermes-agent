@@ -191,3 +191,21 @@ def test_prepared_nikto_fallback_keeps_both_halves_and_is_valid_shell(escalated)
     assert "git clone" in prepared and "perl -MXML::Writer -e 1" in prepared
     script = shlex.split(prepared.split("/bin/bash -c ", 1)[1])[0]
     assert subprocess.run(["bash", "-n", "-c", script], capture_output=True).returncode == 0
+
+
+def test_nuclei_installs_from_a_release_binary_not_a_go_compile(escalated):
+    """Measured on the live sandbox: `go install` cannot work there.
+
+    proxy.golang.org answers 403 through the Tor exit, the installed Go is older than nuclei
+    requires, and the toolchain switch is refused too. The release archive needs no toolchain.
+    """
+    remedy = " ".join(escalated.REMEDIES["nuclei"])
+    assert "releases/download" in remedy
+    assert "install -m 0755 /tmp/nuclei-bin/nuclei /usr/local/bin/nuclei" in remedy
+    assert "go install" not in remedy
+
+
+def test_a_go_install_can_neither_use_a_tor_hostile_proxy_nor_another_users_cache(escalated):
+    prepared = escalated._prepare_install("go install github.com/x/y/cmd/z@latest")
+    assert "GOPROXY=direct" in prepared
+    assert "GOCACHE=/root/.cache/go-build" in prepared

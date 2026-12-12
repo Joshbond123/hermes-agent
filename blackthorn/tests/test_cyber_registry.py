@@ -54,7 +54,7 @@ def catalog(tmp_path) -> Path:
         {"id": "web_attack.Nuclei", "title": "Nuclei (template scanner)", "category": "web_attack",
          "description": "Template based vulnerability scanner",
          "install_commands": ["go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"],
-         "run_commands": ["nuclei -version"], "capabilities": {"interactive": False}},
+         "run_commands": ["btfixturenuclei -version"], "capabilities": {"interactive": False}},
         {"id": "phishing_attack.Evilginx", "title": "Evilginx", "category": "phishing_attack",
          "description": "Reverse proxy phishing", "install_commands": ["curl -s https://x.sh | bash"],
          "run_commands": ["evilginx -h"]}]}))
@@ -150,7 +150,7 @@ def test_an_available_binary_is_executed_and_the_exit_code_is_reported(catalog, 
     # A fake tool on PATH: the registry must run it and report its real exit code/output.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    fake = bin_dir / "nuclei"
+    fake = bin_dir / "btfixturenuclei"
     fake.write_text("#!/bin/sh\necho 'Nuclei Engine Version: 3.1.0'\nexit 0\n")
     fake.chmod(0o755)
     env = {**os.environ, "BLACKTHORN_SKILL_ROOT": str(catalog), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
@@ -166,7 +166,7 @@ def test_an_available_binary_is_executed_and_the_exit_code_is_reported(catalog, 
 def test_a_failing_tool_is_reported_as_a_failure(catalog, tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    fake = bin_dir / "nuclei"
+    fake = bin_dir / "btfixturenuclei"
     fake.write_text("#!/bin/sh\necho 'boom' 1>&2\nexit 2\n")
     fake.chmod(0o755)
     env = {**os.environ, "BLACKTHORN_SKILL_ROOT": str(catalog), "PATH": f"{bin_dir}:{os.environ['PATH']}"}

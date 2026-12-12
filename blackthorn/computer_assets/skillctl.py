@@ -147,6 +147,9 @@ def _rootify(cmd: str) -> str:
                    # agent's PATH will never look: the binary has to land on the shared PATH.
                    "GOBIN=/usr/local/bin", "GOFLAGS=-mod=mod",
                    "GOPATH=/root/go", "HOME=/root",
+                   # The module proxy answers 403 through a Tor exit, and a cache under another
+                   # user's home is unwritable once escalated: both are silent 'go install' deaths.
+                   "GOPROXY=direct", "GOCACHE=/root/.cache/go-build",
                    "PERL_MM_OPT=INSTALLDIRS=site", "PERL_MM_USE_DEFAULT=1"]
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"):
         if env.get(key):
@@ -280,15 +283,20 @@ REMEDIES: dict[str, list[str]] = {
     # Go is not required for a released binary, and `nuclei -update-templates` failing (it needs
     # the public internet, which the tunnel can refuse) must not undo the install.
     "nuclei": [
-        "arch=$(uname -m); case $arch in x86_64|amd64) a=amd64 ;; aarch64|arm64) a=arm64 ;; "
-        "*) a=amd64 ;; esac; v=$(curl -fsSL --retry 2 https://api.github.com/repos/projectdiscovery/nuclei/"
-        "releases/latest | grep -m1 tag_name | cut -d\" -f4); "
-        "[ -n \"$v\" ] || v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "
-        "https://github.com/projectdiscovery/nuclei/releases/latest | sed 's#.*/tag/##'); "
-        "curl -fsSL --retry 3 -o /tmp/nuclei.zip "
-        "\"https://github.com/projectdiscovery/nuclei/releases/download/${v}/nuclei_${v#v}_linux_${a}.zip\" && "
+        # A released binary, not a compile. Measured on the live sandbox: `go install` cannot work
+        # there - proxy.golang.org answers 403 through the Tor exit, the installed Go (1.23) is
+        # older than nuclei requires, and the module proxy refuses the toolchain switch. The
+        # release archive needs no toolchain; github.com itself is reachable through the layer.
+        "ver=$(curl -sIL --max-time 60 -o /dev/null -w '%{url_effective}' "
+        "https://github.com/projectdiscovery/nuclei/releases/latest 2>/dev/null | sed 's#.*/tag/##'); "
+        "[ -n \"$ver\" ] || ver=v3.4.10; "
+        "arch=$(uname -m); case $arch in aarch64|arm64) a=arm64 ;; *) a=amd64 ;; esac; "
+        "url=\"https://github.com/projectdiscovery/nuclei/releases/download/${ver}/"
+        "nuclei_${ver#v}_linux_${a}.zip\"; "
+        "curl -fSL --retry 3 --max-time 300 -o /tmp/nuclei.zip \"$url\" && "
+        "rm -rf /tmp/nuclei-bin && "
         "python3 -c \"import zipfile;zipfile.ZipFile('/tmp/nuclei.zip').extractall('/tmp/nuclei-bin')\" && "
-        "install -m 0755 /tmp/nuclei-bin/nuclei /usr/local/bin/nuclei",
+        "install -m 0755 /tmp/nuclei-bin/nuclei /usr/local/bin/nuclei && nuclei -version",
     ],
     "nikto": [
         "apt-get install -y nikto libxml-writer-perl",
