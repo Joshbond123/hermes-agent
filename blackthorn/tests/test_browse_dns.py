@@ -225,3 +225,29 @@ def test_a_name_failure_on_a_non_navigation_action_is_reported_not_retried():
         session.execute({"action": "eval", "expression": "1+1"})
     assert calls["act"] == 1                   # a retried click could submit twice
     assert calls["restart"] == 0
+
+
+@pytest.mark.asyncio
+async def test_status_reports_which_exit_the_browser_was_given():
+    """A page that will not load is diagnosed from the session report, so it names the proxy."""
+    from blackthorn.tools import security as sec
+
+    class Computer:
+        async def call(self, path, payload=None, *, method="POST", timeout=90.0, idempotent=True):
+            if path == "/computer/write_file":
+                return {"ok": True, "path": payload["path"], "bytes": 1}
+            command = str(payload.get("command") or "")
+            if "test -s" in command:
+                return {"ok": True, "exit_code": 0, "output": "present"}
+            return {"ok": True, "exit_code": 0,
+                    "output": ('{"ok": true, "action": "status", "live": true, "actions": 2, '
+                               '"proxy": "socks5://127.0.0.1:9050"}')}
+
+    class Ctx:
+        computer = Computer()
+
+    sec._BROWSE_SYNCED.clear()
+    result = await sec.browse({"action": "status"}, Ctx())
+    assert result.ok, result.content
+    assert "proxy=socks5://127.0.0.1:9050" in result.content
+    assert result.data["proxy"] == "socks5://127.0.0.1:9050"

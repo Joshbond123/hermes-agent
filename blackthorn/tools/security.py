@@ -345,11 +345,15 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     steps = f" (browser step {session.get('actions')}, session up {session.get('uptime_s')}s)" if session else ""
 
     if action == "status":
+        # The proxy is part of the report: when a page cannot be resolved, the first question is
+        # which exit the browser was handed and whether anything is resolving names at all.
         return ToolResult(ok=True, summary=f"browser session live={result.get('live')}",
                           content=(f"Browser session live={result.get('live')} url={result.get('url')} "
                                    f"tabs={result.get('tabs')} steps={result.get('actions')} "
-                                   f"uptime={result.get('uptime_s')}s{note_text}"),
-                          data={"action": "status", "live": result.get("live"), "url": result.get("url")})
+                                   f"uptime={result.get('uptime_s')}s "
+                                   f"proxy={result.get('proxy') or 'direct'}{note_text}"),
+                          data={"action": "status", "live": result.get("live"), "url": result.get("url"),
+                                "proxy": result.get("proxy") or "direct"})
     if action in ("tabs", "download", "close", "cookies", "new_tab", "switch_tab", "press",
                   "hover", "select", "upload", "wait_for", "back", "forward", "reload"):
         body = json.dumps({k: v for k, v in result.items() if k not in ("notes", "session")},
