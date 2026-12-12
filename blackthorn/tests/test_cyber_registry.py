@@ -68,7 +68,7 @@ def catalog(tmp_path) -> Path:
 
 
 def run(root: Path, *args: str, timeout: int = 120) -> dict:
-    env = {**os.environ, "BLACKTHORN_SKILL_ROOT": str(root)}
+    env = {**os.environ, "BLACKTHORN_SKILL_ROOT": str(root), "BLACKTHORN_SKILL_NO_INSTALL": "1"}
     proc = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True,
                           timeout=timeout, env=env)
     assert proc.returncode == 0, proc.stderr[-2000:]

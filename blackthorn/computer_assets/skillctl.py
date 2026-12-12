@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -105,6 +106,103 @@ GO_ROOT = "/usr/local/go"
 _LAYER_PROXY_FILE = "/workspace/privacy/proxy.env"
 
 
+SUDO_STATE: dict[str, bool] = {}
+
+
+def _sudo_ok() -> bool:
+    """True when this process can become root without a password."""
+    if os.geteuid() == 0:
+        return True
+    if os.environ.get("BLACKTHORN_SKILL_NO_SUDO"):
+        return False
+    if "ok" not in SUDO_STATE:
+        try:
+            SUDO_STATE["ok"] = subprocess.run(["sudo", "-n", "true"], capture_output=True,
+                                              timeout=20).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            SUDO_STATE["ok"] = False
+    return SUDO_STATE["ok"]
+
+
+def _rootify(cmd: str) -> str:
+    """Run an installer as root, which is what an installer needs.
+
+    This used to *delete* every ``sudo`` from a recipe ("the guest runs as root"). The exec
+    channel does not run as root: it runs as the sandbox user, so ``apt-get`` was refused its
+    lock files and ``cpan`` compiled XML::Writer and then failed writing its man page - the two
+    failures that made nikto and nuclei uninstallable. Root is now asked for, with the proxy and
+    PATH passed through so a tunneled install still works.
+    """
+    if os.geteuid() == 0:
+        return cmd
+    if not _sudo_ok():
+        return cmd
+    # The recipe's own sudo is redundant once the whole step is escalated, and two sudos in one
+    # command line is one prompt away from a hang.
+    cmd = re.sub(r"^\s*sudo\s+(-n\s+)?", "", cmd)
+    env = _layer_env()
+    passthrough = ["PATH=" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                   "DEBIAN_FRONTEND=noninteractive",
+                   # A `go install` run as root would otherwise write to /root/go/bin, where the
+                   # agent's PATH will never look: the binary has to land on the shared PATH.
+                   "GOBIN=/usr/local/bin", "GOFLAGS=-mod=mod",
+                   "GOPATH=/root/go", "HOME=/root",
+                   "PERL_MM_OPT=INSTALLDIRS=site", "PERL_MM_USE_DEFAULT=1"]
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"):
+        if env.get(key):
+            passthrough.append(f"{key}={env[key]}")
+    return "sudo -n env " + " ".join(shlex.quote(item) for item in passthrough) + " /bin/bash -c " + \
+        shlex.quote(cmd)
+
+
+# apt is the most common installer here and its two failure modes are always the same: a lock
+# another apt run holds, and an index that has never been updated on this boot.
+APT_LOCK = "-o DPkg::Lock::Timeout=300"
+APT_ENV = "env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a"
+
+
+def _harden_apt(cmd: str) -> str:
+    """Make an apt step survive a sandbox: locked dpkg, empty index, no terminal to answer to.
+
+    The option goes immediately after the program name, which apt accepts for every subcommand,
+    so this works for `apt-get update` as well as `apt-get install nikto`.
+    """
+    if not re.search(r"\bapt(-get)?\b", cmd):
+        return cmd
+    out = re.sub(r"\bapt-get\b", "apt-get " + APT_LOCK, cmd) if "apt-get" in cmd \
+        else re.sub(r"\bapt\b", "apt-get " + APT_LOCK, cmd)
+    if re.search(r"\binstall\b", out) and not re.search(r"(\s-y\b|--yes\b|--assume-yes\b)", out):
+        out = re.sub(r"\binstall\b", "install -y", out, count=1)
+    if "update" not in out:
+        # A fresh sandbox has never run an update; installing from that index fails with
+        # "Unable to locate package". The lock option is already on both commands.
+        out = f"apt-get {APT_LOCK} update >/dev/null 2>&1; {out}"
+    return APT_ENV + " " + out
+
+
+# Perl modules are where a recipe quietly dies: the distro package is a one-line install, while
+# `cpan` compiles the module and then fails on its man page, leaving nothing useable.
+def _harden_perl(cmd: str) -> str:
+    match = re.search(r"\b(cpanm?|cpan)\b[^;]*?(-i|--install)?\s+([A-Za-z][A-Za-z0-9_]*(::[A-Za-z0-9_]+)+)", cmd)
+    if not match:
+        return cmd
+    module = match.group(3)
+    package = "lib" + module.lower().replace("::", "-") + "-perl"
+    return (f"(apt-get {APT_LOCK} install -y {package} "
+            f"|| {APT_ENV} cpanm --notest --no-man-pages {module} "
+            f"|| {APT_ENV} PERL_MM_USE_DEFAULT=1 cpan -T -i {module}) "
+            f"&& perl -M{module} -e 1")
+
+
+def _prepare_install(cmd: str) -> str:
+    # Strip the recipe's own sudo first: hardening prefixes the command with `env ...`, after
+    # which a leading `sudo` is no longer leading and would survive into a root shell twice.
+    step = cmd.strip()
+    if _sudo_ok():
+        step = re.sub(r"^\s*sudo\s+(-n\s+)?", "", step)
+    return _rootify(_harden_perl(_harden_apt(step)))
+
+
 def _layer_env() -> dict:
     """The privacy layer's proxy variables.
 
@@ -141,12 +239,17 @@ def _ensure_toolchain(cmd: str) -> str:
     """Install the compiler an install step needs, if it is missing. Returns a note."""
     if "go install" not in cmd or shutil.which("go"):
         return ""
+    if os.environ.get("BLACKTHORN_SKILL_NO_INSTALL"):
+        return "skipped the Go toolchain: installation is disabled in this environment"
     url = f"https://go.dev/dl/go{GO_VERSION}.linux-amd64.tar.gz"
     tarball = "/tmp/go-toolchain.tar.gz"
     env = {**os.environ, **_layer_env(), "DEBIAN_FRONTEND": "noninteractive"}
-    steps = [f"curl -fsSL --retry 3 -o {tarball} {url}",
-             f"rm -rf {GO_ROOT} && mkdir -p /usr/local && tar -C /usr/local -xzf {tarball}",
-             f"ln -sf {GO_ROOT}/bin/go /usr/local/bin/go && ln -sf {GO_ROOT}/bin/gofmt /usr/local/bin/gofmt"]
+    # /usr/local is root-owned, so this is one of the steps that silently failed before: it ran
+    # as the sandbox user and could not create the directory it was unpacking into.
+    steps = [_rootify(f"curl -fsSL --retry 3 -o {tarball} {url}"),
+             _rootify(f"rm -rf {GO_ROOT} && mkdir -p /usr/local && tar -C /usr/local -xzf {tarball}"),
+             _rootify(f"ln -sf {GO_ROOT}/bin/go /usr/local/bin/go && "
+                      f"ln -sf {GO_ROOT}/bin/gofmt /usr/local/bin/gofmt")]
     for step in steps:
         proc = subprocess.run(["/bin/bash", "-c", step], capture_output=True, text=True,
                               timeout=600, stdin=subprocess.DEVNULL, env=env)
@@ -155,15 +258,51 @@ def _ensure_toolchain(cmd: str) -> str:
     return f"installed Go {GO_VERSION} for this install"
 
 
+# Tools whose catalogue recipe is known not to work in this guest, or which a previous attempt
+# already failed on. Tried in order when the catalogue recipe does not leave a working binary.
+REMEDIES: dict[str, list[str]] = {
+    # Go is not required for a released binary, and `nuclei -update-templates` failing (it needs
+    # the public internet, which the tunnel can refuse) must not undo the install.
+    "nuclei": [
+        "arch=$(uname -m); case $arch in x86_64|amd64) a=amd64 ;; aarch64|arm64) a=arm64 ;; "
+        "*) a=amd64 ;; esac; v=$(curl -fsSL --retry 2 https://api.github.com/repos/projectdiscovery/nuclei/"
+        "releases/latest | grep -m1 tag_name | cut -d\" -f4); "
+        "[ -n \"$v\" ] || v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "
+        "https://github.com/projectdiscovery/nuclei/releases/latest | sed 's#.*/tag/##'); "
+        "curl -fsSL --retry 3 -o /tmp/nuclei.zip "
+        "\"https://github.com/projectdiscovery/nuclei/releases/download/${v}/nuclei_${v#v}_linux_${a}.zip\" && "
+        "python3 -c \"import zipfile;zipfile.ZipFile('/tmp/nuclei.zip').extractall('/tmp/nuclei-bin')\" && "
+        "install -m 0755 /tmp/nuclei-bin/nuclei /usr/local/bin/nuclei",
+    ],
+    "nikto": ["apt-get install -y nikto libxml-writer-perl"],
+    "nmap": ["apt-get install -y nmap"],
+    "sqlmap": ["apt-get install -y sqlmap"],
+    "gobuster": ["apt-get install -y gobuster"],
+    "ffuf": ["apt-get install -y ffuf"],
+    "masscan": ["apt-get install -y masscan"],
+    "hydra": ["apt-get install -y hydra"],
+    "john": ["apt-get install -y john"],
+    "dirb": ["apt-get install -y dirb"],
+    "whatweb": ["apt-get install -y whatweb"],
+    "wpscan": ["apt-get install -y ruby wpscan || gem install wpscan --no-document"],
+    "subfinder": ["apt-get install -y subfinder"],
+    "httpx": ["apt-get install -y httpx-toolkit"],
+}
+
+
+def _remedy_commands(binary: str) -> list[str]:
+    return [str(c) for c in REMEDIES.get(binary, [])]
+
+
 def _run(cmd: str, timeout: int, cwd: str | None = None) -> dict:
     started = time.time()
     home = os.path.expanduser("~")
-    path = f"{GO_ROOT}/bin:{home}/go/bin:" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    path = f"/usr/local/bin:{GO_ROOT}/bin:{home}/go/bin:" + os.environ.get("PATH", "/usr/bin:/bin")
     try:
         proc = subprocess.run(["/bin/bash", "-c", cmd], capture_output=True, text=True,
                               timeout=timeout, cwd=cwd or ROOT, stdin=subprocess.DEVNULL,
                               env={**os.environ, **_layer_env(), "DEBIAN_FRONTEND": "noninteractive",
-                                   "PATH": path, "GOFLAGS": "-mod=mod"})
+                                   "PATH": path, "GOFLAGS": "-mod=mod", "GOBIN": "/usr/local/bin"})
         code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         code = 124
@@ -197,8 +336,30 @@ def _save(path: str, value) -> None:
 
 
 # ---------------------------------------------------------------- sources
+def _ensure_writable(path: str) -> str:
+    """Make sure this user can write the catalog directory, creating it as root if needed.
+
+    The drive-hosted catalog installs to /opt/blackthorn/catalog, which is root-owned. Cloning
+    into it as the sandbox user failed with EACCES, and the catalogue then looked simply empty.
+    """
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write_check")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.unlink(probe)
+        return ""
+    except OSError:
+        pass
+    if not _sudo_ok():
+        return f"{path} is not writable and sudo is unavailable"
+    owner = f"$(id -u):$(id -g)"
+    step = _run(_prepare_install(f"mkdir -p {shlex.quote(path)} && chown -R {owner} {shlex.quote(path)}"), 120)
+    return "" if step["exit_code"] == 0 else (step["output"] or "chown failed")[-200:]
+
+
 def clone_sources(force: bool = False) -> dict:
-    os.makedirs(ROOT, exist_ok=True)
+    blocked = _ensure_writable(ROOT)
     results = {}
     for name, meta in SOURCES.items():
         target = path_of(name)
@@ -215,6 +376,8 @@ def clone_sources(force: bool = False) -> dict:
             continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
         step = _run(f"git clone --depth 1 --quiet {meta['repo']} {json.dumps(target)}", CLONE_TIMEOUT)
+        if step["exit_code"] != 0 and blocked:
+            step = {**step, "output": (step.get("output") or "") + f"\n[{blocked}]"}
         results[name] = {"state": "cloned" if step["exit_code"] == 0 else "failed",
                          "detail": None if step["exit_code"] == 0 else step["output"][-300:]}
     return results
@@ -504,15 +667,31 @@ def read_skill(name_or_id: str, rel: str) -> dict:
 
 # ---------------------------------------------------------------- tool execution
 def _tool(name_or_id: str) -> dict:
+    """Resolve a tool id, a bare name or a title to one catalogue entry.
+
+    Ids are what the catalogue publishes, but a caller that says "Nuclei", "nuclei" or
+    "web_attack.nuclei" is asking for the same tool. Matching case-insensitively (and on the last
+    dot-separated segment) is the difference between a tool the agent can use and a dead end.
+    """
     data = registry()
-    wanted = name_or_id.strip()
-    for item in data["tools"]:
+    wanted = (name_or_id or "").strip()
+    if not wanted:
+        fail("tool id is empty", hint="use search to find a tool id")
+    bare = wanted[5:] if wanted.startswith("tool:") else wanted
+    tools = data["tools"]
+    for item in tools:
         if item["id"] == wanted:
             return item
-    matches = [item for item in data["tools"] if item["name"] == wanted or item["title"] == wanted]
-    if len(matches) == 1:
-        return matches[0]
-    fail("tool not found", id=wanted, hint="use search to find an exact tool id")
+    low = bare.lower()
+    for item in tools:
+        if item["id"].lower() == ("tool:" + low) or item["name"].lower() == low:
+            return item
+    for item in tools:
+        if item["title"].lower() == low or item["name"].lower().endswith("." + low):
+            return item
+    near = [item["id"] for item in tools if low in item["id"].lower() or low in item["title"].lower()][:6]
+    fail("tool not found", id=wanted, near=near,
+         hint="use search to find an exact tool id" + (f"; closest are {', '.join(near)}" if near else ""))
 
 
 def _probe_ok(result: dict) -> bool:
@@ -539,6 +718,76 @@ def preflight() -> dict:
             "python": sys.version.split()[0]}
 
 
+def _binary_of(command: str) -> str:
+    first = command.split()[0] if command.split() else ""
+    return os.path.basename(first)
+
+
+def _available(binary: str) -> bool:
+    """Is the tool on PATH *now*? Asked of the filesystem, never by running a tool."""
+    return bool(binary) and bool(shutil.which(binary) or os.path.exists(binary))
+
+
+def _install(item: dict, binary: str, timeout: int, state: dict) -> dict:
+    """Install one catalogued tool, as root, and say honestly whether it worked.
+
+    A recipe is a sequence, and a later step failing must not undo an earlier one: the catalogue's
+    nuclei recipe ends with ``nuclei -update-templates``, which needs the public internet and can
+    fail inside the tunnel long after a perfectly good binary was installed. Availability of the
+    binary is therefore re-checked after every step, and the known-good installers in REMEDIES are
+    tried when the catalogue's own recipe leaves nothing runnable.
+    """
+    attempts: list[dict] = []
+    recipes = [str(c) for c in (item.get("install_commands") or [])]
+    remedies = _remedy_commands(binary)
+    if not recipes and not remedies:
+        return {"ok": False, "status": "missing",
+                "error": "command is not installed and the catalogue has no install recipe",
+                "attempts": attempts}
+
+    def step(cmd: str, phase: str, optional: bool = False) -> dict:
+        if BLOCK_INTERACTIVE.search(cmd):
+            return {"ok": False, "status": "blocked_interactive", "cmd": cmd[:200],
+                    "error": "install step needs an interactive shell and was not run"}
+        if BLOCK_REMOTE_SCRIPT.search(cmd):
+            return {"ok": False, "status": "blocked_remote_script", "cmd": cmd[:200],
+                    "error": "refusing to pipe a downloaded script into a shell"}
+        note = _ensure_toolchain(cmd)
+        if note:
+            state.setdefault(item["id"], {})["toolchain"] = note
+        os.makedirs(SCRATCH, exist_ok=True)
+        done = _run(_prepare_install(cmd), min(timeout, 1500 if not optional else 600), cwd=SCRATCH)
+        attempts.append({"phase": phase, "cmd": cmd[:200], "exit_code": done["exit_code"],
+                         "optional": optional, "output": (done.get("output") or "")[-700:]})
+        state[item["id"]] = {"status": "install_attempted", "at": time.time(), "cmd": cmd[:200],
+                            "exit_code": done["exit_code"]}
+        _save(INSTALLED, state)
+        return {"ok": done["exit_code"] == 0, **done}
+
+    # The curated installer is tried first: it is one step, needs no toolchain, and is the same
+    # command the catalogue would run anyway - while a recipe such as nuclei's `go install` first
+    # downloads a Go toolchain and then compiles. The catalogue recipe remains the fallback, and
+    # every attempt is reported whichever phase produced the binary.
+    for phase, commands in (("remedy", remedies), ("catalogue", recipes)):
+        for index, cmd in enumerate(commands):
+            if _available(binary):
+                # Configuration steps that follow (template updates, wordlist fetches) may fail
+                # without invalidating the install; run them and record them as optional.
+                for follow in commands[index:]:
+                    step(follow, phase, optional=True)
+                return {"ok": True, "attempts": attempts}
+            outcome = step(cmd, phase)
+            if outcome.get("status") in ("blocked_interactive", "blocked_remote_script"):
+                return {"ok": False, **outcome, "attempts": attempts}
+            if _available(binary):
+                for follow in commands[index + 1:]:
+                    step(follow, phase, optional=True)
+                return {"ok": True, "attempts": attempts}
+    return {"ok": False, "status": "install_failed",
+            "error": f"install failed for {binary or item['id']}; the last output lines say why",
+            "attempts": attempts}
+
+
 def run_tool(name_or_id: str, args: str = "", timeout: int = 300, install: bool = True) -> dict:
     item = _tool(name_or_id)
     commands = [str(c) for c in (item.get("run_commands") or [])]
@@ -549,49 +798,55 @@ def run_tool(name_or_id: str, args: str = "", timeout: int = 300, install: bool 
     if args:
         command = command + " " + args
     state = _load(INSTALLED, {})
-    record = state.get(item["id"]) or {}
-    # Availability is decided by looking for the binary, never by executing a
-    # prospective command: a catalogue "run" command can be a real action.
-    binary = os.path.basename(command.split()[0]) if command.split() else ""
-    available = bool(binary and (shutil.which(binary) or os.path.exists(binary)))
-    probe = {"output": "" if available else f"{binary}: not found", "exit_code": 0 if available else 127}
+    binary = _binary_of(command)
+    available = _available(binary)
+    installed = False
+    if not available:
+        # A refusal is a property of the recipe, so it is answered before anything else: an
+        # environment with installs switched off must still say "refused", not "missing".
+        for cmd in [str(c) for c in (item.get("install_commands") or [])]:
+            for pattern, status, why in ((BLOCK_INTERACTIVE, "blocked_interactive",
+                                          "install step needs an interactive shell and was not run"),
+                                         (BLOCK_REMOTE_SCRIPT, "blocked_remote_script",
+                                          "refusing to pipe a downloaded script into a shell")):
+                if pattern.search(cmd):
+                    return {"ok": False, "id": item["id"], "status": status, "cmd": cmd[:200],
+                            "error": why, "binary": binary}
+    if not available and install and os.environ.get("BLACKTHORN_SKILL_NO_INSTALL"):
+        # An explicit stop, for an environment that must not install anything (and for the
+        # hermetic tests, which must never reach a real package manager).
+        state[item["id"]] = {"status": "missing", "at": time.time(), "binary": binary,
+                             "install": "disabled by BLACKTHORN_SKILL_NO_INSTALL"}
+        _save(INSTALLED, state)
+        return {"ok": False, "id": item["id"], "status": "missing", "binary": binary,
+                "error": f"{binary or item['id']} is not installed and installation is disabled here"}
     if not available and install:
-        installs = [str(c) for c in (item.get("install_commands") or [])]
-        if not installs:
-            return {"ok": False, "id": item["id"], "status": "missing",
-                    "error": "command is not installed and the catalogue has no install recipe",
-                    "probe": probe["output"][-600:]}
-        for cmd in installs:
-            if BLOCK_INTERACTIVE.search(cmd):
-                return {"ok": False, "id": item["id"], "status": "blocked_interactive",
-                        "error": "install step needs an interactive shell and was not run", "cmd": cmd[:200]}
-            if BLOCK_REMOTE_SCRIPT.search(cmd):
-                return {"ok": False, "id": item["id"], "status": "blocked_remote_script",
-                        "error": "refusing to pipe a downloaded script into a shell", "cmd": cmd[:200]}
-            clean = re.sub(r"\bsudo\s+", "", cmd)               # the guest runs as root
-            note = _ensure_toolchain(clean)
-            if note:
-                state.setdefault(item["id"], {})["toolchain"] = note
-            os.makedirs(SCRATCH, exist_ok=True)
-            step = _run(clean, min(timeout, 1500), cwd=SCRATCH)
-            state[item["id"]] = {"status": "install_attempted", "at": time.time(),
-                                 "cmd": clean[:200], "exit_code": step["exit_code"]}
-            _save(INSTALLED, state)
-            if step["exit_code"] != 0:
-                record = state[item["id"]]
-                record["status"] = "install_failed"
-                _save(INSTALLED, state)
-                return {"ok": False, "id": item["id"], "status": "install_failed",
-                        "error": "install command failed", "install": step}
+        result = _install(item, binary, timeout, state)
+        if not result.get("ok"):
+            return {"ok": False, "id": item["id"], "status": result.get("status") or "install_failed",
+                    "error": result.get("error"), "install": result.get("attempts"),
+                    "binary": binary,
+                    "hint": "The install ran as root and still failed; its output says why."}
+        installed = True
+    elif not available:
+        # Recorded even though nothing was run: the ledger is what the next call reads, and a
+        # missing binary that leaves no trace reads as "never asked" instead of "not installed".
+        state[item["id"]] = {"status": "missing", "at": time.time(), "binary": binary}
+        _save(INSTALLED, state)
+        return {"ok": False, "id": item["id"], "status": "missing",
+                "error": f"{binary or item['id']} is not installed (install was not requested)",
+                "binary": binary}
     result = _run(command, timeout, cwd=ROOT)
     ok = result["exit_code"] == 0
-    state[item["id"]] = {"status": "ran" if ok else "ran_nonzero", "at": time.time(),
+    status = ("installed_ran" if installed else "ran") if ok else \
+             ("installed_probe_failed" if installed else "ran_nonzero")
+    state[item["id"]] = {"status": status, "at": time.time(),
                          "exit_code": result["exit_code"], "command": command[:200]}
     _save(INSTALLED, state)
-    return {"ok": ok, "id": item["id"], "status": "ran" if ok else "ran_nonzero",
-            "title": item["title"], "command": command[:400],
+    return {"ok": ok, "id": item["id"], "status": status,
+            "title": item["title"], "command": command[:400], "binary": binary,
             "exit_code": result["exit_code"], "seconds": result["seconds"],
-            "output": result["output"]}
+            "installed_now": installed, "output": result["output"]}
 
 
 # ---------------------------------------------------------------- CLI

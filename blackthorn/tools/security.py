@@ -317,10 +317,14 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 async def cyber_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     """Install (once) and execute a catalogued security tool on the computer."""
-    tool_id = str(args.get("tool_id") or args.get("id") or "").strip()
+    raw_id = str(args.get("tool_id") or args.get("id") or "").strip()
+    # A model that asks for "Nuclei" or "web_attack.Nuclei" means the same catalogued tool as
+    # "tool:web_attack.Nuclei". Refusing the shorthand turned a one-character difference into a
+    # dead end, so the prefix is added here and the registry resolves the rest.
+    tool_id = raw_id if raw_id.startswith("tool:") else "tool:" + raw_id
     if not TOOL_ID.match(tool_id):
         return _fail("tool_id must be a registry id such as tool:web_attack.Nuclei "
-                     "(find one with tool_search)", {"kind": "invalid"})
+                     "(find one with tool_search)", {"kind": "invalid", "tool_id": raw_id[:120]})
     raw_args = str(args.get("args") or "").strip()
     if raw_args and not TOOL_ARGS.match(raw_args):
         return _fail("args may contain only plain command-line characters (no quotes, semicolons or redirects)",
@@ -336,13 +340,27 @@ async def cyber_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     status = str(data.get("status") or "")
     if not data.get("ok"):
         detail = data.get("error") or data.get("output") or "tool execution failed"
-        return ToolResult.failure(f"cyber_run {tool_id} [{status or 'error'}]: {str(detail)[:600]}",
+        # The install transcript is the actionable part: it is what says a lock was held, a
+        # package was absent, or a download was refused. Omitting it left the model guessing.
+        tried = data.get("install") or []
+        tail = ""
+        if isinstance(tried, list) and tried:
+            last = [t for t in tried if isinstance(t, dict) and t.get("output")] or []
+            if last:
+                tail = "\ninstall output (last step, exit " + str(last[-1].get("exit_code")) + "):\n" \
+                       + str(last[-1]["output"])[-700:]
+            else:
+                tail = "\ninstall steps: " + ", ".join(
+                    f"{t.get('phase')}:exit {t.get('exit_code')}" for t in tried if isinstance(t, dict))[:400]
+        return ToolResult.failure(f"cyber_run {tool_id} [{status or 'error'}]: {str(detail)[:600]}{tail}",
                                   hint="Search for another tool, or load the matching skill for a manual procedure.",
                                   data={"kind": "tool_failed", "status": status, "tool_id": tool_id,
-                                        "exit_code": data.get("exit_code")})
+                                        "binary": data.get("binary"), "exit_code": data.get("exit_code"),
+                                        "installed_now": data.get("installed_now")})
     body, cut = clip(str(data.get("output") or "(no output)"), ctx.settings.tool_result_chars, "ends")
+    installed_note = "\ninstalled on this run (as root)" if data.get("installed_now") else ""
     return ToolResult(ok=True, content=(f"{data.get('title') or tool_id} [{status}] on the computer "
-                                        f"(exit {data.get('exit_code')}, {data.get('seconds')}s)\n"
+                                        f"(exit {data.get('exit_code')}, {data.get('seconds')}s){installed_note}\n"
                                         f"$ {data.get('command')}\n{body}"),
                       summary=f"{tool_id} {status} exit={data.get('exit_code')}",
                       truncated=cut, data={"exit_code": data.get("exit_code"), "tool_id": tool_id,

@@ -50,7 +50,8 @@ BASE_PROMPT = (
     "you are not sure rather than guessing one.\n"
     "Decide yourself what a task needs: tool_search finds an executable tool, skill_search a playbook, then "
     "skill_load/skill_read. Searching and loading cost nothing; guessing costs the task.\n"
-    "Malware: sample_triage for statics; the dedicated lab for behaviour (lab_detonate, lab_exec for root-level "
+    "cyber_run (registry id e.g. tool:web_attack.Nikto) installs a tool as root; run_command is not root, "
+    "so prefix sudo -n.\n"    "Malware: sample_triage for statics; the dedicated lab for behaviour (lab_detonate, lab_exec for root-level "
     "work, lab_os for Linux/Windows readiness) then lab_close, because an open lab bills.\n"
     "Reply in Markdown, code fenced with a language tag, concise.\n"
     + SKILL_FIRST_RULE

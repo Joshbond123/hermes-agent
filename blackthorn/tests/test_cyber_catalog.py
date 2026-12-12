@@ -76,7 +76,7 @@ def catalog(tmp_path):
 def _run(root, *args, timeout=180):
     return subprocess.run(CLI + list(args), capture_output=True, text=True, timeout=timeout,
                           env={"BLACKTHORN_SKILL_ROOT": str(root), "PATH": "/usr/bin:/bin:/usr/local/bin",
-                               "HOME": str(root / ".home")})
+                               "HOME": str(root / ".home"), "BLACKTHORN_SKILL_NO_INSTALL": "1"})
 
 
 def _json(proc):
@@ -149,7 +149,9 @@ def test_run_reports_an_uninstalled_tool_honestly(catalog):
     payload = _json(_run(catalog, "run", "--id", "tool:theharvester", "--no-install"))
     assert payload["status"] in {"missing", "ran", "ran_nonzero"}
     ledger = json.loads((catalog / "installed.json").read_text())
-    assert ledger["tool:theharvester"]["status"] in {"ran", "ran_nonzero", "install_failed", "install_attempted"}
+    # A missing binary is reported and recorded, never executed (it would only exit 127).
+    assert ledger["tool:theharvester"]["status"] in {"missing", "ran", "ran_nonzero", "install_failed",
+                                                     "install_attempted"}
 
 
 def test_preflight_lists_missing_executables(catalog):
