@@ -168,3 +168,26 @@ def test_nikto_has_an_upstream_fallback_when_the_package_is_absent(escalated):
     assert len(commands) >= 2
     assert "sullo/nikto" in " ".join(commands)
     assert "XML::Writer" in " ".join(commands)
+
+
+def test_perl_hardening_substitutes_in_place_and_keeps_the_rest_of_the_command(escalated):
+    """The bug: the hardened module install *replaced* the whole command, deleting what followed.
+
+    It silently dropped the `git clone` half of the nikto fallback, so the install looked like it
+    had run and left nothing behind.
+    """
+    cmd = "cpan -T -i XML::Writer && rm -rf /opt/nikto && git clone https://github.com/sullo/nikto /opt/nikto"
+    hardened = escalated._harden_perl(cmd)
+    assert "libxml-writer-perl" in hardened
+    assert "git clone https://github.com/sullo/nikto" in hardened, hardened
+    assert hardened.rstrip().endswith("/opt/nikto"), hardened[-80:]
+
+
+def test_prepared_nikto_fallback_keeps_both_halves_and_is_valid_shell(escalated):
+    import shlex
+    import subprocess
+
+    prepared = escalated._prepare_install(escalated.REMEDIES["nikto"][1])
+    assert "git clone" in prepared and "perl -MXML::Writer -e 1" in prepared
+    script = shlex.split(prepared.split("/bin/bash -c ", 1)[1])[0]
+    assert subprocess.run(["bash", "-n", "-c", script], capture_output=True).returncode == 0

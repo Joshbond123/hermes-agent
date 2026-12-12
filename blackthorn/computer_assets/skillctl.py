@@ -201,10 +201,13 @@ def _harden_perl(cmd: str) -> str:
         return cmd
     module = match.group(3)
     package = "lib" + module.lower().replace("::", "-") + "-perl"
-    return (f"(apt-get {APT_LOCK} install -y {package} "
-            f"|| {APT_ENV} cpanm --notest --no-man-pages {module} "
-            f"|| {APT_ENV} PERL_MM_USE_DEFAULT=1 cpan -T -i {module}) "
-            f"&& perl -M{module} -e 1")
+    replacement = (f"(apt-get {APT_LOCK} install -y {package} "
+                   f"|| {APT_ENV} cpanm --no-man-pages {module} "
+                   f"|| {APT_ENV} PERL_MM_USE_DEFAULT=1 cpan -T -i {module}) "
+                   f"&& perl -M{module} -e 1")
+    # Substitute in place. Returning the replacement alone silently deleted the rest of the
+    # command - it is how a nikto fallback that clones the upstream tree lost its git clone.
+    return cmd[:match.start()] + replacement + cmd[match.end():]
 
 
 def _prepare_install(cmd: str) -> str:
@@ -289,14 +292,14 @@ REMEDIES: dict[str, list[str]] = {
     ],
     "nikto": [
         "apt-get install -y nikto libxml-writer-perl",
-        # The upstream tree, with the one Perl module it needs: this is the path that worked on
-        # the live sandbox when the package was not in the index at all.
-        "(apt-get install -y libxml-writer-perl || cpanm --notest --no-man-pages XML::Writer) && "
-        "curl -fsSL --retry 3 -o /tmp/nikto.tgz "
-        "https://github.com/sullo/nikto/archive/refs/heads/master.tar.gz && "
-        "mkdir -p /opt/nikto && tar -xzf /tmp/nikto.tgz -C /opt/nikto --strip-components=1 && "
+        # The live sandbox has no nikto package and no cpanm, but it does have git and cpan, and
+        # its libxml-writer-perl is already installed. This is the exact path that worked there.
+        "perl -MXML::Writer -e 1 2>/dev/null || apt-get install -y libxml-writer-perl "
+        "|| cpan -T -i XML::Writer; "
+        "rm -rf /opt/nikto && git clone --depth 1 https://github.com/sullo/nikto /opt/nikto && "
         "printf '#!/bin/sh\\nexec perl /opt/nikto/program/nikto.pl \"$@\"\\n' > /usr/local/bin/nikto && "
-        "chmod 0755 /usr/local/bin/nikto /opt/nikto/program/nikto.pl",
+        "chmod 0755 /usr/local/bin/nikto /opt/nikto/program/nikto.pl && "
+        "perl -MXML::Writer -e 1",
     ],
     "nmap": ["apt-get install -y nmap"],
     "sqlmap": ["apt-get install -y sqlmap"],
