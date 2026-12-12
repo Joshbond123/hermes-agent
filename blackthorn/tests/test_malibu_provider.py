@@ -129,8 +129,14 @@ async def test_a_routed_model_without_balance_says_so(stack, monkeypatch):
     out = await stack.stream({"message": "Say hello.",
                               "model": "malibu/deepseek-v4.1-flash-uncensored"})
 
-    assert out.end["status"] != "stop" or out.of("error")
+    end = out.end
     errors = [e for e in out.of("error") if e.get("message")]
     assert errors, out.events[-5:]
-    assert any("billing" in (e["message"] + str(e.get("detail") or "")).lower()
-               or "routed" in (e["message"] + str(e.get("detail") or "")).lower() for e in errors)
+    message = errors[-1]["message"]
+    detail = str(out.end.get("detail") or errors[-1].get("detail") or "")
+    # It must name the account, not the key: rotating a working credential is not the fix.
+    assert errors[-1]["code"] == "model_billing", errors[-1]
+    assert "billing" in (message + detail).lower()
+    assert "account" in message.lower()
+    assert "task is saved" in message.lower()
+    assert end.get("status") != "stop" or errors

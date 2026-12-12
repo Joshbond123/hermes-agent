@@ -44,6 +44,22 @@ class ContextOverflow(LLMError):
     pass
 
 
+BILLING_WORDS = ("billing", "balance", "credit", "quota", "insufficient", "plan",
+                 "subscription", "routed_model", "upgrade")
+
+
+def _is_billing_refusal(detail: str) -> bool:
+    """True when a 403 is about the account, not the credential.
+
+    Malibu answers a funded-model request from an unfunded account with
+    ``403 routed_model_billing_unsupported`` — the key is fine, the plan is not. Calling that
+    "a rejected API key" sends the owner to rotate a credential that works, so it is reported
+    as what it is.
+    """
+    text = (detail or "").lower()
+    return any(word in text for word in BILLING_WORDS)
+
+
 def _error_text(body: bytes) -> str:
     try:
         data = json.loads(body.decode("utf-8", "replace"))
@@ -393,6 +409,15 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
             detail = _error_text(await resp.aread())
             if resp.status_code == 400 and _is_overflow(detail):
                 raise ContextOverflow("context_overflow", detail, status=400)
+            if resp.status_code == 403 and _is_billing_refusal(detail):
+                # The key was accepted; the account does not cover this model. No retry can fix it.
+                log.warning("model endpoint refused on account terms: provider=%s model=%s HTTP 403: %s",
+                            route.provider, route.model, detail[:200])
+                raise LLMError("model_billing",
+                               f"{route.label or route.provider} is not included in this account: "
+                               f"{detail[:220]} The key itself is accepted; the provider's plan or "
+                               f"balance does not cover this model.",
+                               status=resp.status_code, retryable=False)
             if resp.status_code in (401, 403):
                 # No model output has been accepted on a non-200 response. The caller may
                 # refresh the D1 route and retry this model step (never its earlier tools).

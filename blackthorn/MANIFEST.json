@@ -3,8 +3,8 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "baa1219546875f9d0bf56ece97adfa21ddef1a7f96708f7156d742c05545060a",
-  "blackthorn/agent.py": "89dcba082893a2dc7be08d624e89b04fd232f6bbbd9c89b1fa47c6d52aa09058",
+  "blackthorn/__init__.py": "d03b7683505a21048e7070d0e4e4a9af0333b06846af8acfa66d0ff9fd09d44e",
+  "blackthorn/agent.py": "b4f9a3bde0032b32b0bb67baa582883479b4e94cfe5438e9c33cc29eb3e5dff7",
   "blackthorn/api.py": "4f12c3b0124680b0f9489b2d468daa21370d72cb11d255ef543ab3d9624cf4c5",
   "blackthorn/app.py": "e907002cacfd37d21eb4ab0fdb61a2b9cb97343339871aebe2527a7d2e456e8f",
   "blackthorn/auth.py": "ce7ed339d4e430f23f5a0288b958b0abeebd6e4a25781a1fd9ae82a5413caacf",
@@ -36,7 +36,7 @@
   "blackthorn/kaggle_kernels.py": "7b8797b064de2801b677afe89ce9d98208ebacc3f489a53b4677f8ce3bd860ab",
   "blackthorn/keepalive.py": "c3af66538f8f5bf58b575049b9c31de4bc42e828d2f07cb356ef9b6516a4a44d",
   "blackthorn/keys_role.py": "7430664e81780088e6f5a5e254c55f5a7ea1056f71ff5bae47dd2c97e300b256",
-  "blackthorn/llm.py": "327a1fa85633190f091f6772bc46b6ee298b0bfa8730472630dfdb363a05f27a",
+  "blackthorn/llm.py": "07a742fcb23b2fcf2d22bc1e971ef641c47e39647812e5104ff19b704245d86e",
   "blackthorn/malware_analyzer.py": "83187436a3a5fa9a6537120bc4e8c35213367e7b4245d909b38d04161c7e3fb4",
   "blackthorn/malware_lab.py": "34a8e41848033dcef01045bb5987fce76f85bedfbf7f157ed4574694db2c52ca",
   "blackthorn/migrate.py": "38541cac880cbac74f9edd9879f2fbbd06a42d0020f798cfbef2c679eda09fbb",
@@ -86,5 +86,5 @@
   "blackthorn/version.py": "a3e10b7f2f39b4d9374851f0c9eb11bb878f68c35925994f623db312cf433ffe",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.10.0"
+ "version": "5.10.1"
 }

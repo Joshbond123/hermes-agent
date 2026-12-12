@@ -1332,6 +1332,13 @@ class AgentRun:
                     messages.append({"role": "user", "content": RESUME_NOTE})
                 continue
             except LLMError as exc:
+                if exc.code == "model_billing":
+                    # The credential is fine, the plan is not. Say so, and do not spend the retry
+                    # budget: only the account owner can change a balance or a plan.
+                    raise LLMError("model_billing",
+                                   f"{exc.message} Pick a model this account can run, or fund the "
+                                   f"account, and try again. The task is saved.",
+                                   retryable=False, status=exc.status) from exc
                 if exc.code == "model_auth":
                     # A 401/403 means the provider would not accept the credential for this request.
                     # Nothing the agent can do inside this run changes that, so it fails fast with the
