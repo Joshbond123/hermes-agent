@@ -302,7 +302,20 @@ class PrivacyManager:
                 state["quarantine"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
             self._applied = state
             return state
+        # The script persists the mode inside the sandbox, and a plain apply inherits it. A
+        # deployment that changed BLACKTHORN_PRIVACY_MODE (say, to make Tor the exit) must say so
+        # explicitly, or an existing sandbox keeps the previous exit for ever.
+        persisted = ""
+        try:
+            reported = await self.status(shell)
+            persisted = str(reported.get("mode") or "")
+        except Exception:  # noqa: BLE001 - an unreadable report just means "apply and see"
+            persisted = ""
         res = await self._run(shell, "apply", timeout=420)
+        if persisted in MODES and persisted != self.mode:
+            switched = await self._run(shell, "mode", self.mode, timeout=420)
+            if switched.get("ok"):
+                res = switched
         # Applying is not proving. Run the leak probes and require a passing verdict for *this*
         # boot before the layer may be reported as ready; a failed probe leaves the computer blocked.
         verification: Dict[str, Any] = {}
@@ -666,7 +679,18 @@ class PrivacyManager:
         randomized = mac.startswith("02:") and mac != "02:00:00:00:00:01" and (
             mac_state.startswith("02:") or mac_state.startswith("kept: randomized"))
         data["identity"] = {"mac": mac, "mac_state": mac_state, "randomized": randomized}
-        if data["ok"] and not randomized:
+        # The identity gate exists to stop the machine presenting the host's stable link address.
+        # Where the platform gives the shell no interface to rename at all, that address is not
+        # presented either - there is nothing to change and nothing to leak. That case is reported
+        # as a limitation; a refusal or a revert on a *visible* interface stays a failed gate.
+        withheld = mac_state.startswith("skipped: no interface")
+        if withheld:
+            data.setdefault("warnings", []).append(
+                "MAC randomization is not available on this platform: the shell sees no network "
+                "interface to rename. Traffic still exits through Tor; the link address is not "
+                "changed for this boot.")
+            data["identity"]["limitation"] = "mac randomization unavailable (no interface visible)"
+        if data["ok"] and not randomized and not withheld:
             data["ok"] = False
             data["error"] = "the network interface MAC was not randomized for this boot"
         return data

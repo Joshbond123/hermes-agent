@@ -98,7 +98,9 @@ ensure_ip() {
 set_mac_random() {
   local iface="${1:-eth0}" mac current
   command -v ip >/dev/null 2>&1 || return 2
-  ip link show "$iface" >/dev/null 2>&1 || return 2
+  # An absent interface is not a missing tool: on this platform the exec shell is handed only
+  # loopback, so there is no link to rename. Say that, so the report does not blame iproute2.
+  ip link show "$iface" >/dev/null 2>&1 || return 3
   current="$(cat "/sys/class/net/$iface/address" 2>/dev/null)"
   [ -n "$current" ] || current="$(ip -o link show "$iface" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
   mac="02:$(rand_hex 5 | sed 's/\(..\)/\1:/g; s/:$//')"
@@ -167,6 +169,7 @@ apply() {
             fi
             ;;
           2) mac_state="skipped: iproute2 not installed" ;;
+          3) mac_state="skipped: no interface visible to this shell" ;;
           *) mac_state="refused by this kernel" ;;
         esac
       else
