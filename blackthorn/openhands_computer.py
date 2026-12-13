@@ -917,6 +917,11 @@ class OpenHandsComputer:
                 if result.get("ok"):
                     self._browser_state = {"state": "stored",
                                            "detail": f"{result.get('bytes', 0)} bytes kept in the drive"}
+                else:
+                    # Said out loud: a cache that silently never saves is discovered on the day a
+                    # machine is replaced, which is the worst possible moment.
+                    self._browser_state = {"state": "not_stored",
+                                           "detail": str(result.get("error") or "")[:200]}
             except Exception as exc:  # noqa: BLE001 - durability of a cache is never fatal
                 log.warning("browser bundle upload failed: %s", type(exc).__name__)
 

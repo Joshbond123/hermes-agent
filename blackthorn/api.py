@@ -950,6 +950,20 @@ async def computer_stop(request: Request, force: bool = False):
         raise _err(502, "computer_stop_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
+@router.post("/api/computer/browser/store")
+async def computer_browser_store(request: Request):
+    """Keep a copy of this machine's browser so the next one restores instead of downloading it."""
+    power = _power(request)
+    bundle = getattr(power, "browser_bundle", None)
+    if bundle is None:
+        raise _err(501, "browser_store_unsupported", "no browser store is configured")
+    try:
+        await power.ensure_running()
+        return await bundle.save(power._shell)
+    except Exception as exc:  # noqa: BLE001
+        raise _computer_err(exc, "browser_store_failed") from exc
+
+
 @router.post("/api/computer/replace")
 async def computer_replace(request: Request):
     """Build a new sandbox for this computer, restoring the workspace and the browser from the drive.
