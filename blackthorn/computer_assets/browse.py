@@ -591,14 +591,11 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
     return {}
 
 
-def _rotate_tor_exit(timeout: float = 4.0) -> bool:
-    """Ask Tor for fresh circuits, so a site that blocks this exit is not the last word.
+def _tor_command(*commands: str, timeout: float = 4.0) -> list[bytes] | None:
+    """Authenticate to Tor's control port and run commands; None when that is not possible.
 
-    A Tor exit that a site refuses is indistinguishable, from inside the browser, from a site
-    that is down: the page arrives as a bot challenge or an empty 403. Tor's control port can
-    replace the circuit, and the same request then leaves through a different exit. The cookie
-    is read from the privacy layer's own auth file; without it this reports "cannot rotate"
-    rather than pretending the page was unreachable.
+    The cookie is the privacy layer's own auth file. Without a readable one this reports
+    "cannot ask Tor" rather than pretending the answer was no.
     """
     cookie_path = os.environ.get("TOR_COOKIE_FILE", "")
     candidates = [cookie_path] if cookie_path else list(TOR_COOKIE_FILES)
@@ -610,20 +607,53 @@ def _rotate_tor_exit(timeout: float = 4.0) -> bool:
         except OSError:
             continue
     if not cookie:
-        return False
+        return None
     try:
         with socket.create_connection(("127.0.0.1", TOR_CONTROL_PORT), timeout) as sock:
             sock.settimeout(timeout)
 
-            def command(text: str) -> bytes:
+            def send(text: str) -> bytes:
                 sock.sendall((text + "\r\n").encode())
                 return sock.recv(256)
 
-            if not command(f"AUTHENTICATE {cookie.hex()}").startswith(b"250"):
-                return False
-            return command("SIGNAL NEWNYM").startswith(b"250")
+            if not send(f"AUTHENTICATE {cookie.hex()}").startswith(b"250"):
+                return None
+            return [send(command) for command in commands]
     except OSError:
-        return False
+        return None
+
+
+def _rotate_tor_exit() -> bool:
+    """Ask Tor for fresh circuits, so a site that blocks this exit is not the last word.
+
+    A Tor exit that a site refuses is indistinguishable, from inside the browser, from a site
+    that is down: the page arrives as a bot challenge or an empty 403, and a proxy that cannot
+    reach the site answers with the same error as a broken resolver. Replacing the circuit lets
+    the same request leave through a different exit.
+    """
+    replies = _tor_command("SIGNAL NEWNYM")
+    return bool(replies) and replies[0].startswith(b"250")
+
+
+def _layer_report() -> str:
+    """What the privacy layer could and could not do at the moment a page failed.
+
+    "Unknown host" on a computer whose privacy layer is between it and the network says more
+    about the layer than about the name, so the failure carries the state that explains it.
+    """
+    parts = []
+    for port in (SOCKS_PORT, *HTTP_PROXY_PORTS):
+        if not _port_open(port):
+            parts.append(f"{port} closed")
+        elif port == SOCKS_PORT:
+            parts.append(f"tor socks {port} " + ("resolves" if _socks_canary(port) else "cannot resolve"))
+        else:
+            parts.append(f"http proxy {port} " + ("tunnels" if _http_canary(port) else "refused a tunnel"))
+    replies = _tor_command("GETINFO status/circuit-established")
+    if replies and replies[0].startswith(b"250"):
+        text = replies[0].decode("utf-8", "replace")
+        parts.append("tor circuits " + ("established" if "=1" in text else "not established"))
+    return "privacy layer at failure: " + "; ".join(parts)
 
 
 def _direct_fallback_allowed() -> bool:
@@ -1130,6 +1160,8 @@ class Session:
                 if _is_dns_error(exc) and navigates and next_exit("name not resolved"):
                     self.restart(notes)
                     continue
+                if navigates and exits_tried:
+                    self._recover(notes, _layer_report())
                 self.launch_notes.extend(n for n in self.recovery_notes if n not in self.launch_notes)
                 raise
 

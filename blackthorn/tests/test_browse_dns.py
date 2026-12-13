@@ -578,3 +578,22 @@ def test_the_last_rung_of_the_ladder_really_goes_direct(ports):
     notes: list = []
     assert browse._browse_proxy(notes, prefer="off") == {}
     assert any("going out directly" in note for note in notes)
+
+
+def test_the_failure_says_what_the_privacy_layer_could_do(ports, monkeypatch):
+    """A dead layer and a dead site look identical from the browser, so say which it was."""
+    ports["open"] = {9050, 8118}
+    ports["canary"] = False
+    ports["http_canary"] = False
+    monkeypatch.setattr(browse, "_tor_command", lambda *a, **k: [b"250-status/circuit-established=0\r\n"])
+    report = browse._layer_report()
+    assert "tor socks 9050 cannot resolve" in report
+    assert "http proxy 8118 refused a tunnel" in report
+    assert "tor circuits not established" in report
+
+
+def test_the_report_names_a_closed_port_instead_of_guessing(ports, monkeypatch):
+    ports["open"] = set()
+    monkeypatch.setattr(browse, "_tor_command", lambda *a, **k: None)
+    report = browse._layer_report()
+    assert "9050 closed" in report
