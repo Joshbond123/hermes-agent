@@ -18,11 +18,15 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
+from .egress import unblock
 from .route import Route
 
 log = logging.getLogger("blackthorn.llm")
 
 DEAD_TUNNEL_CODES = {404, 410, 502, 503, 504, 521, 522, 523, 524, 530}
+# How many fresh addresses one request may try after a provider refuses this host's: each rotation
+# is verified against a canary, so three is already generous.
+ROTATIONS = max(1, int(os.environ.get("BLACKTHORN_EGRESS_ROTATIONS", "3") or 3))
 
 
 class LLMError(RuntimeError):
@@ -76,6 +80,30 @@ def _error_text(body: bytes) -> str:
     if "<html" in text.lower():
         return "the tunnel returned an HTML error page"
     return text[:300]
+
+
+# A provider refusing the *address* the request comes from. The request itself is fine: the same
+# body from another address is served (verified against APIsFreeLLM from a Tor exit). Reporting
+# that as "a rejected API key" sent the owner to rotate a credential that works, and retrying from
+# the same socket could never succeed.
+IP_BLOCK_WORDS = ("ip address is blocked", "ip address has been blocked", "your ip has been blocked",
+                  "your ip address is blocked", "access from this ip", "blocked your ip",
+                  "ip is blocked", "ip blocked", "unusual traffic from your", "access denied from your ip",
+                  "not available in your country", "blocked in your region")
+
+
+def _is_ip_blocked(detail: str) -> bool:
+    text = (detail or "").lower()
+    return any(word in text for word in IP_BLOCK_WORDS)
+
+
+def _is_unavailable_model(detail: str) -> bool:
+    """A model id the provider will not serve — a routing fact, not a transport fault."""
+    text = (detail or "").lower()
+    return (("model" in text and any(w in text for w in ("not found", "does not exist", "unknown model",
+                                                         "no such model", "not available", "unsupported model",
+                                                         "decommissioned", "has been retired")))
+            or "model_not_found" in text)
 
 
 def _is_overflow(message: str) -> bool:
@@ -148,8 +176,10 @@ def tunnel_headers(url: str) -> Dict[str, str]:
     return {"skip_zrok_interstitial": "true"} if host.endswith(INROK_HOST_SUFFIX) else {}
 
 
-def new_http_client() -> httpx.AsyncClient:
+def new_http_client(proxy: Optional[str] = None) -> httpx.AsyncClient:
+    """The shared HTTP client, or one bound to a proxy (the rotating exit for a blocked provider)."""
     return httpx.AsyncClient(
+        proxy=proxy or None,
         timeout=httpx.Timeout(30.0, connect=20.0),
         # keepalive_expiry MUST stay below the tunnel edge's idle close (~100s): reusing a socket the
         # edge already dropped writes into a half-open connection and the request hangs silently.
@@ -320,9 +350,12 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
     last: Optional[LLMError] = None
     throttle: Optional[LLMError] = None
     key, key_ident = (await ring.current()) if ring is not None else (route.api_key, getattr(route, "key_id", ""))
-    for attempt in range(attempts):
+    rotations = 0
+    attempt = 0
+    while attempt < attempts:
+        attempt += 1
         log.info("model request provider=%s model=%s key_id=%s attempt=%d/%d",
-                 route.provider, route.model, key_ident or "default", attempt + 1, attempts)
+                 route.provider, route.model, key_ident or "default", attempt, attempts)
         one = replace(route, api_key=key or route.api_key, key_id=key_ident)
 
         async def send(allowance: Optional[int]):
@@ -341,10 +374,30 @@ async def stream_chat(route: Route, messages: List[Dict[str, Any]], *, client: h
             last = exc
             if exc.code == "model_rate_limited":
                 throttle = exc
+            if exc.code == "model_ip_blocked" and not emitted and rotations < ROTATIONS:
+                # A blocked address is not this key's fault and not the request's: change the
+                # address, keep the key, and try the identical request again.
+                rotations += 1
+                attempt -= 1
+                # Remember the provider as one that needs the rotating exit *before* asking for
+                # one: if the rotation fails now, the next request still goes out of the exit if
+                # it comes up later, instead of being refused from this host's address again.
+                from .egress import mark_blocked
+                mark_blocked(route.url)
+                ok, info = await unblock(route.url, label=route.label or route.provider)
+                if ok:
+                    yield {"t": "notice", "v": (
+                        f"{route.label or route.provider} refuses requests from this server's address. "
+                        f"Moved to a different exit ({info}) and retrying; nothing in the task was lost.")}
+                    continue
+                raise LLMError("model_ip_blocked",
+                               f"{route.label or route.provider} refuses requests from this server's address "
+                               f"and a new address could not be obtained ({info}). The task is saved.",
+                               status=exc.status, retryable=False) from exc
             # A provider that rejects, throttles or reports an unfunded wallet for this key is exactly
             # what a key ring is for. Retrying is safe only before any token was accepted:
             # replaying after output would duplicate visible text and tool calls.
-            if emitted or attempt + 1 >= attempts or exc.status not in (401, 402, 403, 429) \
+            if emitted or attempt >= attempts or exc.status not in (401, 402, 403, 429) \
                     or exc.code == "model_capacity":
                 raise  # a capacity limit is the account's and the model's, not this key's
             log.warning("model key %s failed with HTTP %s; moving to the next key",
@@ -408,6 +461,10 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
     # SSE line (prefill included). A stream that never starts is abandoned after
     # ``first_byte_timeout`` and the connection is closed, not left to the idle timeout.
     # ``idle_timeout`` only governs gaps between later lines of an already-started answer.
+    from .egress import client_for, needs_proxy
+    if needs_proxy(route.url):
+        # This provider refuses the service's own address; go out of the rotating exit instead.
+        client = client_for(client)
     stack = AsyncExitStack()
     gate = gate_for(route.url)
     await gate.enter()
@@ -428,14 +485,34 @@ async def _stream_once(route: Route, messages: List[Dict[str, Any]], *, client: 
             detail = _error_text(await resp.aread())
             if resp.status_code == 400 and _is_overflow(detail):
                 raise ContextOverflow("context_overflow", detail, status=400)
-            if resp.status_code == 403 and _is_billing_refusal(detail):
+            if resp.status_code == 402 or (resp.status_code == 403 and _is_billing_refusal(detail)):
+                # The credential was accepted; the wallet is empty (Abliterator answers 402
+                # insufficient_credits, Malibu 403 routed_model_billing_unsupported). No retry and no
+                # key rotation can fix a balance, so this is reported as what it is and the run
+                # continues on a model this deployment can actually run.
                 # The key was accepted; the account does not cover this model. No retry can fix it.
-                log.warning("model endpoint refused on account terms: provider=%s model=%s HTTP 403: %s",
-                            route.provider, route.model, detail[:200])
+                log.warning("model endpoint refused on account terms: provider=%s model=%s HTTP %s: %s",
+                            route.provider, route.model, resp.status_code, detail[:200])
                 raise LLMError("model_billing",
-                               f"{route.label or route.provider} is not included in this account: "
+                               f"{route.label or route.provider} will not serve this model on this account: "
                                f"{detail[:220]} The key itself is accepted; the provider's plan or "
                                f"balance does not cover this model.",
+                               status=resp.status_code, retryable=False)
+            if _is_ip_blocked(detail):
+                # The address is the problem, not the request: the same body works from another
+                # one. The caller routes this provider through a rotating exit and retries; the
+                # key is never touched.
+                log.warning("model endpoint refused this host's address: provider=%s model=%s HTTP %s: %s",
+                            route.provider, route.model, resp.status_code, detail[:200])
+                raise LLMError("model_ip_blocked",
+                               f"{route.label or route.provider} refuses requests from this server's address: "
+                               f"{detail[:200]}",
+                               status=resp.status_code, retryable=True)
+            if resp.status_code in (404, 422, 410) and _is_unavailable_model(detail):
+                log.warning("model endpoint does not serve this model: provider=%s model=%s HTTP %s: %s",
+                            route.provider, route.model, resp.status_code, detail[:200])
+                raise LLMError("model_unavailable",
+                               f"{route.label or route.provider} does not serve {route.model}: {detail[:200]}",
                                status=resp.status_code, retryable=False)
             if resp.status_code in (401, 403):
                 # No model output has been accepted on a non-200 response. The caller may

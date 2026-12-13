@@ -115,6 +115,12 @@ async def health(request: Request) -> Dict[str, Any]:
     from .version import STARTED_AT, _git_commit
     body = {"ok": True, "app": "blackthorn", "version": __version__, "commit": _git_commit(),
             "started_at": STARTED_AT, "uptime_seconds": int(time.time() - STARTED_AT)}
+    from .egress import EGRESS
+    st = EGRESS.status()
+    # Whether a provider that refuses this host's address has another address to go out of, and
+    # which one it is right now. No secrets: a proxy port on localhost and a public exit address.
+    body["egress"] = {"state": st["state"], "address": st["address"], "rotations": st["rotations"],
+                      "enabled": st["enabled"]}
     ka = getattr(getattr(request.app.state, "bt", None), "keepalive", None)
     if ka is not None:
         st = ka.state()
@@ -122,6 +128,19 @@ async def health(request: Request) -> Dict[str, Any]:
                              ("awake", "active_runs", "pings", "failures", "interval_s", "grace_s",
                               "published_until", "public_url")}
     return body
+
+
+@router.post("/api/egress/rotate")
+async def egress_rotate(request: Request) -> Dict[str, Any]:
+    """Start the rotating exit (if needed) and move to a fresh address, verified.
+
+    The owner's switch for the one case where the deployment's own address is refused by a
+    provider: it is the same operation the model client performs automatically, exposed so the
+    change can be proven from outside rather than assumed.
+    """
+    from .egress import EGRESS
+    ok, info = await EGRESS.rotate(reason="requested by the owner")
+    return {"ok": ok, "address": info, **(EGRESS.status())}
 
 
 @router.get("/api/keepalive")

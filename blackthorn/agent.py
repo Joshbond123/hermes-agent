@@ -110,7 +110,20 @@ CAPACITY_WAIT_S = float(__import__("os").environ.get("BLACKTHORN_CAPACITY_WAIT_S
 # blip) instead of ending the task. Each resume continues from the exact message state.
 # 0 disables run-level resumption (the in-step retries remain); the default keeps a task alive
 # across provider throttles and dropped connections.
-RUN_RESUME_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_RESUME_ATTEMPTS", "6") or 6)
+RUN_RESUME_ATTEMPTS = int(__import__("os").environ.get("BLACKTHORN_RESUME_ATTEMPTS", "3") or 3)
+# A resume waits at most this long. The run-level supervisor exists to survive a blip, not to sit
+# in a two-minute backoff ladder: after a few seconds the healthier move is a different model.
+RUN_RESUME_MAX_WAIT_S = float(__import__("os").environ.get("BLACKTHORN_RESUME_MAX_WAIT_S", "10") or 10)
+# How many times one run may move to a different model rather than end. A provider that refuses
+# this deployment - an empty wallet, a refused address, a withdrawn model id - is not the task's
+# fault, and this deployment lists several models that do work.
+MODEL_FAILOVERS = int(__import__("os").environ.get("BLACKTHORN_MODEL_FAILOVERS", "2") or 2)
+# A model that just refused a request is skipped by later failovers for this long, so a run does
+# not bounce back onto the model that cannot answer.
+UNHEALTHY_TTL_S = float(__import__("os").environ.get("BLACKTHORN_MODEL_UNHEALTHY_TTL_S", "600") or 600)
+_UNHEALTHY: Dict[str, float] = {}
+# Codes that mean "this model will not serve this deployment", as opposed to "the network blipped".
+FAILOVER_CODES = {"model_billing", "model_auth", "model_unavailable", "model_ip_blocked"}
 MAX_RECOVERY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_RECOVERY_ROUNDS", "3") or 3)
 # How many times a stalled loop may be answered with "change your approach" before the run
 # falls back to a final answer. One round is enough to let a different call run; repeating the
@@ -213,6 +226,8 @@ class AgentRun:
         self.requested_model = model
         self._fallback_used = False
         self._capacity_fallback_used = False
+        self._failovers = 0
+        self._dead_models: set = set()
         self.parts: List[Dict[str, Any]] = []
         self.ledger: List[Dict[str, Any]] = []              # what ran in THIS turn, in completion order
         self._epoch = 0                                     # bumped by a successful write
@@ -856,10 +871,64 @@ class AgentRun:
             # Handled in the step itself (short retries, then a visible switch). Resuming the run
             # over and over is what made it slow; it cannot create a slot either.
             return False
+        # ``model_http`` is a provider's own answer (a 4xx/5xx status), not a dropped connection:
+        # replaying it six times with exponential backoff is what produced the "paused, not lost"
+        # ladder the run could not get out of. Such an answer is either retried by the step itself
+        # (5xx) or handled by moving to a model this deployment can run.
+        if code == "model_http":
+            # A status code the provider itself returned. The step already retried it when the
+            # status was a 5xx; resuming the whole run on it is the ladder this round removes.
+            return False
         if code in ("model_rate_limited", "model_unreachable", "model_dropped", "model_stalled",
-                    "model_http", "tool_transient", "storage_unavailable"):
+                    "tool_transient", "storage_unavailable"):
             return True
         return bool(getattr(exc, "retryable", False))
+
+    def _healthy(self, key: str) -> bool:
+        until = _UNHEALTHY.get(key, 0.0)
+        if until and until < time.time():
+            _UNHEALTHY.pop(key, None)
+            return True
+        return not until
+
+    def _mark_unhealthy(self, key: str) -> None:
+        if key:
+            _UNHEALTHY[key] = time.time() + UNHEALTHY_TTL_S
+
+    def _switch_model(self, reason: str, label: str = "") -> str:
+        """Continue this run on a different model instead of ending the task.
+
+        Every model on this deployment is a separate account, wallet and endpoint. When one of them
+        will not serve the request - an empty balance, a refused address, a withdrawn model id - the
+        answer is the model that does serve it, not a pause the user has to sit through. The move is
+        announced once, in one line, and the conversation (tools already run, results already
+        gathered) is untouched: the next step is sent to the new model as-is.
+        """
+        if self._failovers >= MODEL_FAILOVERS:
+            return ""
+        from .route import model_options
+        current = self.requested_model
+        self._mark_unhealthy(current)
+        for option in model_options():
+            if option.key == current or option.key in self._dead_models:
+                continue
+            if not self._healthy(option.key):
+                continue
+            if not (option.base_url or "").strip():
+                continue                      # listed but unreachable (no endpoint configured)
+            if not option.api_key and not getattr(option, "anonymous", False) \
+                    and option.provider != "llamacpp":
+                continue                      # no credential configured for it
+            self._dead_models.add(current)
+            self._failovers += 1
+            self.requested_model = option.key
+            self.deps.resolver.invalidate()
+            log.warning("model failover: %s -> %s (%s)", current, option.key, reason)
+            self.run.emit("notice", level="info", text=(
+                f"{label or current.split('/')[-1]} could not answer this step, so it continues on "
+                f"{option.label}. Nothing in the task was lost."))
+            return option.key
+        return ""
 
     async def _run_with_recovery(self) -> None:
         """Keep the task alive across provider throttles and dropped connections.
@@ -879,6 +948,12 @@ class AgentRun:
             except asyncio.CancelledError:
                 raise
             except (LLMError, RunFailure, RouteError) as exc:
+                # Before anything is paused, ask whether another model here can simply answer: a
+                # wallet that ran out, a model id that was withdrawn, an address that was refused.
+                if isinstance(exc, LLMError) and not self._resumable(exc) \
+                        and self._switch_model(str(getattr(exc, "code", "") or "unavailable")):
+                    attempts = 0
+                    continue
                 if not self._resumable(exc) or RUN_RESUME_ATTEMPTS <= 0 or attempts >= RUN_RESUME_ATTEMPTS:
                     raise
                 if self._messages is None:
@@ -889,7 +964,7 @@ class AgentRun:
                 attempts += 1
                 self._elapsed_before_resume = elapsed
                 code = str(getattr(exc, "code", "") or "transient")
-                delay = backoff_delay(attempts, getattr(exc, "retry_after", None))
+                delay = min(RUN_RESUME_MAX_WAIT_S, backoff_delay(attempts, getattr(exc, "retry_after", None)))
                 # The checkpoint is the conversation itself: it is preserved in memory and in D1, so a
                 # restart of this process can resume the task as well (see ``recover_interrupted``).
                 self._resume_messages = self._messages
@@ -1342,6 +1417,27 @@ class AgentRun:
                     messages.append({"role": "user", "content": RESUME_NOTE})
                 continue
             except LLMError as exc:
+                # A model that will not serve this step at all - a refused address, an empty
+                # wallet, a withdrawn id, a 4xx no retry can change - moves the step to a model
+                # that will, before any of the retry machinery below is entered. Nothing has been
+                # accepted from this attempt, so re-sending the identical request is safe.
+                if _text_len() == before and (exc.code in FAILOVER_CODES
+                                              or (exc.code == "model_http" and not exc.retryable)):
+                    if self._switch_model(f"{exc.code}: {str(exc.message)[:120]}", route.label or route.provider):
+                        continue
+                if exc.code == "model_ip_blocked":
+                    # No other model to move to: say what actually happened, and that the task is
+                    # safe. Reporting this as "a rejected API key" sent the owner to rotate a
+                    # credential that works.
+                    raise LLMError("model_ip_blocked",
+                                   f"{exc.message} No other model could take over this step. The task is "
+                                   f"saved; retry, or add another provider key in Settings.",
+                                   retryable=False, status=exc.status) from exc
+                if exc.code == "model_unavailable":
+                    raise LLMError("model_unavailable",
+                                   f"{exc.message} This deployment has no other model configured that "
+                                   f"could take over, so the task is saved and can be resumed once the "
+                                   f"model is available again.", retryable=False, status=exc.status) from exc
                 if exc.code == "model_billing":
                     # The credential is fine, the plan is not. Say so, and do not spend the retry
                     # budget: only the account owner can change a balance or a plan.
