@@ -444,7 +444,12 @@ def _port_open(port: int) -> bool:
 # Tor circuit (8118) or the tunnel (25345). Ports only say "something listens"; a canary decides
 # whether that something can actually resolve and reach.
 SOCKS_PORT = 9050
-HTTP_PROXY_PORTS = (8118, 25345)
+HTTP_PROXY_PORTS = (8118, 8119, 25345)
+TOR_CONTROL_PORT = 9051
+TOR_COOKIE_FILES = ("/workspace/privacy/tor-cookie",
+                    os.path.expanduser("~/.config/tor/control_auth_cookie"),
+                    "/run/tor/control.authcookie")
+CHALLENGE_ATTEMPTS = 2
 PROBE_HOST = ("example.com", 443)
 SOCKS_BOOTSTRAP_WAIT_S = 15.0
 BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
@@ -572,6 +577,41 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
     if notes is not None:
         notes.append("no local proxy could open a test connection; the browser is going out directly")
     return {}
+
+
+def _rotate_tor_exit(timeout: float = 4.0) -> bool:
+    """Ask Tor for fresh circuits, so a site that blocks this exit is not the last word.
+
+    A Tor exit that a site refuses is indistinguishable, from inside the browser, from a site
+    that is down: the page arrives as a bot challenge or an empty 403. Tor's control port can
+    replace the circuit, and the same request then leaves through a different exit. The cookie
+    is read from the privacy layer's own auth file; without it this reports "cannot rotate"
+    rather than pretending the page was unreachable.
+    """
+    cookie_path = os.environ.get("TOR_COOKIE_FILE", "")
+    candidates = [cookie_path] if cookie_path else list(TOR_COOKIE_FILES)
+    cookie = None
+    for path in candidates:
+        try:
+            cookie = pathlib.Path(path).read_bytes()
+            break
+        except OSError:
+            continue
+    if not cookie:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", TOR_CONTROL_PORT), timeout) as sock:
+            sock.settimeout(timeout)
+
+            def command(text: str) -> bytes:
+                sock.sendall((text + "\r\n").encode())
+                return sock.recv(256)
+
+            if not command(f"AUTHENTICATE {cookie.hex()}").startswith(b"250"):
+                return False
+            return command("SIGNAL NEWNYM").startswith(b"250")
+    except OSError:
+        return False
 
 
 def _browser_env() -> dict:
@@ -911,6 +951,7 @@ class Session:
         # What the browser did to recover, kept on the session so a caller that only sees the
         # error still learns that a rebuild was tried (and on which exit it ended up).
         self.recovery_notes: list = []
+        self.challenge_rotations = 0
         self.actions = 0
         self.started_at = time.time()
         # One-shot callers get the launch/provisioning notes in their single reply; a daemon
@@ -991,6 +1032,16 @@ class Session:
                 if not self.alive:
                     self.restart(notes)
                 result = self._act(req, notes, started)
+                # A site that blocks this exit answers with a bot challenge, which from inside the
+                # browser is indistinguishable from an empty page. Ask Tor for a different exit and
+                # try the same request again before reporting a page nobody can read.
+                if (result.get("captcha") and self.challenge_rotations < CHALLENGE_ATTEMPTS
+                        and _rotate_tor_exit()):
+                    self.challenge_rotations += 1
+                    self._recover(notes, "the site answered with a bot challenge; a fresh Tor "
+                                         "circuit was requested and the page tried again")
+                    self.restart(notes)
+                    continue
                 if self.report_launch_notes:
                     result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
                 self.actions += 1

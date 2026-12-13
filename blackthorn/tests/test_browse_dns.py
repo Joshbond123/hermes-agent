@@ -323,3 +323,123 @@ async def test_a_resolution_failure_reports_what_was_tried():
     assert "browse dns" in result.content
     assert "rebuilt on the HTTP proxy" in result.content
     assert result.data["kind"] == "browser_dns"
+
+
+# --------------------------------------------------------------------------- blocked exits
+class FakeTorControl(threading.Thread):
+    """Tor's control port: authenticates with the cookie, then accepts a circuit rotation."""
+
+    daemon = True
+
+    def __init__(self, accept_auth: bool = True):
+        super().__init__()
+        self.accept_auth = accept_auth
+        self.commands: list = []
+        self._server = socket.socket()
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(1)
+        self.port = self._server.getsockname()[1]
+
+    def run(self) -> None:
+        try:
+            conn, _ = self._server.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(5)
+            buffer = b""
+            while len(self.commands) < 2:
+                chunk = conn.recv(256)
+                if not chunk:
+                    return
+                buffer += chunk
+                while b"\r\n" in buffer:
+                    line, buffer = buffer.split(b"\r\n", 1)
+                    self.commands.append(line.decode())
+                    if line.startswith(b"AUTHENTICATE"):
+                        conn.sendall(b"250 OK\r\n" if self.accept_auth
+                                     else b"515 Authentication failed\r\n")
+                    else:
+                        conn.sendall(b"250 OK\r\n")
+
+    def stop(self) -> None:
+        try:
+            self._server.close()
+        except OSError:
+            pass
+
+
+def test_a_blocked_exit_is_replaced_with_a_fresh_circuit(tmp_path, monkeypatch):
+    cookie = tmp_path / "tor-cookie"
+    cookie.write_bytes(b"\x01\x02\x03\x04")
+    control = FakeTorControl()
+    control.start()
+    monkeypatch.setattr(browse, "TOR_CONTROL_PORT", control.port)
+    monkeypatch.setattr(browse, "TOR_COOKIE_FILES", (str(cookie),))
+    try:
+        assert browse._rotate_tor_exit() is True
+        control.join(5)
+        assert control.commands[0] == "AUTHENTICATE 01020304"
+        assert control.commands[1] == "SIGNAL NEWNYM"
+    finally:
+        control.stop()
+
+
+def test_without_the_cookie_rotation_is_reported_not_faked(tmp_path, monkeypatch):
+    control = FakeTorControl()
+    control.start()
+    monkeypatch.setattr(browse, "TOR_CONTROL_PORT", control.port)
+    monkeypatch.setattr(browse, "TOR_COOKIE_FILES", (str(tmp_path / "missing"),))
+    try:
+        assert browse._rotate_tor_exit() is False
+    finally:
+        control.stop()
+
+
+def test_a_refused_authentication_is_not_a_rotation(tmp_path, monkeypatch):
+    cookie = tmp_path / "tor-cookie"
+    cookie.write_bytes(b"\x09")
+    control = FakeTorControl(accept_auth=False)
+    control.start()
+    monkeypatch.setattr(browse, "TOR_CONTROL_PORT", control.port)
+    monkeypatch.setattr(browse, "TOR_COOKIE_FILES", (str(cookie),))
+    try:
+        assert browse._rotate_tor_exit() is False
+    finally:
+        control.stop()
+
+
+def test_a_challenge_costs_a_rotation_and_one_more_try(monkeypatch):
+    session = _bare_session()
+    calls = {"act": 0, "restart": 0}
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        if calls["act"] == 1:
+            return {"ok": True, "captcha": {"present": True}, "title": "Just a moment..."}
+        return {"ok": True, "title": "The article", "text": "real content"}
+
+    monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: True)
+    session._act = fake_act
+    session.restart = lambda notes: calls.__setitem__("restart", calls["restart"] + 1) or session
+    result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert result["title"] == "The article"
+    assert calls["act"] == 2 and calls["restart"] == 1
+    assert any("bot challenge" in note for note in session.recovery_notes)
+
+
+def test_a_challenge_that_cannot_be_rotated_is_reported_as_it_is(monkeypatch):
+    session = _bare_session()
+    calls = {"act": 0}
+    monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: False)
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        return {"ok": True, "captcha": {"present": True}, "title": "Just a moment..."}
+
+    session._act = fake_act
+    session.restart = lambda notes: session
+    result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert calls["act"] == 1                  # nothing was retried without a new exit
+    assert result["title"] == "Just a moment..."
