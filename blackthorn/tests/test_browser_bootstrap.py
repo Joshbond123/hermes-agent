@@ -92,11 +92,33 @@ def test_missing_bundle_triggers_fetch_and_reports_failure(monkeypatch, tmp_path
             return types.SimpleNamespace(returncode=28, stderr="Error: [Errno 28] No space left on device", stdout="")
         return types.SimpleNamespace(returncode=0, stderr="", stdout="")
 
+    # Plenty of room is stated, so this test exercises the download itself rather than the new
+    # disk guard in front of it (that guard has its own test).
+    monkeypatch.setattr(browse, "_free_gb", lambda path: 8.0)
     monkeypatch.setattr(browse, "_run", run)
     notes: list = []
     with pytest.raises(RuntimeError) as err:
         browse._ensure_runtime(notes)
     assert "No space left on device" in str(err.value)
+
+
+def test_a_download_that_fills_the_disk_is_never_started(monkeypatch, tmp_path):
+    """The reported failure: a fetch with no room filled the sandbox's disk and killed it."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("BLACKTHORN_BROWSER_CACHE", str(cache))
+    monkeypatch.setenv("BLACKTHORN_BROWSER_TMP", str(cache))
+    monkeypatch.delenv("BLACKTHORN_BROWSER_NO_BOOTSTRAP", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "camoufox" else None)
+    monkeypatch.setattr(browse, "_free_gb", lambda path: 0.1)
+    monkeypatch.setattr(browse, "_reclaim_space", lambda cache_root, notes: 0.1)
+    calls: list = []
+    monkeypatch.setattr(browse, "_run", lambda cmd, timeout, env=None: calls.append(cmd) or
+                        types.SimpleNamespace(returncode=0, stderr="", stdout=""))
+    with pytest.raises(RuntimeError) as err:
+        browse._ensure_runtime([])
+    assert "not enough free disk" in str(err.value)
+    assert not any("camoufox" in c and "pip" not in c for c in calls), "nothing may be downloaded without room"
 
 
 def test_pip_failure_raises_with_stderr(monkeypatch, tmp_path):

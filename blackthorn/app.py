@@ -94,11 +94,19 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         verify_ttl=int(float(os.environ.get("BLACKTHORN_PRIVACY_VERIFY_TTL_SECONDS") or 600)))
     checkpoint = None
     drive_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or "").strip()
-    drive_repo = (os.environ.get("COMPUTER_DRIVE_REPO") or "").strip()
+    # The deployment sets COMPUTER_DRIVE_GITHUB_REPO; this read only COMPUTER_DRIVE_REPO, so the
+    # checkpoint was silently off in production and nothing on the computer survived a replacement.
+    drive_repo = (os.environ.get("COMPUTER_DRIVE_REPO") or os.environ.get("COMPUTER_DRIVE_GITHUB_REPO")
+                  or "jadeniran21/Computer-drive").strip()
+    browser_bundle = None
     if drive_token and drive_repo:
         try:
             from .computer_drive import GitHubComputerDrive
             checkpoint = CheckpointStore(GitHubComputerDrive(drive_repo, drive_token))
+            from .browser_bundle import BrowserBundle
+            browser_bundle = BrowserBundle(GitHubComputerDrive(drive_repo, drive_token),
+                                           workspace=(os.environ.get("BLACKTHORN_WORKSPACE") or "/workspace").strip())
+            log.info("computer drive: %s (workspace checkpoints + stored browser)", drive_repo)
         except Exception as exc:  # noqa: BLE001 - checkpoints are durability, not a startup requirement
             log.warning("checkpoint drive unavailable: %s", type(exc).__name__)
     if oh_key:
@@ -110,7 +118,7 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             idle_stop_s=int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60 * 60)),
             busy=lambda: bool(runs.active_count() if hasattr(runs, "active_count") else False),
             sandbox_id=(os.environ.get("OPENHANDS_SANDBOX_ID") or "").strip(),
-            checkpoint=checkpoint, privacy=privacy, tools=tools)
+            checkpoint=checkpoint, privacy=privacy, tools=tools, browser_bundle=browser_bundle)
         power = computer
         log.info("computer: OpenHands sandbox (idle stop %ss)", computer.idle_stop_s)
     else:

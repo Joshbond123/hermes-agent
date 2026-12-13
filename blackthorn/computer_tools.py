@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -48,6 +49,38 @@ def assets_version() -> str:
     return h.hexdigest()[:16]
 
 
+INSTALL_PATTERNS = (
+    # apt-get install -y --no-install-recommends nmap ffuf
+    (re.compile(r"\bapt(?:-get)?\s+(?:-[^\s]+\s+)*install\b([^;&|\n]*)"), "apt"),
+    (re.compile(r"\bpython3?\s+-m\s+pip\s+install\b([^;&|\n]*)"), "pip"),
+    (re.compile(r"\bpip3?\s+install\b([^;&|\n]*)"), "pip"),
+)
+
+
+def _parse_installs(command: str) -> tuple:
+    """Package names an install command asked for. Flags, paths and version pins are ignored."""
+    apt: list = []
+    pip: list = []
+    for pattern, kind in INSTALL_PATTERNS:
+        for match in pattern.finditer(command):
+            for token in match.group(1).split():
+                token = token.strip("'\"")
+                if not token or token.startswith("-") or "/" in token or token.startswith("$"):
+                    continue
+                if kind == "pip" and ("=" in token or token.endswith(".txt")):
+                    name = token.split("=")[0]
+                    if not name or not name[0].isalnum():
+                        continue
+                    token = name
+                (apt if kind == "apt" else pip).append(token)
+    return list(dict.fromkeys(apt)), list(dict.fromkeys(pip))
+
+
+def _quote(text: str) -> str:
+    import shlex
+    return shlex.quote(str(text))
+
+
 class ToolsProvisioner:
     """Installs and reports the cybersecurity toolset inside a sandbox."""
 
@@ -56,6 +89,8 @@ class ToolsProvisioner:
         self.last: Dict[str, Any] = {}
         self._done: str = ""          # boot id already provisioned by this process
         self._lock = asyncio.Lock()
+        self._replay_lock = asyncio.Lock()
+        self.last_replay: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ shell io
     async def _put(self, shell: Any, path: str, data: bytes) -> None:
@@ -147,6 +182,72 @@ class ToolsProvisioner:
         state = "running" if "running" in str(res.get("stdout") or "") else "started"
         log.info("browser prewarm on %s: %s", self.workspace, state)
         return {"ok": True, "state": state}
+
+    # ------------------------------------------------------------------ install ledger
+    # System packages live in the container image, not in /workspace, so a replaced sandbox comes
+    # back without them and the agent has to install everything again. Every install that runs
+    # through ``run_command`` is recorded here (in the checkpointed workspace) and replayed on the
+    # next machine, so "installed once" stays true across a replacement.
+    async def record_command(self, shell: Any, command: str) -> None:
+        apt, pip = _parse_installs(command or "")
+        if not apt and not pip:
+            return
+        ledger = await self._read_ledger(shell)
+        changed = False
+        for name in apt:
+            if name not in ledger["apt"]:
+                ledger["apt"].append(name)
+                changed = True
+        for name in pip:
+            if name not in ledger["pip"]:
+                ledger["pip"].append(name)
+                changed = True
+        if changed:
+            await self._write_ledger(shell, ledger)
+
+    async def _read_ledger(self, shell: Any) -> Dict[str, list]:
+        try:
+            res = await shell.exec(f"cat {self.workspace}/{STATE_DIR}/installed.json 2>/dev/null || echo '{{}}'",
+                                   timeout=30)
+            data = json.loads(str(res.get("stdout") or "{}").strip() or "{}")
+            return {"apt": [str(x) for x in data.get("apt") or []],
+                    "pip": [str(x) for x in data.get("pip") or []]}
+        except Exception:  # noqa: BLE001 - an unreadable ledger is an empty ledger
+            return {"apt": [], "pip": []}
+
+    async def _write_ledger(self, shell: Any, ledger: Dict[str, list]) -> None:
+        try:
+            payload = base64.b64encode(json.dumps(ledger).encode()).decode()
+            await shell.exec(f"mkdir -p {self.workspace}/{STATE_DIR} && printf %s '{payload}' | base64 -d > "
+                             f"{self.workspace}/{STATE_DIR}/installed.json", timeout=60)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("install ledger write failed: %s", type(exc).__name__)
+
+    async def replay(self, shell: Any) -> Dict[str, Any]:
+        """Reinstall what this workspace asked for on a machine that does not have it yet."""
+        async with self._replay_lock:
+            ledger = await self._read_ledger(shell)
+            done: Dict[str, Any] = {"apt": 0, "pip": 0, "skipped": 0}
+            apt = [name for name in ledger["apt"] if name.startswith(("lib", "python3-")) or name]
+            if apt:
+                probe = " ".join(f"dpkg -s {_quote(name)} >/dev/null 2>&1 || echo {_quote(name)};" for name in apt)
+                missing = str((await shell.exec(probe, timeout=120)).get("stdout") or "").split()
+                missing = [name for name in missing if name in apt]
+                if missing:
+                    log.info("replaying %d recorded package install(s)", len(missing))
+                    res = await shell.exec(
+                        "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                        "-o DPkg::Lock::Timeout=300 " + " ".join(_quote(n) for n in missing),
+                        timeout=INSTALL_TIMEOUT_S)
+                    done["apt"] = len(missing) if res.get("exit_code") == 0 else 0
+            if ledger["pip"]:
+                specs = " ".join(_quote(n) for n in ledger["pip"])
+                res = await shell.exec(
+                    "env PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_INPUT=1 python3 -m pip install -q "
+                    "--disable-pip-version-check " + specs, timeout=INSTALL_TIMEOUT_S)
+                done["pip"] = len(ledger["pip"]) if res.get("exit_code") == 0 else 0
+            self.last_replay = done
+            return done
 
     async def ensure(self, shell: Any, boot: str = "", force: bool = False) -> Dict[str, Any]:
         """Make the toolset present. Cheap on a machine that already has it."""

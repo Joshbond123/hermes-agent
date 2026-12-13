@@ -337,6 +337,12 @@ class UnconfiguredComputer:
         return {}
 
 
+# A start that failed for one of these reasons is retried once on a fresh sandbox: the machine,
+# not the task, is what broke.
+REPLACEABLE_START_CODES = ("sandbox_failed", "start_failed", "sandbox_missing", "sandbox_not_ready",
+                           "sandbox_incomplete", "start_timeout")
+
+
 class CheckpointStore:
     """Workspace snapshots in the private GitHub drive, so a replaced sandbox is not a lost task.
 
@@ -420,7 +426,7 @@ class OpenHandsComputer:
     def __init__(self, http: httpx.AsyncClient, api: SandboxAPI, *, store: Any = None,
                  workspace: str = LOGICAL_ROOT, idle_stop_s: int = IDLE_STOP_S, busy: Any = None,
                  sandbox_id: str = "", checkpoint: Optional[CheckpointStore] = None, privacy: Any = None,
-                 sandbox_spec: str = "", tools: Any = None):
+                 sandbox_spec: str = "", tools: Any = None, browser_bundle: Any = None):
         self.http = http
         self.api = api
         self.store = store
@@ -430,6 +436,7 @@ class OpenHandsComputer:
         self.checkpoint = checkpoint
         self.privacy = privacy
         self.tools = tools
+        self.browser_bundle = browser_bundle
         self.sandbox_spec = sandbox_spec
         self.capabilities = None
         self.key_pool = None
@@ -455,6 +462,11 @@ class OpenHandsComputer:
         self._privacy_reason = "not checked yet" if self._privacy_required else "privacy not required by configuration"
         self._privacy_checked_at = 0.0
         self._reverify_task: Optional[asyncio.Task] = None
+        # A dead sandbox is replaced, never kept: the id, the reason and the count are reported.
+        self._replaced: List[Dict[str, Any]] = []
+        self._browser_state: Dict[str, Any] = {"state": "unknown", "detail": ""}
+        self._bundle_saved = False
+        self._last_replacement = ""
         self._privacy_state: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ state
@@ -533,9 +545,28 @@ class OpenHandsComputer:
                 elif status in ("RUNNING", "STARTING"):
                     rec = await self._wait_running(sid, timeout)
                 else:
-                    raise OpenHandsError("sandbox_failed", f"The sandbox is in state {status}")
+                    # A sandbox the provider marked ERROR/FAILED/TERMINATED is not coming back, and
+                    # every tool call against it used to fail forever because this id was kept and
+                    # re-read on each attempt. Forget it and build the replacement now.
+                    log.warning("sandbox %s is %s; replacing it with a new one", sid, status)
+                    await self._note_replaced(sid, status)
+                    self._sandbox_id = ""
+                    self._shell = None
+                    self._boot = ""
+                    return await self._create(timeout)
                 return rec
         return await self._create(timeout)
+
+    async def _note_replaced(self, sid: str, status: str) -> None:
+        """Record why a sandbox was abandoned, so the reason survives into /api/computer/status."""
+        self._replaced.append({"sandbox": sid, "state": status, "at": int(time.time())})
+        del self._replaced[:-5]
+        self._last_replacement = f"the previous sandbox reported {status}"
+        try:
+            self._sandbox_id = ""
+            await self._save_state()    # the forgotten id must not be re-read after a restart
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _create(self, timeout: float) -> Dict[str, Any]:
         created = await self.api.create()
@@ -655,6 +686,18 @@ class OpenHandsComputer:
                 # local damage, not a reason to take away file and shell access.
                 state = await self.tools.ensure(self._shell, self._boot)
                 log.info("tools on %s: %s skills", self._boot[:8], state.get("skills"))
+                if hasattr(self.tools, "replay"):
+                    # Whatever the agent installed itself comes back too, without being asked.
+                    shell = self._shell
+
+                    async def _replay() -> None:
+                        try:
+                            done = await self.tools.replay(shell)
+                            log.info("install ledger replayed: %s", done)
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("install replay failed: %s", type(exc).__name__)
+
+                    asyncio.create_task(_replay())
             except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
                 log.error("tool provisioning failed: %s", type(exc).__name__)
         elif self.tools is not None:
@@ -739,8 +782,24 @@ class OpenHandsComputer:
                         "external_blocked": not self._privacy_ready,
                         "privacy_reason": None if self._privacy_ready else self._privacy_reason}
             self._state = "STARTING"
-            rec = await self._resolve(timeout)
-            await self._attach(rec, timeout)
+            try:
+                rec = await self._resolve(timeout)
+                await self._attach(rec, timeout)
+            except OpenHandsError as exc:
+                # A start that fails on the provider's side (a broken image, a sandbox that died
+                # while attaching, a pod that never answered) is retried once on a brand-new
+                # sandbox instead of leaving the computer unusable until a human intervenes.
+                if exc.code not in REPLACEABLE_START_CODES:
+                    raise
+                log.warning("computer start failed (%s: %s); replacing the sandbox", exc.code,
+                            str(exc.message)[:160])
+                dead, self._sandbox_id = self._sandbox_id, ""
+                self._shell, self._boot = None, ""
+                if dead:
+                    await self._note_replaced(dead, exc.code)
+                self._last_replacement = f"the computer could not start ({exc.code}); a new one was built"
+                rec = await self._create(timeout)
+                await self._attach(rec, timeout)
             await self._after_start()
             # The machine is attached even when privacy failed. Local file and shell operations
             # must not disappear because an external tunnel is unavailable; the quarantine applied
@@ -769,22 +828,86 @@ class OpenHandsComputer:
         """
         if self._shell is None:
             return {"ok": False, "reason": "not attached"}
+        ready = "/workspace/.blackthorn/browser_ready"
         try:
-            ready = "/workspace/.blackthorn/browser_ready"
-            check = await self._shell.exec(f"test -s {ready} && echo ready", timeout=20)
-            if "ready" in str(check.get("output") or ""):
+            if await self._browser_ready_async(ready):
+                self._browser_state = {"state": "ready", "detail": "the browser answered on this machine"}
+                self._store_bundle_once()
                 return {"ok": True, "warm": True}
+            # The install is fetched once and then restored from the private drive, so a replaced
+            # sandbox does not download ~200 MB from the public CDN again (which, through the
+            # privacy layer and on a small disk, is exactly what failed and left a dead machine).
+            bundle = self.browser_bundle
+            if bundle is not None and bundle.enabled:
+                if await bundle.stored():
+                    self._browser_state = {"state": "restoring", "detail": "restoring the stored browser"}
+                    restored = await bundle.restore(self._shell)
+                    if restored.get("ok"):
+                        await self._shell.exec(f"mkdir -p /workspace/.blackthorn && touch {ready}", timeout=30)
+                        self._browser_state = {"state": "restored",
+                                               "detail": f"restored {restored.get('bytes', 0)} bytes from the drive"}
+                        log.info("browser restored from the drive")
+                        await self._warm_restored(ready)
+                        return {"ok": True, "warm": True, "restored": True}
+                    log.warning("browser restore failed (%s); falling back to a download",
+                                str(restored.get("error"))[:160])
+                    self._browser_state = {"state": "download", "detail": str(restored.get("error"))[:200]}
+            self._browser_state = {"state": "downloading", "detail": "fetching the browser once"}
             asset = Path(__file__).with_name("computer_assets") / "browse.py"
             content = base64.b64encode(asset.read_bytes()).decode()
             await self._shell.exec(f"mkdir -p /workspace/.blackthorn/bin && printf %s '{content}' | "
                                    "base64 -d > /workspace/.blackthorn/bin/browse.py", timeout=60)
-            cmd = ("nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 /workspace/.blackthorn/bin/browse.py --warm "
-                   f"> /tmp/bt_warm.out 2>&1 && touch {ready}' >/dev/null 2>&1 & echo started")
+            # One warm-up at a time: a second daemon on the same cache directory was how a
+            # download collided with itself ("Directory not empty") and left the machine wedged.
+            cmd = ("if pgrep -f 'browse[.]py --warm' >/dev/null; then echo already_running; else "
+                   "nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 "
+                   "/workspace/.blackthorn/bin/browse.py --warm > /tmp/bt_warm.out 2>&1' "
+                   ">/dev/null 2>&1 & echo started; fi")
             await self._shell.exec(cmd, timeout=30)
             return {"ok": True, "warm": False, "started": True}
         except Exception as exc:  # noqa: BLE001 - a warm-up must never fail an attach
             log.warning("browser warm-up did not start: %s", type(exc).__name__)
             return {"ok": False, "error": type(exc).__name__}
+
+    async def _browser_ready_async(self, marker: str) -> bool:
+        try:
+            check = await self._shell.exec(f"test -s {marker} && echo ready", timeout=20)
+        except Exception:  # noqa: BLE001 - an unreadable machine is simply "not ready"
+            return False
+        return "ready" in str(check.get("output") or check.get("stdout") or "")
+
+    def _store_bundle_once(self) -> None:
+        """After the browser works, keep a copy so the next machine restores instead of downloads."""
+        bundle = self.browser_bundle
+        if bundle is None or not bundle.enabled or self._bundle_saved or self._shell is None:
+            return
+        self._bundle_saved = True
+
+        async def _save() -> None:
+            try:
+                result = await bundle.save(self._shell)
+                log.info("browser bundle %s: %s", "stored" if result.get("ok") else "not stored",
+                         str(result.get("error") or result.get("bytes"))[:160])
+                if result.get("ok"):
+                    self._browser_state = {"state": "stored",
+                                           "detail": f"{result.get('bytes', 0)} bytes kept in the drive"}
+            except Exception as exc:  # noqa: BLE001 - durability of a cache is never fatal
+                log.warning("browser bundle upload failed: %s", type(exc).__name__)
+
+        try:
+            asyncio.create_task(_save())
+        except RuntimeError:  # no running loop (never expected in the app)
+            self._bundle_saved = False
+
+    async def _warm_restored(self, marker: str) -> None:
+        """Start the restored browser so the first real page load is not a cold start."""
+        try:
+            cmd = ("nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 /workspace/.blackthorn/bin/browse.py "
+                   f"--warm > /tmp/bt_warm.out 2>&1' >/dev/null 2>&1 & echo started")
+            if not await self._browser_ready_async("/workspace/.blackthorn/bin/browse.py"):
+                await self._shell.exec(cmd, timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("warm-up of the restored browser did not start: %s", type(exc).__name__)
 
     @property
     def attached(self) -> bool:
@@ -991,6 +1114,12 @@ class OpenHandsComputer:
                            f"bash -c {shlex_quote(wrapped)}")
             res = await shell.exec(wrapped, timeout=min(secs, 1800))
             code = res.get("exit_code")
+            if code == 0 and self.tools is not None and hasattr(self.tools, "record_command"):
+                # Remember what was installed, so a replaced sandbox gets it back automatically.
+                try:
+                    await self.tools.record_command(shell, command)
+                except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail a command
+                    log.warning("install ledger update failed: %s", type(exc).__name__)
             return {"ok": code == 0, "output": str(res.get("output") or ""), "exit_code": code}
         if path == "/computer/read_file":
             target = self._abs(str(payload.get("path") or ""))
@@ -1155,9 +1284,18 @@ class OpenHandsComputer:
         return {"ok": True}
 
     async def handover(self, *, reason: str = "manual") -> Dict[str, Any]:
-        """Checkpoint, restart, restore: the same computer, a clean boot, nothing lost."""
+        """Checkpoint, restart, restore: the same computer, a clean boot, nothing lost.
+
+        Also the way out of a machine the provider has already failed: a pause that is refused and
+        a start that cannot attach both leave the computer usable afterwards, because the next
+        start replaces the sandbox instead of refusing to work with a dead one.
+        """
         checkpoint = await self.prepare_and_checkpoint()
-        await self.stop(reason=reason, force=True)
+        try:
+            await self.stop(reason=reason, force=True)
+        except OpenHandsError as exc:
+            log.warning("restart: pausing the old sandbox failed (%s); replacing it", exc.code)
+            self._state, self._shell, self._boot = "OFF", None, ""
         started = await self.ensure_running()
         return {"ok": True, "checkpoint": checkpoint, "computer": started}
 
@@ -1197,7 +1335,10 @@ class OpenHandsComputer:
                 "privacy_blocked": bool(self._privacy_required and not self._privacy_ready),
                 "blocked": self._state == "BLOCKED",
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
-                               "last": (self.checkpoint.last if self.checkpoint else {})}}
+                               "last": (self.checkpoint.last if self.checkpoint else {})},
+                "browser": dict(self._browser_state),
+                "replacements": list(self._replaced),
+                "last_replacement": self._last_replacement}
 
     async def lifecycle_snapshot(self) -> Dict[str, Any]:
         snap = await self.status()

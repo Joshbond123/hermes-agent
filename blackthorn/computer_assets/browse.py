@@ -728,6 +728,103 @@ def _run(cmd: list, timeout: int, env: dict | None = None):
                           env={**os.environ, **(env or {})})
 
 
+BROWSER_FAILED_MARKER = "/workspace/.blackthorn/browser_failed.json"
+BROWSER_MIN_FREE_GB = float(os.environ.get("BLACKTHORN_BROWSER_MIN_FREE_GB") or 1.5)
+BROWSER_RETRY_AFTER_S = int(os.environ.get("BLACKTHORN_BROWSER_RETRY_AFTER_S") or 1800)
+
+
+def _cooldown(notes: list) -> None:
+    """Refuse a repeated install inside the retry window instead of hammering a full disk.
+
+    A failed fetch used to be retried by every attach and every browse call. On a small sandbox
+    that is how a failed download turned into a machine with no free space, which the provider
+    then reports as a dead sandbox. The reason is remembered and reported until the window expires.
+    """
+    try:
+        data = json.loads(pathlib.Path(BROWSER_FAILED_MARKER).read_text())
+    except (OSError, ValueError):
+        return
+    age = time.time() - float(data.get("at") or 0)
+    if 0 <= age < BROWSER_RETRY_AFTER_S:
+        raise RuntimeError(f"{data.get('reason') or 'the browser install failed'} "
+                           f"(retrying automatically in {int((BROWSER_RETRY_AFTER_S - age) / 60)} min)")
+
+
+def _record_failure(reason: str) -> None:
+    try:
+        target = pathlib.Path(BROWSER_FAILED_MARKER)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"at": int(time.time()), "reason": reason[:400]}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_failure() -> None:
+    try:
+        pathlib.Path(BROWSER_FAILED_MARKER).unlink()
+    except OSError:
+        pass
+
+
+def _free_gb(path: str) -> float:
+    import shutil
+    try:
+        return shutil.disk_usage(path).free / (1024 ** 3)
+    except OSError:
+        return 0.0
+
+
+def _reclaim_space(cache_root: str, notes: list) -> float:
+    """Drop rebuildable junk before a download that needs room. Returns the free GB afterwards."""
+    import shutil as _sh
+    targets = [os.path.join(cache_root, "pip"), os.path.expanduser("~/.cache/pip"),
+               "/root/.cache/pip", "/tmp/bt_browser_bundle.b64", "/tmp/bt_browser_bundle.tar.zst",
+               "/tmp/bt_warm.out", "/var/cache/apt/archives"]
+    freed = 0.0
+    before = _free_gb(cache_root)
+    for target in targets:
+        try:
+            if os.path.isdir(target):
+                _sh.rmtree(target, ignore_errors=True)
+            elif os.path.exists(target):
+                os.unlink(target)
+        except OSError:
+            continue
+    after = _free_gb(cache_root)
+    freed = max(0.0, after - before)
+    if freed > 0.05:
+        notes.append(f"reclaimed {freed:.1f} GB of rebuildable cache before the browser download")
+    return after
+
+
+def _ensure_space(cache_root: str, notes: list) -> None:
+    free = _free_gb(cache_root)
+    if free >= BROWSER_MIN_FREE_GB:
+        return
+    free = _reclaim_space(cache_root, notes)
+    if free >= BROWSER_MIN_FREE_GB:
+        return
+    raise RuntimeError(
+        f"not enough free disk for the browser: {free:.1f} GB at {cache_root}, "
+        f"{BROWSER_MIN_FREE_GB:.1f} GB needed. Nothing was downloaded, so the machine is intact; "
+        f"free space on /workspace and the browser will install on the next call.")
+
+
+def _discard_partial(cache_root: str) -> None:
+    """A failed fetch leaves a half-extracted tree that every later launch trips over."""
+    import shutil as _sh
+    for target in (pathlib.Path(cache_root) / "camoufox" / "browsers",
+                   pathlib.Path(os.path.expanduser("~/.cache/camoufox/browsers")),
+                   pathlib.Path(cache_root) / "camoufox" / ".blackthorn-warm"):
+        try:
+            if target.is_dir():
+                _sh.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink()
+        except OSError:
+            continue
+
+
 def _ensure_runtime(notes: list) -> None:
     """Rehydrate rebuildable browser dependencies after a sandbox replacement.
 
@@ -740,18 +837,27 @@ def _ensure_runtime(notes: list) -> None:
         notes.append("runtime bootstrap skipped by configuration")
         return
     cache_root = _prepare_disk(notes)
+    _cooldown(notes)
     if importlib.util.find_spec("camoufox") is None:
         proc = _run([sys.executable, "-m", "pip", "install", "--no-input",
                      "--disable-pip-version-check", "camoufox"], 900, env=_layer_proxy_env())
         if proc.returncode != 0:
+            _record_failure("camoufox package could not be installed")
             raise RuntimeError("camoufox package could not be installed: " + (proc.stderr or "")[-200:])
         notes.append("restored Camoufox Python package")
     if not _browser_present(cache_root):
+        # Room first: a download that fills the disk takes the whole machine with it, and the
+        # sandbox that runs out of space is reported by the provider as a failed sandbox.
+        _ensure_space(cache_root, notes)
         proc = _run([sys.executable, "-m", "camoufox", "fetch"], 1800,
                     env={**_layer_proxy_env(), "XDG_CACHE_HOME": cache_root})
-        if proc.returncode != 0:
-            raise RuntimeError("camoufox browser download failed: " + ((proc.stderr or proc.stdout or "")[-300:]))
+        if proc.returncode != 0 or not _browser_present(cache_root):
+            _discard_partial(cache_root)
+            reason = "camoufox browser download failed"
+            _record_failure(reason)
+            raise RuntimeError(reason + ": " + ((proc.stderr or proc.stdout or "")[-300:]))
         notes.append("downloaded Camoufox browser after replacement")
+    _clear_failure()
     # Libraries and temp roots are made good *before* anything is launched. The old order warmed
     # the browser first, so on a fresh VM the first launch failed on missing GTK/NSS libraries,
     # the failure was recorded as a note, and the tool call then failed with a bare
@@ -1516,6 +1622,27 @@ def _reply(conn, payload: dict) -> None:
     conn.sendall((json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
 
 
+def _write_ready_marker(notes: list) -> None:
+    """Record that this machine has a working browser, with the build it is running."""
+    try:
+        root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "/workspace/.cache")
+        binary = _browser_binary(str(root))
+        target = pathlib.Path(os.environ.get("BLACKTHORN_BROWSER_READY") or "/workspace/.blackthorn/browser_ready")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"ok": True, "at": int(time.time()), "binary": binary,
+                                      "version": _camoufox_version()}), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - a marker miss must never fail a launch
+        notes.append(f"ready marker not written: {type(exc).__name__}")
+
+
+def _camoufox_version() -> str:
+    try:
+        import importlib.metadata as _md
+        return str(_md.version("camoufox"))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
           options: dict | None = None) -> None:
     """Keep one browser alive and answer requests sent to a unix socket.
@@ -1543,6 +1670,11 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                                  "max_chars": 600})
             except Exception as exc:  # noqa: BLE001 - a warm-up miss is not a failure
                 notes.append(f"warm-up navigation failed: {type(exc).__name__}")
+        # The browser is up: this is the only moment a "ready" marker is truthful. It used to be
+        # written by the shell command that started this daemon, after the daemon exited — so for
+        # the whole idle window the machine looked unbootstrapped and every attach started the
+        # install again, beside the one already running, on the same cache directory.
+        _write_ready_marker(notes)
     except Exception as exc:  # noqa: BLE001 - reported to the caller, which falls back
         out({"ok": False, "action": "daemon_ready", "error_kind": "dependency",
              "error": f"{type(exc).__name__}: {str(exc)[:300]}", "notes": notes})
