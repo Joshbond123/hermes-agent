@@ -103,6 +103,11 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         try:
             from .computer_drive import GitHubComputerDrive
             checkpoint = CheckpointStore(GitHubComputerDrive(drive_repo, drive_token))
+            # A refused drive must be visible, not silently empty: verify it once in the background.
+            try:
+                asyncio.get_running_loop().create_task(checkpoint.verify())
+            except RuntimeError:      # built outside a loop (tests): the first save reports instead
+                pass
             from .browser_bundle import BrowserBundle
             browser_bundle = BrowserBundle(GitHubComputerDrive(drive_repo, drive_token),
                                            workspace=(os.environ.get("BLACKTHORN_WORKSPACE") or "/workspace").strip())

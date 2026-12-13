@@ -357,6 +357,25 @@ class CheckpointStore:
         self.drive = drive
         self.workspace = workspace
         self.last: Dict[str, Any] = {}
+        self.error = ""
+
+    async def verify(self) -> Dict[str, Any]:
+        """Prove the drive answers, once, so a suspended account cannot fail silently for weeks.
+
+        A checkpoint whose every upload is refused looks exactly like a checkpoint that has nothing
+        to save. The owner only finds out when a machine is replaced and the work is gone, so the
+        answer is checked at startup and reported in ``/api/computer/status``.
+        """
+        if self.drive is None:
+            return {"ok": False, "error": "no drive configured"}
+        try:
+            files = await asyncio.to_thread(self.drive.list_files)
+            self.error = ""
+            return {"ok": True, "files": len(files or {})}
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"{type(exc).__name__}: {str(exc)[:200]}"
+            log.error("checkpoint drive is not usable: %s", self.error)
+            return {"ok": False, "error": self.error}
 
     @property
     def enabled(self) -> bool:
@@ -1306,6 +1325,29 @@ class OpenHandsComputer:
         started = await self.ensure_running()
         return {"ok": True, "checkpoint": checkpoint, "computer": started}
 
+    async def replace(self, *, reason: str = "manual") -> Dict[str, Any]:
+        """Abandon this sandbox and build a new one, restoring the workspace from the drive.
+
+        The recovery path for a machine that is wedged in a way restarting cannot fix: a full
+        disk, a broken image, a provider state that never clears. The old sandbox is paused first
+        (best effort, so it stops costing time), then a new one is created and the checkpoint and
+        the stored browser are restored onto it.
+        """
+        old = self._sandbox_id or await self._stored_id()
+        if old:
+            try:
+                await self.api.pause(old)
+            except Exception as exc:  # noqa: BLE001 - a dead sandbox cannot be paused
+                log.info("replace: pausing %s failed (%s); continuing", old, type(exc).__name__)
+            await self._note_replaced(old, f"replaced ({reason})")
+        self._sandbox_id, self._shell, self._boot, self._state = "", None, "", "OFF"
+        self._restored = False
+        self._bundle_saved = False
+        await self._save_state()
+        started = await self.ensure_running()
+        return {"ok": True, "replaced": old, "computer": started,
+                "checkpoint": getattr(self.checkpoint, "last", {}) if self.checkpoint else {}}
+
     async def prepare_and_checkpoint(self) -> Dict[str, Any]:
         if self.checkpoint is None or not self.checkpoint.enabled:
             return {"ok": False, "error": "no checkpoint drive configured"}
@@ -1342,10 +1384,11 @@ class OpenHandsComputer:
                 "privacy_blocked": bool(self._privacy_required and not self._privacy_ready),
                 "blocked": self._state == "BLOCKED",
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
+                               "error": (getattr(self.checkpoint, "error", "") if self.checkpoint else ""),
                                "last": (self.checkpoint.last if self.checkpoint else {})},
-                "browser": dict(self._browser_state),
-                "replacements": list(self._replaced),
-                "last_replacement": self._last_replacement}
+                "browser": dict(getattr(self, "_browser_state", {})),
+                "replacements": list(getattr(self, "_replaced", [])),
+                "last_replacement": getattr(self, "_last_replacement", "")}
 
     async def lifecycle_snapshot(self) -> Dict[str, Any]:
         snap = await self.status()

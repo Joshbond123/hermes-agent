@@ -256,3 +256,45 @@ def test_the_ready_marker_is_written_only_by_the_daemon(monkeypatch, tmp_path):
     browse._write_ready_marker(notes)
     assert target.exists(), notes
     assert json.loads(target.read_text())["ok"] is True
+
+
+async def test_replacing_a_computer_builds_a_new_sandbox_and_restores_it(monkeypatch):
+    """The owner's cure for a wedged machine, without losing the task."""
+    api = FakeAPI(status="RUNNING")
+    computer = _computer(api)
+
+    async def no_attach(rec, timeout):
+        computer._shell = object()
+
+    async def no_start():
+        return None
+
+    monkeypatch.setattr(computer, "_attach", no_attach)
+    monkeypatch.setattr(computer, "_after_start", no_start)
+    monkeypatch.setattr(computer, "provision_browser", no_start)
+    out = await computer.replace(reason="test")
+    assert out["ok"] and out["replaced"] == "dead0001"
+    assert computer._sandbox_id == "new1"
+    assert computer._replaced[-1]["state"].startswith("replaced")
+
+
+async def test_a_refused_drive_is_reported_instead_of_looking_empty():
+    """A suspended account refuses every upload; that must not look like 'nothing to save'."""
+    from blackthorn.openhands_computer import CheckpointStore
+
+    class Refusing:
+        def list_files(self):
+            raise RuntimeError("Sorry. Your account was suspended")
+
+    store = CheckpointStore(Refusing())
+    out = await store.verify()
+    assert out["ok"] is False
+    assert "suspended" in store.error
+
+
+async def test_a_working_drive_verifies_clean():
+    from blackthorn.openhands_computer import CheckpointStore
+
+    store = CheckpointStore(FakeDrive(listed={"computer/workspace.tar.gz": {"size": 10}}))
+    out = await store.verify()
+    assert out["ok"] is True and out["files"] == 1 and store.error == ""

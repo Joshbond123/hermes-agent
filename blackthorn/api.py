@@ -950,6 +950,23 @@ async def computer_stop(request: Request, force: bool = False):
         raise _err(502, "computer_stop_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
 
+@router.post("/api/computer/replace")
+async def computer_replace(request: Request):
+    """Build a new sandbox for this computer, restoring the workspace and the browser from the drive.
+
+    The cure for a machine that cannot be repaired in place — a full disk, a broken image, a
+    provider state that never clears — without losing the task: the checkpoint is restored onto
+    the new machine.
+    """
+    power = _power(request)
+    if not hasattr(power, "replace"):
+        raise _err(501, "computer_replace_unsupported", "this computer cannot be replaced")
+    try:
+        return await power.replace(reason="manual")
+    except Exception as exc:  # noqa: BLE001
+        raise _computer_err(exc, "computer_replace_failed") from exc
+
+
 @router.post("/api/computer/restart")
 async def computer_restart(request: Request):
     """Checkpoint, pause, resume: the same computer with a clean boot and its work intact."""
