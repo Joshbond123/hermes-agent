@@ -404,3 +404,18 @@ def test_a_redirection_is_not_a_package_name():
     assert apt == ["nmap", "ffuf"], apt
     apt, pip = _parse_installs("pip install requests==2.31.0 flask")
     assert pip == ["requests", "flask"], pip
+
+
+def test_a_stale_ledger_entry_is_filtered_before_replay():
+    """A ledger written by an older build must not be replayed with a shell fragment in it."""
+    import asyncio
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class _Shell:
+        async def exec(self, command, timeout=30):
+            if "cat " in command and "installed.json" in command:
+                return {"stdout": '{"apt": ["nmap", "2>", "tree"], "pip": ["camoufox"]}', "exit_code": 0}
+            return {"stdout": "", "exit_code": 0}
+
+    ledger = asyncio.run(ToolsProvisioner()._read_ledger(_Shell()))
+    assert ledger["apt"] == ["nmap", "tree"], ledger

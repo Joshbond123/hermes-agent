@@ -217,8 +217,10 @@ class ToolsProvisioner:
             res = await shell.exec(f"cat {self.workspace}/{STATE_DIR}/installed.json 2>/dev/null || echo '{{}}'",
                                    timeout=30)
             data = json.loads(str(res.get("stdout") or "{}").strip() or "{}")
-            return {"apt": [str(x) for x in data.get("apt") or []],
-                    "pip": [str(x) for x in data.get("pip") or []]}
+            # Filtered on the way in, not only on the way out: a ledger written by an older build
+            # can already contain a token like "2>", and replay would try to install it.
+            return {"apt": [str(x) for x in data.get("apt") or [] if _PACKAGE.match(str(x))],
+                    "pip": [str(x) for x in data.get("pip") or [] if _PACKAGE.match(str(x))]}
         except Exception:  # noqa: BLE001 - an unreadable ledger is an empty ledger
             return {"apt": [], "pip": []}
 
