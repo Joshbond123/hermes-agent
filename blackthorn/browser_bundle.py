@@ -27,9 +27,9 @@ from typing import Any, Dict, Optional
 log = logging.getLogger("blackthorn.browser")
 
 # Transport chunk for the shell channel, in base64 characters (6 MiB of payload per chunk).
-CHUNK = 6 * 1024 * 1024
+CHUNK = 8 * 1024 * 1024
 # A bundle bigger than this is not worth moving through the shell; the machine downloads instead.
-MAX_BUNDLE_BYTES = int(os.environ.get("BLACKTHORN_BROWSER_BUNDLE_MAX_MB", "700") or 700) * 1024 * 1024
+MAX_BUNDLE_BYTES = int(os.environ.get("BLACKTHORN_BROWSER_BUNDLE_MAX_MB", "900") or 900) * 1024 * 1024
 
 
 def platform_tag() -> str:
@@ -149,10 +149,14 @@ class BrowserBundle:
         if not self.enabled:
             return {"ok": False, "error": "no drive configured"}
         archive = "/tmp/bt_browser_bundle.tar.zst"
+        # Pack only what a launch needs: the extracted tree, without the downloaded archive it came
+        # from or any leftover temporary file. zstd when the image has it, gzip otherwise.
         pack = (
             f"cd {self.cache}/.. && rm -f {archive} && "
-            f"(command -v zstd >/dev/null && tar --zstd -cf {archive} camoufox || tar czf {archive} camoufox) && "
-            f"stat -c %s {archive}")
+            f"EXCL='--exclude=*.zip --exclude=*.xz --exclude=*.tar* --exclude=*.part --exclude=*.tmp "
+            f"--exclude=*/pip/*'; "
+            f"if command -v zstd >/dev/null 2>&1; then tar $EXCL -cf - camoufox | zstd -3 -T0 -q -o {archive}; "
+            f"else tar $EXCL -czf {archive} camoufox; fi && stat -c %s {archive}")
         try:
             res = await shell.exec(pack, timeout=max(180.0, timeout / 2))
             if res.get("exit_code") != 0:

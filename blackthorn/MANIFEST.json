@@ -8,7 +8,7 @@
   "blackthorn/api.py": "81b2e8c58aba916fd38e49f1e0dae42fe425b0119a60824127b1c4d251291371",
   "blackthorn/app.py": "c950e62de6ad468a06b4c6fe41d4a0f019df3932751945c87f3a5d9d826f12da",
   "blackthorn/auth.py": "ce7ed339d4e430f23f5a0288b958b0abeebd6e4a25781a1fd9ae82a5413caacf",
-  "blackthorn/browser_bundle.py": "15a320b563b8f77c69da50b11fe2afc711edfc44580aacd6abd4dc20134b5e34",
+  "blackthorn/browser_bundle.py": "154cc1572869c058c1ab71c1782a4303e6c226b9b12b1fa220f5a554f740bb36",
   "blackthorn/capabilities.py": "9e25b55423859ecde7f3672bf27534be416e50a2fbc795e47a5160aac3654a3f",
   "blackthorn/colab_accounts.py": "1bf3a8b6731fe28227da1149572a07bff8567f7429a9ea73487ef776cbf39aa2",
   "blackthorn/computer_assets/bootstrap.sh": "b0a6230f33196b5aea73bf694ea6ec639ef54cce53f8c15454db93a16639383b",
