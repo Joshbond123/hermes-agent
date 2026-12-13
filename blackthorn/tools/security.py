@@ -385,11 +385,15 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                  f"{captcha.get('note', '')}" if captcha.get("present") else "")
     accessibility = (f"\nAccessibility snapshot:\n{json.dumps(result.get('accessibility'), ensure_ascii=False)[:1800]}"
                      if result.get("accessibility") else "")
+    exit_note = ""
+    if str(result.get("exit")) == "direct":
+        exit_note = "\nExit: direct - this page was fetched outside the privacy layer."
     content = (f"{result.get('title')}\nURL: {result.get('final_url')} (HTTP {result.get('status')})"
-               f"{note_text}{steps}{shot}{challenge}{accessibility}\n\n{text}\n\nLinks:\n{links}")
+               f"{note_text}{steps}{shot}{challenge}{accessibility}{exit_note}\n\n{text}\n\nLinks:\n{links}")
     return ToolResult(ok=True, content=content,
                       summary=f"browsed {result.get('final_url') or url}{steps}",
-                      data={"action": action, "url": result.get("final_url"), "status": result.get("status")})
+                      data={"action": action, "url": result.get("final_url"), "status": result.get("status"),
+                            "exit": result.get("exit")})
 
 
 async def cyber_run(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:

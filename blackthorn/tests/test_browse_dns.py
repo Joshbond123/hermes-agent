@@ -239,7 +239,8 @@ def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy(monkeypatch)
     assert result["ok"] is True
     assert calls["restart"] == ["http"]        # rebuilt, on the exit that resolves names
     # The note names the host that failed, so a failure in the field is diagnosable.
-    assert any("could not resolve the name www.armorcode.com" in note for note in calls["notes"])
+    assert any("could not read www.armorcode.com through the SOCKS proxy" in note
+               for note in calls["notes"])
     assert session.recovery_notes and "HTTP proxy" in session.recovery_notes[0]
     assert rotated, "a name failure must also ask for a fresh circuit"
 
@@ -432,7 +433,8 @@ def test_a_challenge_costs_a_rotation_and_one_more_try(monkeypatch):
     assert any("bot challenge" in note for note in session.recovery_notes)
 
 
-def test_a_challenge_that_cannot_be_rotated_is_reported_as_it_is(monkeypatch):
+def test_the_exit_ladder_is_bounded_and_ends_on_the_page_it_sees(monkeypatch):
+    """Two more exits, then the result is reported as it is - never an endless retry."""
     session = _bare_session()
     calls = {"act": 0}
     monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: False)
@@ -444,8 +446,29 @@ def test_a_challenge_that_cannot_be_rotated_is_reported_as_it_is(monkeypatch):
     session._act = fake_act
     session.restart = lambda notes: session
     result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
-    assert calls["act"] == 1                  # nothing was retried without a new exit
+    assert calls["act"] == browse.MAX_EXITS
     assert result["title"] == "Just a moment..."
+    assert [note.split("(")[0].strip() for note in session.recovery_notes][-1].startswith(
+        "www.armorcode.com was still unreadable")
+
+
+def test_going_direct_can_be_refused_entirely(monkeypatch):
+    """With the fallback disabled a blocked site fails, which is the privacy-first choice."""
+    monkeypatch.setenv("BROWSE_NO_DIRECT_FALLBACK", "1")
+    session = _bare_session()
+    calls = {"act": 0}
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        raise RuntimeError("Page.goto: NS_ERROR_UNKNOWN_HOST")
+
+    session._act = fake_act
+    session.restart = lambda notes: session
+    monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: True)
+    with pytest.raises(RuntimeError):
+        session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert calls["act"] == 2                   # the exit and one fresh-circuit retry, no more
+    assert session.proxy_preference == "http"  # never switched to "off"
 
 
 def test_a_page_that_never_finishes_loading_still_reports_what_it_has():
@@ -504,3 +527,30 @@ def test_the_exit_can_be_pinned_or_disabled_for_a_diagnosis(ports, monkeypatch):
     assert browse._browse_proxy([]) == {"server": "socks5://127.0.0.1:9050"}
     monkeypatch.setenv("BROWSE_PROXY", "http")
     assert browse._browse_proxy([]) == {"server": "http://127.0.0.1:8118"}
+
+
+@pytest.mark.asyncio
+async def test_a_page_fetched_outside_the_privacy_layer_says_so():
+    """A direct fetch is a different privacy situation, so the result declares it."""
+    from blackthorn.tools import security as sec
+
+    reply = ('{"ok": true, "action": "open", "title": "Article", "final_url": "https://x.example/",'
+             ' "status": 200, "text": "body", "links": [], "exit": "direct", "notes": []}')
+
+    class Computer:
+        async def call(self, path, payload=None, *, method="POST", timeout=90.0, idempotent=True):
+            if path == "/computer/write_file":
+                return {"ok": True, "path": payload["path"], "bytes": 1}
+            if "test -s" in str(payload.get("command") or ""):
+                return {"ok": True, "exit_code": 0, "output": "present"}
+            return {"ok": True, "exit_code": 0, "output": reply}
+
+    class Ctx:
+        computer = Computer()
+        settings = type("S", (), {"tool_result_chars": 4000})()
+
+    sec._BROWSE_SYNCED.clear()
+    result = await sec.browse({"action": "open", "url": "https://x.example/"}, Ctx())
+    assert result.ok, result.content
+    assert "fetched outside the privacy layer" in result.content
+    assert result.data["exit"] == "direct"

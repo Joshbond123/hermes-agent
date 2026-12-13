@@ -449,7 +449,8 @@ TOR_CONTROL_PORT = 9051
 TOR_COOKIE_FILES = ("/workspace/privacy/tor-cookie",
                     os.path.expanduser("~/.config/tor/control_auth_cookie"),
                     "/run/tor/control.authcookie")
-CHALLENGE_ATTEMPTS = 1
+MAX_EXITS = 3                 # the exit, a fresh circuit on the other proxy, then no proxy
+DIRECT_FALLBACK_ENV = "BROWSE_NO_DIRECT_FALLBACK"
 PROBE_HOST = ("example.com", 443)
 SOCKS_BOOTSTRAP_WAIT_S = 15.0
 BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
@@ -621,6 +622,16 @@ def _rotate_tor_exit(timeout: float = 4.0) -> bool:
             return command("SIGNAL NEWNYM").startswith(b"250")
     except OSError:
         return False
+
+
+def _direct_fallback_allowed() -> bool:
+    """Whether a page the privacy layer cannot carry may be fetched without it.
+
+    Going out directly exposes the computer's own address, so the step is always recorded in
+    the notes and the result says which exit produced the page; ``BROWSE_NO_DIRECT_FALLBACK=1``
+    turns it off for anyone who would rather have a failure than a leak.
+    """
+    return (os.environ.get(DIRECT_FALLBACK_ENV) or "").strip().lower() not in ("1", "true", "yes", "on")
 
 
 def _browser_env() -> dict:
@@ -960,7 +971,7 @@ class Session:
         # What the browser did to recover, kept on the session so a caller that only sees the
         # error still learns that a rebuild was tried (and on which exit it ended up).
         self.recovery_notes: list = []
-        self.challenge_rotations = 0
+        self.max_exits = MAX_EXITS
         self.actions = 0
         self.started_at = time.time()
         # One-shot callers get the launch/provisioning notes in their single reply; a daemon
@@ -1031,67 +1042,77 @@ class Session:
 
     # ------------------------------------------------------------ dispatch
     def execute(self, req: dict) -> dict:
-        """Run one request against the live browser, relaunching once if it crashed."""
+        """Run one request against the live browser, working down an explicit exit ladder.
+
+        Three things made a real page look like a dead site: a name that failed once inside a
+        browser stays failed, a proxy whose exit refuses the site answers with the same error as
+        a broken resolver, and a site that blocks the exit's address sends a challenge instead of
+        a page. So a navigation that cannot be read is retried on the other proxy family with a
+        fresh Tor circuit, then directly without the privacy layer, with each step recorded.
+        Actions that do not navigate are never retried: a click that submitted a form twice is
+        worse than an error.
+        """
         notes: list = []
         started = time.monotonic()
         action = str(req.get("action") or "open").lower()
         if action == "status":
             return self.status()
-        attempts = 0
+        navigates = bool(req.get("url")) or action == "open"
+        exits_tried = 0
+
+        def next_exit(reason: str) -> bool:
+            """Move one step down the ladder, or return False when there is nowhere left to go."""
+            nonlocal exits_tried
+            if exits_tried >= self.max_exits - 1:
+                return False
+            host = _host_hint(req)
+            if exits_tried == 0:
+                used = "socks" if str(self.proxy.get("server", "")).startswith("socks") else "http"
+                self.proxy_preference = "http" if used == "socks" else "socks"
+                rotated = _rotate_tor_exit()
+                self._recover(notes, f"the browser could not read {host} through the {used.upper()} "
+                                     f"proxy ({reason}); a fresh Tor circuit"
+                                     + (" (requested)" if rotated else " (not available)")
+                                     + f" and the {self.proxy_preference.upper()} proxy were tried next")
+            else:
+                if not _direct_fallback_allowed():
+                    self._recover(notes, f"{host} was still unreadable through the privacy layer "
+                                         f"({reason}); going out without it is disabled here")
+                    return False
+                self.proxy_preference = "off"
+                self._recover(notes, f"{host} was still unreadable through the privacy layer "
+                                     f"({reason}); the page is fetched directly, outside it")
+            exits_tried += 1
+            return True
+
         while True:
-            attempts += 1
             try:
                 if not self.alive:
                     self.restart(notes)
                 result = self._act(req, notes, started)
-                # A site that blocks this exit answers with a bot challenge, which from inside the
-                # browser is indistinguishable from an empty page. Ask Tor for a different exit and
-                # try the same request again before reporting a page nobody can read.
-                if (result.get("captcha") and self.challenge_rotations < CHALLENGE_ATTEMPTS
-                        and _rotate_tor_exit()):
-                    self.challenge_rotations += 1
-                    self._recover(notes, "the site answered with a bot challenge; a fresh Tor "
-                                         "circuit was requested and the page tried again")
+                if result.get("captcha") and navigates and next_exit("bot challenge"):
                     self.restart(notes)
                     continue
                 if self.report_launch_notes or self.report_launch_once:
                     self.report_launch_once = False
                     result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
                 self.actions += 1
+                # Which exit produced this page: a direct fetch is not the privacy layer, and a
+                # reader has to be able to tell the two apart.
+                result["exit"] = str(self.proxy.get("server") or "direct")
                 result["session"] = {"actions": self.actions, "persistent": True,
                                      "uptime_s": round(time.time() - self.started_at, 1)}
                 return result
             except (RequestError, SystemExit):
                 raise
             except Exception as exc:  # noqa: BLE001 - classified below
-                # A name that failed once keeps failing inside the same browser (the negative
-                # answer is cached for the process), so a resolution failure gets a fresh browser
-                # on the proxy that resolves names itself instead of being replayed into the wall.
-                navigates = bool(req.get("url")) or action == "open"
-                if attempts < 2 and (_is_crash(exc) or (_is_dns_error(exc) and navigates)):
-                    if _is_dns_error(exc):
-                        # A SOCKS proxy turns its own failure into the browser's DNS answer, so a
-                        # name error says nothing about the name. Leave by the other exit before
-                        # believing it: the HTTP proxy resolves names itself and the reverse
-                        # (SOCKS after an HTTP failure) covers a proxy that is simply down.
-                        used = "socks" if str(self.proxy.get("server", "")).startswith("socks") else "http"
-                        self.proxy_preference = "http" if used == "socks" else "socks"
-                        # A name that will not resolve through the proxy is usually the exit's
-                        # resolver or a circuit that has gone bad, so ask for a new circuit as
-                        # well as the other proxy family before trying the page again.
-                        rotated = _rotate_tor_exit()
-                        self._recover(notes, f"the browser could not resolve the name {_host_hint(req)} "
-                                             f"through the {used.upper()} proxy; it was rebuilt on the "
-                                             f"{self.proxy_preference.upper()} proxy"
-                                             + (" after asking Tor for a fresh circuit" if rotated else "")
-                                             + " and the page tried again")
+                if _is_crash(exc) and exits_tried == 0 and not navigates:
+                    self.restart(notes)
+                    exits_tried += 1
+                    continue
+                if _is_dns_error(exc) and navigates and next_exit("name not resolved"):
                     self.restart(notes)
                     continue
-                if _is_dns_error(exc) and self.recovery_notes:
-                    self._recover(notes, f"the name {_host_hint(req)} still would not resolve after "
-                                         "the rebuild; the site itself may be down")
-                # A one-shot caller only sees the notes list it handed in, so recovery travel
-                # with the failure instead of staying inside this call.
                 self.launch_notes.extend(n for n in self.recovery_notes if n not in self.launch_notes)
                 raise
 
