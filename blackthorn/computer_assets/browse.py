@@ -492,18 +492,27 @@ def _socks_canary(port: int = SOCKS_PORT, timeout: float = 4.0) -> bool:
     return len(reply) == 4 and reply[0] == 5 and reply[1] == 0
 
 
-def _http_canary(port: int, timeout: float = 4.0) -> bool:
-    """Can this HTTP proxy open a tunnel to a host *by name*? That is all the browser asks of it."""
+def _http_canary(port: int, timeout: float = 4.0, attempts: int = 2) -> bool:
+    """Can this HTTP proxy open a tunnel to a host *by name*? That is all the browser asks of it.
+
+    A proxy answer is checked, not assumed: a port that accepts a connection and then refuses
+    every tunnel passes a port check and fails every page. One retry is allowed because a proxy
+    that is still starting a circuit can refuse the first request and serve the next.
+    """
     host, target = PROBE_HOST
     request = (f"CONNECT {host}:{target} HTTP/1.1\r\nHost: {host}:{target}\r\n\r\n").encode()
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout) as sock:
-            sock.settimeout(timeout)
-            sock.sendall(request)
-            status = sock.recv(64)
-    except OSError:
-        return False
-    return status.startswith(b"HTTP/1.") and b" 200" in status[:32]
+    for _ in range(max(1, attempts)):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(request)
+                status = sock.recv(64)
+        except OSError:
+            status = b""
+        if status.startswith(b"HTTP/1.") and b" 200" in status[:32]:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
@@ -532,6 +541,9 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
                     notes.append(f"browser proxy is the HTTP proxy on 127.0.0.1:{port}, "
                                  "which resolves names itself")
                 return {"server": f"http://127.0.0.1:{port}"}
+            if notes is not None and first:
+                notes.append(f"the HTTP proxy on 127.0.0.1:{port} is listening but would not open "
+                             "a test tunnel")
         return None
 
     def socks_choice() -> dict | None:
