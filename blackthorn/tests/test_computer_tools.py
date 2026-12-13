@@ -393,3 +393,14 @@ async def test_privacy_status_flags_a_down_vpn_as_failed():
     comps = {c["name"]: c["status"] for c in p._components(data, await p._facts(Shell()))}
     assert comps["Proton VPN"] == "FAILED"
     assert comps["Tor"] == "VERIFIED"
+
+
+def test_a_redirection_is_not_a_package_name():
+    """``... 2>&1 | tail`` used to record "2>" and the next machine tried to install it."""
+    from blackthorn.computer_tools import _parse_installs
+    apt, pip = _parse_installs("apt-get install -y tree 2>&1 | tail -3; tree --version")
+    assert apt == ["tree"], apt
+    apt, pip = _parse_installs("sudo apt-get install -y --no-install-recommends nmap ffuf")
+    assert apt == ["nmap", "ffuf"], apt
+    apt, pip = _parse_installs("pip install requests==2.31.0 flask")
+    assert pip == ["requests", "flask"], pip

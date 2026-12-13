@@ -57,8 +57,13 @@ INSTALL_PATTERNS = (
 )
 
 
+# A package name, not a shell token. ``apt-get install -y tree 2>&1 | tail -3`` used to record
+# "2>" as a package, which the replay step then tried to install on the next machine.
+_PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]*$")
+
+
 def _parse_installs(command: str) -> tuple:
-    """Package names an install command asked for. Flags, paths and version pins are ignored."""
+    """Package names an install command asked for. Flags, paths, redirections and pins are ignored."""
     apt: list = []
     pip: list = []
     for pattern, kind in INSTALL_PATTERNS:
@@ -72,6 +77,8 @@ def _parse_installs(command: str) -> tuple:
                     if not name or not name[0].isalnum():
                         continue
                     token = name
+                if not _PACKAGE.match(token):
+                    continue
                 (apt if kind == "apt" else pip).append(token)
     return list(dict.fromkeys(apt)), list(dict.fromkeys(pip))
 
