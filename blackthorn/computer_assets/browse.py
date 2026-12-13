@@ -763,6 +763,21 @@ def _is_dns_error(exc: Exception) -> bool:
     return any(marker in text for marker in DNS_MARKERS)
 
 
+def _host_of(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _same_site(current: str, target: str) -> bool:
+    """Is the document on screen the one that was asked for? A stale page is not an answer."""
+    here, there = _host_of(current), _host_of(target)
+    if not here or not there:
+        return False
+    return here == there or here.endswith("." + there) or there.endswith("." + here)
+
+
 def _host_hint(req: dict) -> str:
     """The host a note is about, so a failure says which name could not be resolved."""
     url = str(req.get("url") or "")
@@ -1169,6 +1184,11 @@ class Session:
                 # that is being throttled that is the difference between "no answer" and "here is
                 # what the site said". Anything other than a timeout is a real failure.
                 if not _is_timeout(exc):
+                    raise
+                if not _same_site(getattr(page, "url", ""), str(req["url"])):
+                    # The browser never left the previous document, so what is on screen belongs
+                    # to another site; reporting it would answer a question nobody asked.
+                    notes.append("the navigation never left the previous page")
                     raise
                 notes.append("the page did not finish loading; reporting what it had so far")
                 response = None

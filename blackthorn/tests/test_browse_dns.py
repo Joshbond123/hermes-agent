@@ -554,3 +554,19 @@ async def test_a_page_fetched_outside_the_privacy_layer_says_so():
     assert result.ok, result.content
     assert "fetched outside the privacy layer" in result.content
     assert result.data["exit"] == "direct"
+
+
+def test_a_stale_page_is_never_reported_as_the_requested_one():
+    """Timing out on a navigation must not hand back the site that was already on screen."""
+    session = _bare_session()
+    session.page = _StalePage()
+    with pytest.raises(TimeoutError):
+        session._act({"action": "open", "url": "https://pentest-tools.com/x", "timeout_ms": 3000},
+                     [], 0.0)
+
+
+class _StalePage(_SlowPage):
+    url = "https://www.armorcode.com/blog/old"
+
+    def title(self):
+        return "Sorry, you have been blocked"
