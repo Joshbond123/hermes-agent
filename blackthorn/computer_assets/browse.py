@@ -955,8 +955,10 @@ class Session:
         self.actions = 0
         self.started_at = time.time()
         # One-shot callers get the launch/provisioning notes in their single reply; a daemon
-        # request only reports what happened for *that* request.
+        # reports them once, with the first action it serves, so the proxy that was chosen and
+        # why is visible to whoever is looking at a page that will not load.
         self.report_launch_notes = False
+        self.report_launch_once = False
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> "Session":
@@ -976,6 +978,7 @@ class Session:
         self.context = browser.new_context(storage_state=cookies, accept_downloads=True,
                                            viewport={"width": self.width, "height": self.height})
         self.page = self.context.new_page()
+        self.report_launch_once = True
         return self
 
     @property
@@ -1042,7 +1045,8 @@ class Session:
                                          "circuit was requested and the page tried again")
                     self.restart(notes)
                     continue
-                if self.report_launch_notes:
+                if self.report_launch_notes or self.report_launch_once:
+                    self.report_launch_once = False
                     result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
                 self.actions += 1
                 result["session"] = {"actions": self.actions, "persistent": True,
