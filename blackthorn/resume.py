@@ -187,6 +187,11 @@ async def resume_after_restart(services: Any, *, delays: Sequence[float] = (20.0
             await services.store.set_setting("bt_resume_last", json.dumps(LAST))
         except Exception:  # noqa: BLE001 - bookkeeping only
             pass
-        if resumed or not LAST.get("candidates"):
+        pending = [c for c in LAST.get("candidates") or [] if c not in resumed]
+        if not pending:
             return resumed
+        # A candidate can fail for a reason that outlives one attempt - the live service answered
+        # "database is locked [SQLITE_BUSY]" when two resumes started together - so the next attempt
+        # looks at everything still pending, not only at "did the first pass resume anything".
+        log.info("resume: %d candidate(s) still pending after attempt at +%ss", len(pending), int(target))
     return resumed

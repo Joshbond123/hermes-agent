@@ -127,3 +127,26 @@ async def test_the_startup_hook_always_records_that_it_ran(stack):
     resume_mod.LAST["hook_at"] = 0.0
     await resume_mod.resume_after_restart(stack.services, delays=(0.0,))
     assert resume_mod.LAST["hook_at"] > 0, resume_mod.LAST
+
+
+async def test_a_candidate_that_failed_is_retried_and_not_dropped(stack, monkeypatch):
+    """Live, the second cut task failed with SQLITE_BUSY and was never looked at again."""
+    from blackthorn import resume as resume_mod
+
+    begin = await _cut_session(stack)
+    calls = {"n": 0}
+    real = resume_mod.resume_orphaned_turns
+
+    async def flaky(services):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            resume_mod.LAST.update({"at": 1.0, "candidates": [begin["session_id"]],
+                                    "resumed": [], "errors": ["busy"]})
+            return []
+        return await real(services)
+
+    monkeypatch.setattr(resume_mod, "resume_orphaned_turns", flaky)
+    say = __import__("blackthorn.tests.fakes", fromlist=["say"]).say
+    stack.backend.queue([*say("Continuing.")])
+    await resume_mod.resume_after_restart(stack.services, delays=(0.0, 0.0))
+    assert calls["n"] >= 2, "a pending candidate was not retried"
