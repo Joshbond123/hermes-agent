@@ -570,3 +570,11 @@ class _StalePage(_SlowPage):
 
     def title(self):
         return "Sorry, you have been blocked"
+
+
+def test_the_last_rung_of_the_ladder_really_goes_direct(ports):
+    """'off' must mean no proxy: launching with the HTTP proxy again is the same failure twice."""
+    ports["open"] = {9050, 8118}
+    notes: list = []
+    assert browse._browse_proxy(notes, prefer="off") == {}
+    assert any("going out directly" in note for note in notes)

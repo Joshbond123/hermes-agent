@@ -538,6 +538,8 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
     """
     # An operator (or a diagnosis) can pin the exit: BROWSE_PROXY=http, =socks, or =off.
     override = (os.environ.get("BROWSE_PROXY") or "").strip().lower()
+    if prefer == "off":
+        override = "off"          # the last rung of the exit ladder: no proxy at all
     if override in ("off", "direct", "none"):
         if notes is not None:
             notes.append("the browser is going out directly: its proxy was disabled by configuration")
