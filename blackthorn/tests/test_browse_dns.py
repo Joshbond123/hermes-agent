@@ -68,7 +68,7 @@ def test_canary_accepts_a_proxy_that_resolves_the_name():
         assert browse._socks_canary(port=socks.port, timeout=5) is True
         socks.join(5)
         # It must ask by name, not by address: that is what the browser does.
-        assert socks.seen[-1] == (browse.SOCKS_PROBE_HOST[0], browse.SOCKS_PROBE_HOST[1])
+        assert socks.seen[-1] == (browse.PROBE_HOST[0], browse.PROBE_HOST[1])
     finally:
         socks.stop()
 
@@ -93,44 +93,71 @@ def test_canary_rejects_a_port_with_nothing_usable_behind_it():
 # --------------------------------------------------------------------------- proxy choice
 @pytest.fixture
 def ports(monkeypatch):
-    """Drive port presence and the canary without touching the machine's real endpoints."""
-    state = {"open": set(), "canary": True, "waits": 0}
+    """Drive port presence and both canaries without touching the machine's real endpoints."""
+    state = {"open": set(), "canary": True, "http_canary": True, "waits": 0}
 
     def fake_port_open(port: int) -> bool:
         return port in state["open"]
 
     monkeypatch.setattr(browse, "_port_open", fake_port_open)
     monkeypatch.setattr(browse, "_socks_canary", lambda *a, **k: state["canary"])
+    monkeypatch.setattr(browse, "_http_canary", lambda *a, **k: state["http_canary"])
     monkeypatch.setattr(browse.time, "sleep", lambda seconds: state.__setitem__("waits",
                                                                                state["waits"] + 1))
     return state
 
 
-def test_tor_is_used_once_it_can_resolve(ports):
+def test_the_http_proxy_in_front_of_tor_carries_the_browser(ports):
+    """It resolves names itself, so a circuit that cannot is not the browser's problem."""
     ports["open"] = {9050, 8118}
+    assert browse._browse_proxy() == {"server": "http://127.0.0.1:8118"}
+
+
+def test_socks_is_used_when_no_http_proxy_answers(ports):
+    ports["open"] = {9050}
     assert browse._browse_proxy() == {"server": "socks5://127.0.0.1:9050"}
 
 
-def test_a_socks_port_that_cannot_resolve_falls_back_to_the_http_proxy(ports):
+def test_a_dead_http_proxy_falls_through_to_socks(ports):
     ports["open"] = {9050, 8118}
+    ports["http_canary"] = False
+    assert browse._browse_proxy() == {"server": "socks5://127.0.0.1:9050"}
+
+
+def test_a_socks_port_that_cannot_resolve_is_skipped(ports):
+    ports["open"] = {9050}
     ports["canary"] = False
     notes: list = []
-    assert browse._browse_proxy(notes) == {"server": "http://127.0.0.1:8118"}
+    assert browse._browse_proxy(notes) == {}
     assert any("cannot resolve a test host" in note for note in notes)
-    # It waited for Tor to bootstrap before giving up on SOCKS.
+
+
+def test_prefer_puts_the_other_exit_first_after_a_resolution_failure(ports):
+    ports["open"] = {9050, 8118}
+    notes: list = []
+    assert browse._browse_proxy(notes, prefer="socks") == {"server": "socks5://127.0.0.1:9050"}
+    assert browse._browse_proxy(notes, prefer="http") == {"server": "http://127.0.0.1:8118"}
+
+
+def test_a_bootstraping_privacy_layer_gets_a_bounded_wait(ports):
+    """Nothing answers at first, then the HTTP proxy comes up: it is used, not a direct launch."""
+    ports["open"] = {8118}
+    attempts = {"n": 0}
+
+    def http_canary(port, timeout=4.0):
+        attempts["n"] += 1
+        return attempts["n"] > 1
+
+    browse._http_canary = http_canary
+    assert browse._browse_proxy() == {"server": "http://127.0.0.1:8118"}
     assert ports["waits"] >= 1
 
 
-def test_prefer_http_skips_the_wait_and_says_why(ports):
-    ports["open"] = {9050, 8118}
-    notes: list = []
-    assert browse._browse_proxy(notes, prefer_http=True) == {"server": "http://127.0.0.1:8118"}
-    assert ports["waits"] == 0
-    assert any("name-resolution failure" in note for note in notes)
-
-
 def test_without_any_proxy_the_browser_is_left_alone(ports):
+    """No privacy layer means no waiting: a plain development machine still launches fast."""
+    ports["open"] = set()
     assert browse._browse_proxy() == {}
+    assert ports["waits"] == 0
 
 
 # --------------------------------------------------------------------------- browser env
@@ -183,6 +210,8 @@ def _bare_session() -> browse.Session:
     session = browse.Session({"storage": "/tmp/none.json"}, [])
     session.page = _Page()
     session.context = object()
+    # The launch that just failed went out through SOCKS, which is the case that broke.
+    session.proxy = {"server": "socks5://127.0.0.1:9050"}
     return session
 
 
@@ -197,7 +226,7 @@ def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
         return {"ok": True, "url": req["url"]}
 
     def fake_restart(notes):
-        calls["restart"].append(session.prefer_http_proxy)
+        calls["restart"].append(session.proxy_preference)
         calls["notes"] = list(notes)
         notes.append("browser was restarted")
         return session
@@ -206,7 +235,7 @@ def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
     session.restart = fake_restart
     result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
     assert result["ok"] is True
-    assert calls["restart"] == [True]          # rebuilt, and on the resolving proxy
+    assert calls["restart"] == ["http"]        # rebuilt, on the exit that resolves names
     # The note names the host that failed, so a failure in the field is diagnosable.
     assert any("could not resolve the name www.armorcode.com" in note for note in calls["notes"])
     assert session.recovery_notes and "HTTP proxy" in session.recovery_notes[0]

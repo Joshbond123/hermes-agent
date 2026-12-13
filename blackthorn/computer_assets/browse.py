@@ -445,7 +445,7 @@ def _port_open(port: int) -> bool:
 # whether that something can actually resolve and reach.
 SOCKS_PORT = 9050
 HTTP_PROXY_PORTS = (8118, 25345)
-SOCKS_PROBE_HOST = ("example.com", 443)
+PROBE_HOST = ("example.com", 443)
 SOCKS_BOOTSTRAP_WAIT_S = 15.0
 BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
 BROWSER_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -476,7 +476,7 @@ def _socks_canary(port: int = SOCKS_PORT, timeout: float = 4.0) -> bool:
     under a second while every name in the shell still resolves. Asking the proxy to reach a
     host *by name* is the only check that separates "Tor is up" from "Tor is up and can work".
     """
-    host, target = SOCKS_PROBE_HOST
+    host, target = PROBE_HOST
     name = host.encode("idna")
     try:
         with socket.create_connection(("127.0.0.1", port), timeout) as sock:
@@ -492,35 +492,73 @@ def _socks_canary(port: int = SOCKS_PORT, timeout: float = 4.0) -> bool:
     return len(reply) == 4 and reply[0] == 5 and reply[1] == 0
 
 
-def _browse_proxy(notes: list | None = None, prefer_http: bool = False) -> dict:
-    """Playwright proxy for the browser: Tor when it can carry a connection, else its HTTP front.
+def _http_canary(port: int, timeout: float = 4.0) -> bool:
+    """Can this HTTP proxy open a tunnel to a host *by name*? That is all the browser asks of it."""
+    host, target = PROBE_HOST
+    request = (f"CONNECT {host}:{target} HTTP/1.1\r\nHost: {host}:{target}\r\n\r\n").encode()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(request)
+            status = sock.recv(64)
+    except OSError:
+        return False
+    return status.startswith(b"HTTP/1.") and b" 200" in status[:32]
+
+
+def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
+    """Playwright proxy for the browser: the Tor HTTP front when it works, else Tor's SOCKS.
 
     Playwright ignores proxy environment variables, so without this the browser dials the internet
     directly and the kill switch drops every connection — the page simply never loads.
 
-    The SOCKS proxy is the exit the browser is meant to use, but it is handed over only once it
-    proves it can resolve a name. While Tor bootstraps this waits briefly instead of launching a
-    browser that cannot resolve anything, and when SOCKS still cannot answer, the HTTP proxy in
-    front of the same circuit is used — it resolves names itself, so a broken SOCKS resolver no
-    longer breaks browsing. ``prefer_http`` skips that wait after a name failure.
+    Which one, and why this order: with a SOCKS proxy the browser hands the *hostname* to the
+    proxy and turns the proxy's answer into its own DNS result, so a circuit whose exit cannot
+    resolve a name surfaces as "NS_ERROR_UNKNOWN_HOST" in under a second while curl, dig and
+    getent on the same computer resolve and reach it. The HTTP proxy in front of the same Tor
+    circuit resolves names itself and opens the tunnel by name, which is the path that keeps
+    working; it is verified with a CONNECT before it is handed over. SOCKS is still used when no
+    HTTP proxy answers, after its own canary. ``prefer`` puts one family first, which is how a
+    resolution failure is retried on the other exit instead of being replayed.
     """
-    if not prefer_http and _port_open(SOCKS_PORT):
-        deadline = time.monotonic() + SOCKS_BOOTSTRAP_WAIT_S
-        while True:
-            if _socks_canary(SOCKS_PORT):
-                return {"server": f"socks5://127.0.0.1:{SOCKS_PORT}"}
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(2.0)
-        if notes is not None:
-            notes.append("the Tor SOCKS port is open but cannot resolve a test host; "
-                         "the browser is using the Tor HTTP proxy instead")
-    for port in HTTP_PROXY_PORTS:
-        if _port_open(port):
-            if notes is not None and (prefer_http or _port_open(SOCKS_PORT)):
-                notes.append(f"browser proxy is the HTTP proxy on 127.0.0.1:{port}"
-                             + (" after a name-resolution failure" if prefer_http else ""))
-            return {"server": f"http://127.0.0.1:{port}"}
+    http_ports = [port for port in HTTP_PROXY_PORTS if _port_open(port)]
+    socks_ready = _port_open(SOCKS_PORT)
+    order = ["socks", "http"] if prefer == "socks" else ["http", "socks"]
+
+    def http_choice(first: bool) -> dict | None:
+        for port in http_ports:
+            if _http_canary(port):
+                if notes is not None and (first or prefer == "http"):
+                    notes.append(f"browser proxy is the HTTP proxy on 127.0.0.1:{port}, "
+                                 "which resolves names itself")
+                return {"server": f"http://127.0.0.1:{port}"}
+        return None
+
+    def socks_choice() -> dict | None:
+        return {"server": f"socks5://127.0.0.1:{SOCKS_PORT}"} if socks_ready and \
+            _socks_canary(SOCKS_PORT) else None
+
+    for family in order:
+        if family == "http":
+            picked = http_choice(True)
+        else:
+            picked = socks_choice()
+            if picked is None and socks_ready and notes is not None:
+                notes.append("the Tor SOCKS port is open but cannot resolve a test host")
+        if picked:
+            return picked
+    if not (http_ports or socks_ready):
+        return {}                     # no privacy layer here: nothing to wait for
+    # Something listens but nothing answered yet: give the privacy layer its bootstrap window.
+    deadline = time.monotonic() + SOCKS_BOOTSTRAP_WAIT_S
+    while time.monotonic() < deadline:
+        time.sleep(2.0)
+        for family in order:
+            picked = http_choice(False) if family == "http" else socks_choice()
+            if picked:
+                return picked
+    if notes is not None:
+        notes.append("no local proxy could open a test connection; the browser is going out directly")
     return {}
 
 
@@ -855,9 +893,9 @@ class Session:
         self.context = None
         self.page = None
         self.proxy = {}
-        # Set when a navigation could not resolve its name: the relaunch then resolves names
-        # through the HTTP proxy, which does its own lookup instead of asking SOCKS.
-        self.prefer_http_proxy = False
+        # Which proxy family to put first at launch. It flips when a navigation cannot resolve a
+        # name, so the relaunch leaves by the other exit instead of repeating the same failure.
+        self.proxy_preference: str | None = None
         # What the browser did to recover, kept on the session so a caller that only sees the
         # error still learns that a rebuild was tried (and on which exit it ended up).
         self.recovery_notes: list = []
@@ -873,7 +911,7 @@ class Session:
         _ensure_runtime(self.launch_notes)
         cache_root = os.environ.get("XDG_CACHE_HOME") or _prepare_disk([])
         launch_options = {"headless": self.headless, "humanize": False}
-        proxy = _browse_proxy(self.launch_notes, prefer_http=self.prefer_http_proxy)
+        proxy = _browse_proxy(self.launch_notes, prefer=self.proxy_preference)
         self.proxy = proxy
         if proxy:
             launch_options["proxy"] = proxy
@@ -956,9 +994,15 @@ class Session:
                 navigates = bool(req.get("url")) or action == "open"
                 if attempts < 2 and (_is_crash(exc) or (_is_dns_error(exc) and navigates)):
                     if _is_dns_error(exc):
-                        self.prefer_http_proxy = True
-                        self._recover(notes, f"the browser could not resolve the name {_host_hint(req)}; "
-                                             "it was rebuilt on the HTTP proxy that resolves names")
+                        # A SOCKS proxy turns its own failure into the browser's DNS answer, so a
+                        # name error says nothing about the name. Leave by the other exit before
+                        # believing it: the HTTP proxy resolves names itself and the reverse
+                        # (SOCKS after an HTTP failure) covers a proxy that is simply down.
+                        used = "socks" if str(self.proxy.get("server", "")).startswith("socks") else "http"
+                        self.proxy_preference = "http" if used == "socks" else "socks"
+                        self._recover(notes, f"the browser could not resolve the name {_host_hint(req)} "
+                                             f"through the {used.upper()} proxy; it was rebuilt on the "
+                                             f"{self.proxy_preference.upper()} proxy and the page tried again")
                     self.restart(notes)
                     continue
                 if _is_dns_error(exc) and self.recovery_notes:
