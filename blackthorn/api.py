@@ -477,6 +477,22 @@ async def chat_stream(body: StreamRequest, request: Request):
     return StreamingResponse(_sse(run, 0, cfg.heartbeat_s), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
+@router.post("/api/chat/resume")
+async def chat_resume(request: Request):
+    """Continue the tasks a restart cut off. The startup hook runs this itself after a crash.
+
+    Exposed because "the agent stopped by itself in the middle of the task" should be answerable
+    without waiting for the next deploy: this asks the same, bounded resume to run now.
+    """
+    from .resume import resume_orphaned_turns
+    s = svc(request)
+    try:
+        resumed = await resume_orphaned_turns(s)
+    except Exception as exc:  # noqa: BLE001 - a failed rescue is reported, not raised
+        return {"ok": False, "resumed": [], "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    return {"ok": True, "resumed": resumed}
+
+
 @router.get("/api/chat/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request, after: int = Query(0, ge=0)):
     s = svc(request)

@@ -125,10 +125,12 @@ _UNHEALTHY: Dict[str, float] = {}
 # Codes that mean "this model will not serve this deployment", as opposed to "the network blipped".
 FAILOVER_CODES = {"model_billing", "model_auth", "model_unavailable", "model_ip_blocked"}
 MAX_RECOVERY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_RECOVERY_ROUNDS", "3") or 3)
-# How many times a stalled loop may be answered with "change your approach" before the run
-# falls back to a final answer. One round is enough to let a different call run; repeating the
-# identical call after that is a genuine stall, not a recoverable one.
-MAX_STRATEGY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_STRATEGY_ROUNDS", "1") or 1)
+# How many times a stalled loop may be answered with "change your approach" before the run falls
+# back to a final answer. One round was not enough: a model that was mid-task when it hit the nudge
+# answered with its half-finished summary, which the owner read as "the agent cut out and stopped".
+# Three rounds keep the task going through a bad patch, while an unchanged call sequence still ends
+# - the limit exists so a loop cannot run for ever, not to end work that is merely difficult.
+MAX_STRATEGY_ROUNDS = int(__import__("os").environ.get("BLACKTHORN_MAX_STRATEGY_ROUNDS", "3") or 3)
 # How many times the *same result* may come back before the run treats it as a stall. Counted
 # across differently-worded calls, because the duplicate guard only sees identical arguments
 # (``go build ... | head -40`` and ``... | head -60`` are the same failed build).
@@ -253,6 +255,16 @@ class AgentRun:
         self._output_epoch: Dict[str, int] = {}     # (tool, output hash) -> epoch it was last seen in
         self._stall_announced: set = set()          # output stalls already reported
         self._same_result_hits = 0                  # times a repeated result ended a stalled approach
+        self._same_result_rounds = 0                # nudges spent on an unchanging result
+        # The transcript that prompted this: five different curl/grep calls, all successful, all
+        # answering exactly as they had one round earlier, in the same order, five times over.
+        # No single call repeated *identically* (each URL differed by a path segment), so the
+        # duplicate guard never fired, and the same-result guard ignored successes on purpose.
+        # The machine did nothing for minutes while the model narrated "Good!" at each 404.
+        # A repeating *cycle* of calls with no write between them is the shape that was missed.
+        self._recent_sigs: List[Tuple[int, str]] = []   # (epoch, signature) of completed calls
+        self._cycle_announced: set = set()              # cycles already reported
+        self._cycle_rounds = 0                          # times a detected cycle was given another go
         self._ctx_retries = 0            # bounded retries when a request will not fit the window
         self._server_ctx = 0             # context window the runtime actually reports, not what we assume
         self._ctx_probed = False
@@ -1666,6 +1678,10 @@ class AgentRun:
         changes. Reaching the limit feeds the existing strike machinery, which first asks for a
         different approach and then writes an answer from what was actually gathered.
         """
+        # Successful calls are deliberately not counted here. A sweep of distinct probes whose
+        # answers happen to be identical ("404" for every host in a list) is real work, not a
+        # stall; what identifies the loop in the transcript above is the *repetition of the same
+        # sequence*, which ``_note_cycle`` catches without cutting a sweep.
         if ok:
             return
         text = (out or "").strip()
@@ -1681,6 +1697,11 @@ class AgentRun:
         first_time = key not in self._stall_announced
         self._stall_announced.add(key)
         self._same_result_hits += 1
+        self._same_result_rounds += 1
+        if self._same_result_rounds > 2:
+            # The result has not moved after two "change your approach" rounds. More patience here
+            # only produces more identical failures: write the answer from what was gathered.
+            self.strategy_rounds = max(self.strategy_rounds, MAX_STRATEGY_ROUNDS)
         self._stalled_signature = signature
         self._stalled_key = (name, args_json)
         if first_time:
@@ -1688,6 +1709,54 @@ class AgentRun:
                           text=(f"The same result came back {count} times with nothing changing; "
                                 "that is a stalled approach, not new work."))
         self.strikes = max(self.strikes, MAX_STRIKES)
+
+    def _note_cycle(self, signature: str) -> None:
+        """Stop a loop that repeats a *sequence* of different calls with nothing changing.
+
+        The transcript this closes repeated five distinct read-only commands (each a slightly
+        different URL, so every call looked new to the duplicate guard) and got the same answers
+        back, round after round, while narrating progress that was not there. A period-``p``
+        repetition with the same epoch throughout means no file was written and no output changed
+        between the rounds: nothing was learned, so there is nothing to keep doing.
+
+        Deliberately narrow: it needs two full repetitions of the same order (``p >= 2``), a
+        constant epoch across the whole window, and the current epoch unchanged since. An edit
+        anywhere in the window bumps the epoch and the window is no longer a loop, which is why
+        "edit, test, edit, test" keeps working.
+        """
+        self._recent_sigs.append((self._epoch, signature))
+        if len(self._recent_sigs) > 24:
+            del self._recent_sigs[:-24]
+        n = len(self._recent_sigs)
+        for period in range(2, 9):
+            if 2 * period > n:
+                break
+            window = self._recent_sigs[-2 * period:]
+            before = [sig for _, sig in window[:period]]
+            after = [sig for _, sig in window[period:]]
+            if before != after:
+                continue
+            if len({epoch for epoch, _ in window}) != 1:
+                continue
+            if window[-1][0] != self._epoch:
+                continue
+            key = tuple(before)
+            self._cycle_rounds += 1
+            if self._cycle_rounds > 2:
+                # The detector fires again on the very next call while the same cycle continues, so
+                # more than two rounds is not patience, it is a model refusing to change: stop
+                # asking and write the answer from what was gathered.
+                self.strategy_rounds = max(self.strategy_rounds, MAX_STRATEGY_ROUNDS)
+            if key not in self._cycle_announced:
+                self._cycle_announced.add(key)
+                self.run.emit("notice", level="info",
+                              text=(f"The last {2 * period} calls repeated the same cycle of {period} "
+                                    "steps and nothing changed between the rounds; that is a loop, "
+                                    "not new work."))
+            self._stalled_signature = signature
+            self._stalled_key = ("cycle", key[0])
+            self.strikes = max(self.strikes, MAX_STRIKES)
+            return
 
     @staticmethod
     def _replay_duplicate(name: str, args_json: str, attempts: int, signature: str,
@@ -1771,8 +1840,11 @@ class AgentRun:
                     self._stalled_signature = signature
                     self._stalled_key = key[:2]
                     if self.strategy_rounds > 0:
-                        # The one strategy round already happened and the model still repeated the
-                        # identical call. Do not spend another full strike budget on it.
+                        # A nudge already happened and the model sent the identical call again. The
+                        # extra rounds exist for a model that is trying something else; re-sending
+                        # the same arguments is not trying, so do not spend the remaining rounds on
+                        # it - write the answer from what was gathered.
+                        self.strategy_rounds = max(self.strategy_rounds, MAX_STRATEGY_ROUNDS)
                         self.strikes = max(self.strikes, MAX_STRIKES)
                     if signature not in self._repeat_announced:
                         # Say it out loud, once per stalled step. Silence here is what made the old
@@ -1964,9 +2036,11 @@ class AgentRun:
             # A failing command counts here too: "build failed, same compiler error" repeated under
             # three different pipelines is the loop we are closing. Suppressed duplicates are
             # excluded - they are already strikes of their own kind.
-            if str((result.data or {}).get("kind") or "") not in ("duplicate", "invalid"):
+            if str((result.data or {}).get("kind") or "") not in ("duplicate", "invalid",
+                                                                   "infra", "cancelled"):
                 self._note_same_result(call["name"], signature, str(call.get("args") or ""), out,
                                        bool(result.ok))
+                self._note_cycle(signature)
             err = str(result.error or "")
             verdict = recovery.classify(result)
             if verdict == "invalid":

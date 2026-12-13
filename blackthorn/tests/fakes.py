@@ -85,6 +85,13 @@ class FakeBackend:
         self.completed = 0
         self.computer_calls: List[Dict[str, Any]] = []
         self.exec_output = "hello from the remote computer\n"
+        # Per-command output, matched by substring. A loop that repeats a *cycle* of different
+        # commands has distinct signatures but, in the real transcript, the same answer every
+        # time it comes round — this is how that shape is scripted here.
+        self.exec_outputs: Dict[str, str] = {}
+        # Per-command exit status, matched the same way. An escalation test needs one command to
+        # fail for permissions and the same command with sudo to succeed.
+        self.exec_codes: Dict[str, int] = {}
         self.exec_code = 0
         self.exec_delay = 0.0
         # Fault injection for the provider: each entry is an HTTP status returned by the next
@@ -172,7 +179,16 @@ class FakeBackend:
             if name == "exec":
                 if self.exec_delay:
                     await asyncio.sleep(self.exec_delay)
-                return {"ok": True, "exit_code": self.exec_code, "output": self.exec_output, "cwd": "/w"}
+                output = self.exec_output
+                code = self.exec_code
+                command = str(body.get("command") or "")
+                for needle, value in self.exec_outputs.items():
+                    if needle in command:
+                        output = value
+                        if needle in self.exec_codes:
+                            code = self.exec_codes[needle]
+                        break
+                return {"ok": True, "exit_code": code, "output": output, "cwd": "/w"}
             if name == "list_files":
                 return {"ok": True, "path": "/w", "listing": "FILE a.txt  3 B\nDIR sub"}
             if name == "read_file":

@@ -6,12 +6,15 @@ The computer is an OpenHands sandbox; ``ctx.computer`` is whatever client implem
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Dict, Optional
 
 import httpx
 
 from .base import ToolContext, ToolError, ToolResult, ToolSpec, clip
+
+log = logging.getLogger(__name__)
 
 DEAD = {404, 410, 521, 522, 523, 530}  # permanent; 502/503/504 retried as transient
 
@@ -58,6 +61,72 @@ def _honest_pipeline(cmd: str) -> str:
     return cmd if cmd.startswith(PIPEFAIL) else PIPEFAIL + cmd
 
 
+# A download that is not a download. The transcript that prompted this piped a GitHub release URL
+# into ``tar`` and got "gzip: stdin: not in gzip format": the URL answered with an HTML 404 page,
+# so the model installed nothing and then spent six more calls guessing. Saying what the body was
+# is the difference between one wasted call and a loop.
+_NOT_AN_ARCHIVE = (
+    "not in gzip format", "does not look like a tar archive", "not a tar archive",
+    "gzip: stdin", "xz: (stdin)", "unexpected end of file", "cannot open: no such file",
+    "html document", "<!doctype html",
+)
+
+
+def _download_hint(out: str) -> str:
+    """Plain words for a body that was an error page instead of the file that was asked for."""
+    low = (out or "").lower()
+    if not any(needle in low for needle in _NOT_AN_ARCHIVE):
+        return ""
+    return ("hint: the download was not an archive, so the URL returned an error page or HTML "
+            "instead of the file. Check the release URL (a version that exists) or install the "
+            "tool from a package manager (apt-get install, pipx/pip) instead of guessing a URL.")
+
+
+# A command that failed because it was not root. The transcript that prompted this: the agent ran
+# ``apt-get install`` without sudo, the dpkg lock answered "are you root?", and it told the owner
+# "apt-get failed due to permission denied (no root access)" - on a machine that grants it
+# ``(ALL) NOPASSWD: ALL``. The machine was never the problem; the escalation was missing.
+_PRIVILEGE_ERRORS = (
+    "are you root", "permission denied", "operation not permitted", "eacces", "errno 13",
+    "could not open lock file", "unable to acquire the dpkg frontend lock", "must be root",
+    "requires root", "you need to be root", "not superuser", "only root can",
+    "externally-managed-environment",
+)
+
+
+def _needs_root(out: str) -> bool:
+    low = (out or "").lower()
+    return any(needle in low for needle in _PRIVILEGE_ERRORS)
+
+
+def _escalatable(cmd: str) -> bool:
+    """A command that can simply be re-run as root: not already escalated, not a sudo pipe."""
+    text = (cmd or "").strip()
+    if not text:
+        return False
+    if re.match(r"^(sudo|doas|su)\b", text) or re.search(r"(\||;|&&)\s*(sudo|doas)\b", text):
+        return False
+    return True
+
+
+async def _record_installs(cmd: str, ctx: ToolContext) -> None:
+    """Remember what this command installed, so a replaced machine gets the tools back.
+
+    ``ToolsProvisioner`` has had a ledger and a ``replay()`` for a while, but nothing ever wrote to
+    it: only the packaged provisioner did. Anything the agent installed by hand (``apt-get install
+    nmap``) vanished with the container and had to be installed again - which is what "the agent
+    cannot install or use tools" looked like from outside, on every machine after the first.
+    """
+    tools = getattr(ctx.computer, "tools", None)
+    shell = getattr(ctx.computer, "_shell", None)
+    if tools is None or shell is None or not hasattr(tools, "record_command"):
+        return
+    try:
+        await tools.record_command(shell, cmd)
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must never fail a command
+        log.debug("install ledger write skipped: %s", type(exc).__name__)
+
+
 async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     cmd = args["command"].strip()
     refused = _deny(cmd)
@@ -74,21 +143,47 @@ async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                                    timeout=float(timeout + 60), idempotent=False)
     out = str(data.get("output") or "")
     code = data.get("exit_code", -1)
-    body, cut = clip(out, ctx.settings.tool_result_chars, "ends")
     ok = bool(data.get("ok", True)) and code == 0
+    escalated = False
+    if not ok and _escalatable(cmd) and _needs_root(out):
+        # Retry once with the root the machine already grants. Doing it here, rather than asking
+        # the model to remember a flag, is the difference between "the computer cannot install
+        # tools" and an install that just works.
+        retry = await ctx.computer.call("/computer/exec",
+                                        {"command": _honest_pipeline("sudo -n " + cmd),
+                                         "timeout_seconds": timeout, "cwd": args.get("cwd") or "."},
+                                        timeout=float(timeout + 60), idempotent=False)
+        retry_out = str(retry.get("output") or "")
+        retry_code = retry.get("exit_code", -1)
+        if bool(retry.get("ok", True)) and retry_code == 0:
+            out, code, ok, escalated = retry_out, retry_code, True, True
+        elif retry_out:
+            out = (out + "\n--- re-run with sudo -n ---\n" + retry_out).strip()
+            code = retry_code
+    body, cut = clip(out, ctx.settings.tool_result_chars, "ends")
     head = f"exit code {code}" + ("" if ok else " (command failed)")
     ui, _ = clip(out.strip(), ctx.settings.ui_result_chars, "ends")
+    if escalated:
+        # Both audiences get it: the model so it learns the escalation exists, the UI so the owner
+        # can see the machine was never locked.
+        ui = (ui + "\n(the first attempt failed for permissions; re-run with sudo -n)").strip()
     if not ok:
         # A command that exited non-zero is a FAILED tool call, not a successful one that
         # happens to contain bad news. Reporting it as ``ok`` used to hide the failure from
         # the loop's own accounting (no strike, no error part, kept as "progress"), which is
         # how a failing build became "I fixed it" over and over. The output still reaches
         # the model verbatim — that is where the compiler error lives.
-        return ToolResult(ok=False, content=f"{head}\n{body}", summary=head, error=head,
-                          truncated=cut,
-                          data={"kind": "command_failed", "exit_code": code, "output": ui})
-    return ToolResult(ok=True, content=f"{head}\n{body}", summary=head, truncated=cut,
-                      data={"exit_code": code, "output": ui})
+        hint = _download_hint(out)
+        if "sudo -n" in out and "re-run with sudo" not in out and _needs_root(out):
+            hint = (hint + " " if hint else "") + "hint: the command was retried with sudo -n and failed again."
+        return ToolResult(ok=False, content=f"{head}\n{body}" + (f"\n{hint}" if hint else ""),
+                          summary=head, error=head, truncated=cut,
+                          data={"kind": "command_failed", "exit_code": code, "output": ui,
+                                **({"hint": hint} if hint else {})})
+    await _record_installs(cmd, ctx)
+    note = "\n(the command failed for permissions and was re-run with sudo -n)" if escalated else ""
+    return ToolResult(ok=True, content=f"{head}\n{body}{note}", summary=head, truncated=cut,
+                      data={"exit_code": code, "output": ui, **({"escalated": True} if escalated else {})})
 
 
 async def _start_background(cmd: str, cwd: str, ctx: ToolContext) -> ToolResult:

@@ -107,7 +107,10 @@ async def test_a_reworded_failing_build_cannot_loop_for_ever(stack):
     ran = [e for e in out.of("tool.end") if e["name"] == "run_command"]
     # Three identical failures earn the one strategy round; three more end tool use. The cut must
     # land far short of the twelve reworded builds the script offers.
-    assert 3 <= len(ran) <= 8, f"the loop should be cut early, ran {len(ran)} reworded builds"
+    # Three identical failures earn the first nudge, three more earn the second, and the run then
+    # answers from what it has: far short of the twelve reworded builds the script offers, and past
+    # the single nudge that used to end a task the moment it hit one bad patch.
+    assert 3 <= len(ran) <= 10, f"the loop should be cut early, ran {len(ran)} reworded builds"
     assert all(e["status"] == "error" for e in ran), "a failing build must never be reported ok"
     assert len(set(exec_commands(stack.backend))) == len(ran), "duplicate suppression must not be the mechanism"
     notices = [n["text"] for n in out.of("notice")]

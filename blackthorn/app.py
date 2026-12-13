@@ -240,7 +240,16 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
             swept = await bt.store.sweep_interrupted()
             if swept:
                 log.warning("marked %s unfinished response(s) from a previous process as interrupted", swept)
+            # A run is a task inside this process, so a deploy or a crash ends it mid-task. The
+            # conversation, the plan and every tool result are already stored, so the task is
+            # continued instead of being left as an "interrupted" row the user has to notice.
+            if swept:
+                from .resume import resume_after_restart
+                resume_task = asyncio.create_task(resume_after_restart(bt))
+            else:
+                resume_task = None
         except Exception as exc:  # the UI reports storage trouble per request; the process must still come up
+            resume_task = None
             log.error("storage not ready at startup: %s", exc)
         if bt.colab is not None:
             # The route resolver reads Colab's live endpoint synchronously. Load it before the
@@ -394,7 +403,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
         try:
             yield
         finally:
-            for task in (power_task, gpu_task, tools_task, privacy_task, keepalive_task):
+            for task in (power_task, gpu_task, tools_task, privacy_task, keepalive_task, resume_task):
                 if task is None:
                     continue
                 task.cancel()

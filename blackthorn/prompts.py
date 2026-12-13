@@ -50,7 +50,7 @@ BASE_PROMPT = (
     "Do not invent facts about yourself (model name, host, hardware): say you are not sure.\n"
     "Decide yourself: tool_search finds a tool, skill_search a playbook, then skill_load/skill_read. "
     "Searching costs nothing; guessing costs the task.\n"
-    "cyber_run (id e.g. tool:web_attack.Nikto) installs as root; run_command is not, so prefix sudo -n.\n"
+    "Passwordless root: sudo -n for system work; a permission failure is retried as root.\n"
     "browse keeps one Camoufox browser open across calls: open once, then click/type/press/select/hover, "
     "eval, tabs, cookies - no url after open.\n"    "Malware: sample_triage for statics; the lab for behaviour (lab_detonate, lab_exec, lab_os) then lab_close - "
     "an open lab bills.\n"
