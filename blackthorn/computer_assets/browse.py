@@ -868,6 +868,26 @@ def _detect_challenge(page) -> dict:
                     "automatically, otherwise a human or an external solving service is required."}
 
 
+BLOCK_MARKERS = ("attention required", "you have been blocked", "cf-error", "cf-error-details",
+                 "checking your browser", "just a moment", "verify you are human", "access denied",
+                 "sorry, you have been blocked")
+
+
+def _blocked_response(result: dict) -> bool:
+    """Did the site answer with a wall instead of a page?
+
+    A Cloudflare interstitial is not always a captcha widget: "Attention Required! | Cloudflare"
+    with HTTP 403 is a plain block page, and treating it as a successful browse hid the fact that
+    the site had refused the exit. Both shapes count, so the exit ladder can try another way.
+    """
+    if result.get("captcha"):
+        return True
+    text = str(result.get("text") or "").lower()[:4000]
+    if any(marker in text for marker in BLOCK_MARKERS):
+        return True
+    return result.get("status") in (403, 429, 503) and "cloudflare" in text
+
+
 def _locator(page, selector: str):
     return page.locator(selector).first
 
@@ -1137,7 +1157,7 @@ class Session:
                 if not self.alive:
                     self.restart(notes)
                 result = self._act(req, notes, started)
-                if result.get("captcha") and navigates and next_exit("bot challenge"):
+                if _blocked_response(result) and navigates and next_exit("the site refused the exit"):
                     self.restart(notes)
                     continue
                 if self.report_launch_notes or self.report_launch_once:

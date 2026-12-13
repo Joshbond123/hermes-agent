@@ -430,7 +430,7 @@ def test_a_challenge_costs_a_rotation_and_one_more_try(monkeypatch):
     result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
     assert result["title"] == "The article"
     assert calls["act"] == 2 and calls["restart"] == 1
-    assert any("bot challenge" in note for note in session.recovery_notes)
+    assert any("refused the exit" in note for note in session.recovery_notes)
 
 
 def test_the_exit_ladder_is_bounded_and_ends_on_the_page_it_sees(monkeypatch):
@@ -597,3 +597,36 @@ def test_the_report_names_a_closed_port_instead_of_guessing(ports, monkeypatch):
     monkeypatch.setattr(browse, "_tor_command", lambda *a, **k: None)
     report = browse._layer_report()
     assert "9050 closed" in report
+
+
+@pytest.mark.parametrize("result", [
+    {"captcha": {"present": True}},
+    {"status": 403, "text": "Sorry, you have been blocked"},
+    {"status": 200, "text": "Just a moment..."},
+])
+def test_a_wall_from_the_site_counts_as_a_refused_exit(result):
+    assert browse._blocked_response(result) is True
+
+
+def test_a_real_page_is_not_a_wall():
+    assert browse._blocked_response({"status": 200, "text": "NemesIIS: Pre-Auth RCE in Microsoft IIS"}) is False
+
+
+def test_a_back_cloudflare_403_moves_down_the_ladder(monkeypatch):
+    """The block page is an answer from the exit's address, not from the site."""
+    session = _bare_session()
+    calls = {"act": 0}
+    monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: True)
+
+    def fake_act(req, notes, started):
+        calls["act"] += 1
+        if calls["act"] == 1:
+            return {"ok": True, "status": 403, "title": "Attention Required! | Cloudflare",
+                    "text": "Sorry, you have been blocked"}
+        return {"ok": True, "status": 200, "title": "The article", "text": "real content"}
+
+    session._act = fake_act
+    session.restart = lambda notes: session
+    result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
+    assert result["title"] == "The article"
+    assert calls["act"] == 2
