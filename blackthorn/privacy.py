@@ -508,7 +508,7 @@ class PrivacyManager:
                        "no fresh passing probe for this boot; the computer stays blocked")
         return [
             {"name": "Proton VPN", "status": vpn,
-             "detail": (f"endpoint {data.get('endpoint') or 'n/a'}; exit {data.get('exit_ip') or 'n'}; "
+             "detail": (f"endpoint {data.get('endpoint') or 'n/a'}; uplink address {data.get('exit_ip') or 'n/a'}; "
                         f"in-tunnel resolver {str(data.get('tunnel_dns') or 'unknown')}"
                         + (f"; {int(data.get('restarts'))} restart(s) this boot" if _int(data.get("restarts")) else ""))},
             {"name": "Tor", "status": tor, "detail": tor_detail},
@@ -533,8 +533,40 @@ class PrivacyManager:
         except Exception:  # noqa: BLE001 - an unreadable boot id must not become a false "active"
             return ""
 
+    def _tor_exit_proof(self, data: Dict[str, Any], mode: str) -> Dict[str, Any]:
+        """Did a probe on this boot actually see a Tor exit carrying this machine's traffic?
+
+        ``passed`` alone is not proof. A report written by an older build can pass without ever
+        having recorded an exit address, and a report whose numbers were never collected must not
+        be promoted to "the exit is Tor" - that is exactly how a Proton-only path would be
+        reported as private. So the fields that constitute the proof are named here, and their
+        absence is reported as unproven instead of being read as a pass.
+        """
+        data = data or {}
+        tor_ip = str(data.get("tor_exit_ip") or "").strip()
+        bypass = str(data.get("proxy_bypass") or "").strip().lower()
+        bypass_ip = str(data.get("proxy_bypass_exit_ip") or "").strip()
+        confirmed = data.get("tor_confirmed") is True
+        # The unproxied path may legitimately end up blocked (nothing leaves at all), but it must
+        # never leave by anything other than Tor.
+        bypass_ok = bypass in ("tor", "blocked", "skipped") and (bypass != "tor" or bool(bypass_ip))
+        if mode != "vpn+tor":
+            return {"required": False, "ok": True, "tor_exit_ip": "", "tor_confirmed": None,
+                    "proxy_bypass": bypass, "proxy_bypass_exit_ip": bypass_ip, "why": "not a Tor-exit mode"}
+        missing = []
+        if not confirmed:
+            missing.append("tor_confirmed")
+        if not tor_ip:
+            missing.append("tor_exit_ip")
+        if not bypass_ok:
+            missing.append("proxy_bypass")
+        return {"required": True, "ok": not missing, "tor_exit_ip": tor_ip, "tor_confirmed": confirmed,
+                "proxy_bypass": bypass, "proxy_bypass_exit_ip": bypass_ip,
+                "why": "the probe recorded a Tor exit for both the proxied and the unproxied path" if not missing
+                       else "no proof the exit is Tor: " + ", ".join(missing) + " missing from the probe"}
+
     def _verification(self, data: Dict[str, Any], boot: str, profile_sha: str = "",
-                      profile_matches: bool = True) -> Dict[str, Any]:
+                      profile_matches: bool = True, mode: str = "") -> Dict[str, Any]:
         """Is there a *fresh, passing* probe for this boot and this profile? The only source of "verified"."""
         at = _int(data.get("at"))
         age = int(time.time()) - at if at else 10 ** 9
@@ -544,10 +576,14 @@ class PrivacyManager:
         # A changed endpoint, key or mode invalidates the old verdict even on the same boot.
         same_profile = (profile_matches and bool(profile_sha)
                         and str(data.get("profile_sha") or "") == profile_sha)
-        ok = bool(passed and same_boot and fresh and same_profile)
+        # An exit-mode layer has to show the Tor exit, not merely "no failure was recorded".
+        exit_proof = self._tor_exit_proof(data, mode or str(data.get("mode") or ""))
+        ok = bool(passed and same_boot and fresh and same_profile and exit_proof["ok"])
         return {"ok": ok, "passed": passed, "same_boot": same_boot, "fresh": fresh,
                 "same_profile": same_profile, "age_s": age, "at": at,
-                "boot_id": str(data.get("boot_id") or "")}
+                "boot_id": str(data.get("boot_id") or ""), "exit_proof": exit_proof,
+                "why": ("" if ok else exit_proof["why"] if not exit_proof["ok"] else
+                        "the probe is not fresh for this boot and profile")}
 
     async def status(self, shell: Any) -> Dict[str, Any]:
         if shell is None:
@@ -567,8 +603,10 @@ class PrivacyManager:
         expected_id = self.profile_id() if self.configured else ""
         actual_id = str(data.get("profile_id") or "")
         profile_matches = bool(expected_id) and actual_id == expected_id
-        verification = self._verification(await self._read_json(shell, "verify.json"), boot,
-                                          str(data.get("profile_sha") or ""), profile_matches)
+        probe = await self._read_json(shell, "verify.json")
+        mode = str(data.get("mode") or self.mode)
+        verification = self._verification(probe, boot, str(data.get("profile_sha") or ""),
+                                          profile_matches, mode)
         data["applied"] = True
         data["boot_id"] = boot
         data["profile"] = self.summary()
@@ -583,6 +621,35 @@ class PrivacyManager:
                         and not verification["fresh"] and watchdog["ok"])
         verification["extended_by_watchdog"] = extended
         data["verification"] = verification
+        # Who the world actually sees. "exit_ip" has always meant the Proton hop, which is what the
+        # machine's *uplink* looks like; calling it the exit made a Tor-exit machine read as a
+        # datacenter one in the report. Name the hops explicitly and never present the uplink as
+        # the external exit.
+        live_tor = str((probe or {}).get("tor_exit_ip") or "").strip()
+        uplink = str(data.get("exit_ip") or "").strip()
+        if mode == "vpn+tor":
+            external, kind = live_tor, ("tor" if live_tor else "unknown")
+            if not live_tor:
+                external = str(data.get("tor_exit_ip") or "").strip()
+                kind = "tor" if external else "unknown"
+        else:
+            external, kind = uplink, ("vpn" if uplink else "unknown")
+        data["mode"] = mode
+        data["external_exit_ip"] = external
+        data["external_exit_kind"] = kind
+        data["external_exit_confirmed"] = bool(
+            kind == "tor" and verification["exit_proof"]["ok"] and verification["ok"])
+        data["vpn_uplink_ip"] = uplink if mode == "vpn+tor" else ""
+        data["exit_path"] = ("agent/browser -> Tor -> wireproxy -> Proton WireGuard -> internet"
+                             if mode == "vpn+tor" else
+                             "agent/browser -> wireproxy -> Proton WireGuard -> internet")
+        if live_tor:
+            # Prefer what a probe measured on this boot over the snapshot taken at apply time.
+            data["tor_exit_ip"] = live_tor
+        data["probes"] = {k: (probe or {}).get(k) for k in
+                          ("direct_egress", "vpn_exit_ip", "tor_exit_ip", "tor_confirmed",
+                           "proxy_bypass", "proxy_bypass_exit_ip", "dns_resolver_ip", "dns_tunneled",
+                           "ipv6_egress", "kill_switch", "kill_switch_failover", "webrtc")}
         data["watchdog"] = watchdog
         data["profile_matches"] = profile_matches
         data["ready"] = bool(data.get("ok")) and profile_matches and (verification["ok"] or extended)

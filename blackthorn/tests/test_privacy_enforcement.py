@@ -34,15 +34,18 @@ def _manager(**kw):
                           proton_endpoint="149.22.82.55:51820", mode="vpn", **kw)
 
 
-def _status_shell(*, boot="boot-1", report_boot="boot-1", verify=None, profile_id=None):
+def _status_shell(*, boot="boot-1", report_boot="boot-1", verify=None, profile_id=None,
+                  mode="vpn", tor_role=None):
     responses = {
         "/proc/sys/kernel/random/boot_id": {"stdout": boot + "\n", "exit_code": 0},
         "status.json": {"stdout": json.dumps({
-            "ok": True, "mode": "vpn", "tor_role": "dns", "kill_switch": True,
+            "ok": True, "mode": mode, "tor_role": tor_role or ("exit" if mode == "vpn+tor" else "dns"),
+            "kill_switch": True,
             "wireproxy": "up", "tor": "up", "privoxy": "down", "exit_ip": "149.22.82.57",
             "tor_exit_ip": "192.42.116.47", "dns": "127.0.0.1:5353", "boot_id": report_boot,
             "profile_sha": "sha-1",
-            "profile_id": profile_id if profile_id is not None else _manager().profile_id(),
+            "profile_id": profile_id if profile_id is not None else
+            (_tor_manager() if mode == "vpn+tor" else _manager()).profile_id(),
         }), "exit_code": 0},
         "disable_ipv6": {"stdout": "ipv6=1\nkatzenpost=0\nbridges=0\n", "exit_code": 0},
     }
@@ -384,3 +387,62 @@ def test_a_network_tool_that_arrives_during_start_waits_for_the_start_and_its_pr
     assert result["ok"] is True, "the call waits for the start instead of being refused"
     assert seen == {"state": "ON", "ready": True}, seen
     assert gate.overlaps == 0, "no second enforcement beside the one the start is running"
+
+
+def _tor_manager():
+    return PrivacyManager(proton_private_key="k" * 44, proton_peer_public_key="p" * 44,
+                          proton_endpoint="149.22.82.55:51820", mode="vpn+tor")
+
+
+def test_a_vpn_plus_tor_layer_without_a_tor_proof_is_not_verified():
+    """A pass without the exit address is not proof that the exit is Tor.
+
+    The report that made this test necessary had ``passed: true`` and nothing else: no
+    ``tor_confirmed``, no ``tor_exit_ip``. Read as a pass, it presented a Proton-only path as a
+    Tor exit. The gate has to refuse that.
+    """
+    blind = {"passed": True, "at": int(time.time()), "boot_id": "boot-1", "profile_sha": "sha-1",
+             "mode": "vpn+tor", "direct_egress": "blocked"}
+    state = asyncio.run(_tor_manager().status(_status_shell(verify=blind, mode="vpn+tor")))
+    assert state["applied"] is True
+    assert state["verified"] is False
+    assert state["ready"] is False
+    assert state["external_exit_confirmed"] is False
+    assert state["verification"]["exit_proof"]["ok"] is False
+    assert "tor_exit_ip" in state["verification"]["why"]
+
+
+def test_a_vpn_plus_tor_layer_with_a_tor_proof_reports_the_tor_exit_as_the_exit():
+    proof = {"passed": True, "at": int(time.time()), "boot_id": "boot-1", "profile_sha": "sha-1",
+             "mode": "vpn+tor", "direct_egress": "blocked", "vpn_exit_ip": "149.22.82.57",
+             "tor_exit_ip": "185.220.101.26", "tor_confirmed": True,
+             "proxy_bypass": "tor", "proxy_bypass_exit_ip": "185.220.101.96",
+             "dns_resolver_ip": "185.220.100.130", "dns_tunneled": True,
+             "ipv6_egress": "blocked", "kill_switch": True, "kill_switch_failover": "held"}
+    state = asyncio.run(_tor_manager().status(_status_shell(verify=proof, mode="vpn+tor")))
+    assert state["verified"] is True
+    assert state["external_exit_ip"] == "185.220.101.26"
+    assert state["external_exit_kind"] == "tor"
+    assert state["external_exit_confirmed"] is True
+    # The Proton address is the uplink, never the external exit.
+    assert state["vpn_uplink_ip"] == "149.22.82.57"
+    assert state["probes"]["proxy_bypass"] == "tor"
+    assert state["tor_exit_ip"] == "185.220.101.26"
+
+
+def test_a_vpn_plus_tor_layer_whose_unproxied_path_leaks_the_vpn_is_not_verified():
+    leak = {"passed": True, "at": int(time.time()), "boot_id": "boot-1", "profile_sha": "sha-1",
+            "mode": "vpn+tor", "tor_exit_ip": "185.220.101.26", "tor_confirmed": True,
+            "proxy_bypass": "leaked", "proxy_bypass_exit_ip": "149.22.82.57"}
+    state = asyncio.run(_tor_manager().status(_status_shell(verify=leak, mode="vpn+tor")))
+    assert state["verified"] is False
+    assert "proxy_bypass" in state["verification"]["why"]
+
+
+def test_vpn_mode_reports_the_vpn_address_as_the_exit():
+    fresh = {"passed": True, "at": int(time.time()), "boot_id": "boot-1", "profile_sha": "sha-1",
+             "direct_egress": "blocked", "tor_exit_ip": "192.42.116.47", "tor_confirmed": False}
+    state = asyncio.run(_manager().status(_status_shell(verify=fresh)))
+    assert state["external_exit_ip"] == "149.22.82.57"
+    assert state["external_exit_kind"] == "vpn"
+    assert state["vpn_uplink_ip"] == ""
