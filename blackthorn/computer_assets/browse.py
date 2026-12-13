@@ -449,7 +449,7 @@ TOR_CONTROL_PORT = 9051
 TOR_COOKIE_FILES = ("/workspace/privacy/tor-cookie",
                     os.path.expanduser("~/.config/tor/control_auth_cookie"),
                     "/run/tor/control.authcookie")
-CHALLENGE_ATTEMPTS = 2
+CHALLENGE_ATTEMPTS = 1
 PROBE_HOST = ("example.com", 443)
 SOCKS_BOOTSTRAP_WAIT_S = 15.0
 BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
@@ -1125,8 +1125,17 @@ class Session:
         # An optional url on any action keeps the old one-shot convenience (navigate, then act).
         if req.get("url") and action in ("open", "click", "type", "scroll", "screenshot",
                                          "accessibility", "tabs", "text", "html", "wait_for"):
-            response = _navigate(page, str(req["url"]), timeout_ms, notes)
-            status = response.status if response else None
+            try:
+                response = _navigate(page, str(req["url"]), timeout_ms, notes)
+                status = response.status if response else None
+            except Exception as exc:
+                # A page that is slow to signal 'load' still has a document, and through an exit
+                # that is being throttled that is the difference between "no answer" and "here is
+                # what the site said". Anything other than a timeout is a real failure.
+                if not _is_timeout(exc):
+                    raise
+                notes.append("the page did not finish loading; reporting what it had so far")
+                response = None
 
         if action == "open":
             page.wait_for_timeout(int(req.get("wait_ms") or 500))

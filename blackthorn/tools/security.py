@@ -313,7 +313,9 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     # Warm path: one round trip to the session that is already running. A session lives for
     # 30 idle minutes, so every step after the first is a sub-second call instead of a browser
     # launch, and — the actual point — the page from the previous step is still there.
-    result = await _browse_send(ctx, request)
+    # One request can now cost a challenge-driven rebuild on a fresh exit, so the call is given
+    # room to finish rather than being cut off mid-recovery.
+    result = await _browse_send(ctx, request, timeout=300.0)
     if result is None or result.get("error_kind") == "no_session":
         started = await _browse_start(ctx)
         if not started.get("ok"):

@@ -443,3 +443,51 @@ def test_a_challenge_that_cannot_be_rotated_is_reported_as_it_is(monkeypatch):
     result = session.execute({"action": "open", "url": "https://www.armorcode.com/blog/x"})
     assert calls["act"] == 1                  # nothing was retried without a new exit
     assert result["title"] == "Just a moment..."
+
+
+def test_a_page_that_never_finishes_loading_still_reports_what_it_has():
+    """A throttled exit must not turn a half-loaded page into "the site is unreachable"."""
+    session = _bare_session()
+    page = _SlowPage()
+    session.page = page
+    session._act = browse.Session._act.__get__(session, browse.Session)
+    result = session._act({"action": "open", "url": "https://www.armorcode.com/blog/x",
+                           "timeout_ms": 3000}, [], 0.0)
+    assert result["ok"] is True
+    assert result["title"] == "Just a moment..."
+    assert any("did not finish loading" in note for note in result["notes"])
+    assert "captcha" in result
+
+
+class _SlowPage:
+    """A page whose navigation times out but whose document is already readable."""
+
+    url = "https://www.armorcode.com/blog/x"
+
+    def set_default_timeout(self, value):
+        pass
+
+    def goto(self, url, wait_until="load", timeout=None):
+        raise TimeoutError(f"Page.goto: Timeout {timeout}ms exceeded")
+
+    def wait_for_timeout(self, value):
+        pass
+
+    def title(self):
+        return "Just a moment..."
+
+    def evaluate(self, script, *args):
+        if "innerText" in script:
+            return "Just a moment... checking your browser"
+        return []
+
+    def query_selector(self, selector):
+        return object()
+
+    def is_closed(self):
+        return False
+
+
+def test_the_error_kind_for_a_plain_timeout_is_unchanged():
+    assert browse._is_timeout(TimeoutError("Page.goto: Timeout 25000ms exceeded")) is True
+    assert browse._is_dns_error(TimeoutError("Page.goto: Timeout 25000ms exceeded")) is False
