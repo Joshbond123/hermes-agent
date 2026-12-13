@@ -243,11 +243,10 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
             # A run is a task inside this process, so a deploy or a crash ends it mid-task. The
             # conversation, the plan and every tool result are already stored, so the task is
             # continued instead of being left as an "interrupted" row the user has to notice.
-            if swept:
-                from .resume import resume_after_restart
-                resume_task = asyncio.create_task(resume_after_restart(bt))
-            else:
-                resume_task = None
+            # Always look: a row can already be 'interrupted' (a run cancelled by the last
+            # process's shutdown) without this startup having swept anything.
+            from .resume import resume_after_restart
+            resume_task = asyncio.create_task(resume_after_restart(bt))
         except Exception as exc:  # the UI reports storage trouble per request; the process must still come up
             resume_task = None
             log.error("storage not ready at startup: %s", exc)

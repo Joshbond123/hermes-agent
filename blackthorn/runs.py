@@ -22,6 +22,10 @@ class Run:
         self.last_emit = self.created
         self.events: List[Dict[str, Any]] = []
         self.cancel_event = asyncio.Event()
+        # A cancel the *user* asked for ends the task. A cancel that comes from the process shutting
+        # down does not: the task is merely interrupted and the next start continues it. Conflating
+        # the two is why a deploy left the owner with a dead task and a "cancelled" row.
+        self.closing = False
         self.task: Optional[asyncio.Task] = None
         self.done = False
         self.status = "running"
@@ -127,6 +131,7 @@ class RunManager:
         tasks = []
         for run in self._runs.values():
             if not run.done and run.task is not None:
+                run.closing = True
                 run.cancel_event.set()
                 run.task.cancel()
                 tasks.append(run.task)

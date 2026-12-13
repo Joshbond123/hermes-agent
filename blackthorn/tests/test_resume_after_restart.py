@@ -101,3 +101,20 @@ async def test_the_resume_budget_is_spent_it_does_not_grow_forever(stack):
     say = __import__("blackthorn.tests.fakes", fromlist=["say"]).say
     stack.backend.queue([*say("Continuing.")])
     assert await _resume(stack) == []
+
+
+def test_a_shutdown_is_not_a_user_cancel():
+    """A deploy cancels the task; that must be recorded as interrupted so it can be continued."""
+    import asyncio
+    from blackthorn.runs import RunManager
+
+    async def scenario():
+        runs = RunManager()
+        run = runs.create("studio-x", "m-x")
+        run.task = asyncio.ensure_future(asyncio.sleep(30))
+        await runs.shutdown()
+        return run
+
+    run = asyncio.run(scenario())
+    assert run.closing is True, "shutdown must be distinguishable from a user cancel"
+    assert run.cancel_event.is_set()

@@ -1019,7 +1019,10 @@ class AgentRun:
             await self._run_with_recovery()
             status = "length" if self.finish_reason == "length" else "stop"
         except asyncio.CancelledError:
-            status = "cancelled" if self.run.cancel_event.is_set() else "interrupted"
+            # The process going down is not the user changing their mind: an interrupted task is
+            # continued by the next start (see blackthorn/resume.py), a cancelled one is not.
+            cancelling = self.run.cancel_event.is_set() and not getattr(self.run, "closing", False)
+            status = "cancelled" if cancelling else "interrupted"
         except RunFailure as exc:
             status, error = "error", {"code": exc.code, "message": exc.message, "retryable": exc.retryable}
         except RouteError as exc:
