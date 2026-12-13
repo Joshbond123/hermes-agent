@@ -491,3 +491,13 @@ class _SlowPage:
 def test_the_error_kind_for_a_plain_timeout_is_unchanged():
     assert browse._is_timeout(TimeoutError("Page.goto: Timeout 25000ms exceeded")) is True
     assert browse._is_dns_error(TimeoutError("Page.goto: Timeout 25000ms exceeded")) is False
+
+
+def test_the_exit_can_be_pinned_or_disabled_for_a_diagnosis(ports, monkeypatch):
+    ports["open"] = {9050, 8118}
+    monkeypatch.setenv("BROWSE_PROXY", "off")
+    assert browse._browse_proxy([]) == {}
+    monkeypatch.setenv("BROWSE_PROXY", "socks")
+    assert browse._browse_proxy([]) == {"server": "socks5://127.0.0.1:9050"}
+    monkeypatch.setenv("BROWSE_PROXY", "http")
+    assert browse._browse_proxy([]) == {"server": "http://127.0.0.1:8118"}

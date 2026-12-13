@@ -535,9 +535,18 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
     HTTP proxy answers, after its own canary. ``prefer`` puts one family first, which is how a
     resolution failure is retried on the other exit instead of being replayed.
     """
+    # An operator (or a diagnosis) can pin the exit: BROWSE_PROXY=http, =socks, or =off.
+    override = (os.environ.get("BROWSE_PROXY") or "").strip().lower()
+    if override in ("off", "direct", "none"):
+        if notes is not None:
+            notes.append("the browser is going out directly: its proxy was disabled by configuration")
+        return {}
+    if override in ("http", "socks"):
+        order = [override]
+    else:
+        order = ["socks", "http"] if prefer == "socks" else ["http", "socks"]
     http_ports = [port for port in HTTP_PROXY_PORTS if _port_open(port)]
     socks_ready = _port_open(SOCKS_PORT)
-    order = ["socks", "http"] if prefer == "socks" else ["http", "socks"]
 
     def http_choice(first: bool) -> dict | None:
         for port in http_ports:
