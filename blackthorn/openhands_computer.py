@@ -870,8 +870,15 @@ class OpenHandsComputer:
             return {"ok": False, "error": type(exc).__name__}
 
     async def _browser_ready_async(self, marker: str) -> bool:
+        """Is a working browser already on this machine?
+
+        Existence is the signal, not size: the marker is written by the browser daemon once the
+        browser is up, and an earlier build wrote it as an empty file. Requiring content made a
+        provisioned machine look cold on every attach, which restarted the install beside the
+        browser that was already running.
+        """
         try:
-            check = await self._shell.exec(f"test -s {marker} && echo ready", timeout=20)
+            check = await self._shell.exec(f"test -e {marker} && echo ready", timeout=20)
         except Exception:  # noqa: BLE001 - an unreadable machine is simply "not ready"
             return False
         return "ready" in str(check.get("output") or check.get("stdout") or "")
