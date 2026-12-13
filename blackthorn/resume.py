@@ -41,7 +41,7 @@ RESUME_TEXT = (
 
 # What the last sweep saw and did. Exposed by GET /api/chat/resume so "why did nothing resume?"
 # has an answer that does not require reading the host's logs (this deployment cannot).
-LAST: Dict[str, Any] = {"at": 0.0, "candidates": [], "resumed": [], "errors": []}
+LAST: Dict[str, Any] = {"hook_at": 0.0, "at": 0.0, "candidates": [], "resumed": [], "errors": []}
 
 
 def _resume_key(session_id: str) -> str:
@@ -172,6 +172,7 @@ async def resume_after_restart(services: Any, *, delays: Sequence[float] = (20.0
     and the task sat there interrupted with no second chance. The sweep now retries a few times,
     and stops as soon as there is nothing left to continue.
     """
+    LAST["hook_at"] = time.time()
     resumed: List[str] = []
     waited = 0.0
     for target in delays:

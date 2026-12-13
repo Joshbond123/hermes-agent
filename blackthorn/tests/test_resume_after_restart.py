@@ -118,3 +118,12 @@ def test_a_shutdown_is_not_a_user_cancel():
     run = asyncio.run(scenario())
     assert run.closing is True, "shutdown must be distinguishable from a user cancel"
     assert run.cancel_event.is_set()
+
+
+async def test_the_startup_hook_always_records_that_it_ran(stack):
+    """Live, the hook never ran and nothing said so; it now records its own start."""
+    from blackthorn import resume as resume_mod
+
+    resume_mod.LAST["hook_at"] = 0.0
+    await resume_mod.resume_after_restart(stack.services, delays=(0.0,))
+    assert resume_mod.LAST["hook_at"] > 0, resume_mod.LAST

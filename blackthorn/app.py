@@ -235,20 +235,19 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Scheduled before anything that can fail. A run is a task inside this process, so a deploy
+        # or a crash ends it mid-task; the conversation, the plan and every tool result are already
+        # stored, so the task is continued instead of being left as an "interrupted" row the owner
+        # has to notice. Measured live: hung off the storage block below, it never ran at all when
+        # that block raised - the task then waited for ever.
+        from .resume import resume_after_restart
+        resume_task = asyncio.create_task(resume_after_restart(bt))
         try:
             await bt.store.ensure_schema()
             swept = await bt.store.sweep_interrupted()
             if swept:
                 log.warning("marked %s unfinished response(s) from a previous process as interrupted", swept)
-            # A run is a task inside this process, so a deploy or a crash ends it mid-task. The
-            # conversation, the plan and every tool result are already stored, so the task is
-            # continued instead of being left as an "interrupted" row the user has to notice.
-            # Always look: a row can already be 'interrupted' (a run cancelled by the last
-            # process's shutdown) without this startup having swept anything.
-            from .resume import resume_after_restart
-            resume_task = asyncio.create_task(resume_after_restart(bt))
         except Exception as exc:  # the UI reports storage trouble per request; the process must still come up
-            resume_task = None
             log.error("storage not ready at startup: %s", exc)
         if bt.colab is not None:
             # The route resolver reads Colab's live endpoint synchronously. Load it before the
@@ -266,10 +265,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
         if overlay_status().get("active"):
             log.error("INTEGRITY: a code overlay was extracted over the checkout at build time; running code may differ from Git")
         gpu_task = None
-        gpu_task = None
         if bt.gpu is not None:
-            import asyncio
-
             async def _kaggle_health_loop() -> None:
                 """Keep the served model's health current, and recover it when it stops answering.
 
@@ -299,8 +295,6 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
         tools_task = None
         privacy_task = None
         if bt.power is not None:
-            import asyncio
-
             async def _computer_power_loop() -> None:
                 """Automatic power management: adopt a running sandbox, pause it when genuinely idle.
 
