@@ -1076,9 +1076,15 @@ class Session:
                         # (SOCKS after an HTTP failure) covers a proxy that is simply down.
                         used = "socks" if str(self.proxy.get("server", "")).startswith("socks") else "http"
                         self.proxy_preference = "http" if used == "socks" else "socks"
+                        # A name that will not resolve through the proxy is usually the exit's
+                        # resolver or a circuit that has gone bad, so ask for a new circuit as
+                        # well as the other proxy family before trying the page again.
+                        rotated = _rotate_tor_exit()
                         self._recover(notes, f"the browser could not resolve the name {_host_hint(req)} "
                                              f"through the {used.upper()} proxy; it was rebuilt on the "
-                                             f"{self.proxy_preference.upper()} proxy and the page tried again")
+                                             f"{self.proxy_preference.upper()} proxy"
+                                             + (" after asking Tor for a fresh circuit" if rotated else "")
+                                             + " and the page tried again")
                     self.restart(notes)
                     continue
                 if _is_dns_error(exc) and self.recovery_notes:

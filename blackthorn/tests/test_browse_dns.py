@@ -215,7 +215,9 @@ def _bare_session() -> browse.Session:
     return session
 
 
-def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
+def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy(monkeypatch):
+    rotated = []
+    monkeypatch.setattr(browse, "_rotate_tor_exit", lambda *a, **k: rotated.append(True) or True)
     session = _bare_session()
     calls = {"act": 0, "restart": [], "notes": []}
 
@@ -239,6 +241,7 @@ def test_a_name_failure_rebuilds_the_session_on_the_resolving_proxy():
     # The note names the host that failed, so a failure in the field is diagnosable.
     assert any("could not resolve the name www.armorcode.com" in note for note in calls["notes"])
     assert session.recovery_notes and "HTTP proxy" in session.recovery_notes[0]
+    assert rotated, "a name failure must also ask for a fresh circuit"
 
 
 def test_a_name_failure_on_a_non_navigation_action_is_reported_not_retried():
