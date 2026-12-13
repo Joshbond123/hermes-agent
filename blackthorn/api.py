@@ -493,6 +493,13 @@ async def chat_resume(request: Request):
     return {"ok": True, "resumed": resumed}
 
 
+@router.get("/api/chat/resume")
+async def chat_resume_state(request: Request):
+    """What the last resume sweep saw and did, so "nothing resumed" is answerable."""
+    from . import resume as resume_mod
+    return {"last": dict(resume_mod.LAST)}
+
+
 @router.get("/api/chat/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request, after: int = Query(0, ge=0)):
     s = svc(request)

@@ -3,9 +3,9 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "8d3bcd8615de1ddf7de74402545dfe44ddf97c0115c2f88f647c018cecfa1087",
+  "blackthorn/__init__.py": "afc7900420a2e1cd81e7c6a670738a5003d70b2707ff6dd2c6ae48d2f7a8f504",
   "blackthorn/agent.py": "93e71ad1c4a6c3aba40a7f55094be38840c9aee451176bc37c850540dba1c482",
-  "blackthorn/api.py": "fc727992055ad3d4a1c263be96ada8a6e11d6f624edb6d0b2405889d217c19f7",
+  "blackthorn/api.py": "f4e88efafbf7b66022660ea78f92a103f048e2bffe45cff9e6666d8e387b8cd7",
   "blackthorn/app.py": "ac9991815bf10c8ce4fbff44f87a8a7827182f336744ca43a6d4f93a534a61a2",
   "blackthorn/auth.py": "ce7ed339d4e430f23f5a0288b958b0abeebd6e4a25781a1fd9ae82a5413caacf",
   "blackthorn/browser_bundle.py": "154cc1572869c058c1ab71c1782a4303e6c226b9b12b1fa220f5a554f740bb36",
@@ -46,7 +46,7 @@
   "blackthorn/privacy.py": "af59439044efb7f76568e1aeba7a70d75a6d856660fdcd5a56ff0034e239aa1f",
   "blackthorn/prompts.py": "a81db52e4a340b361b45534da824734559d7b0f09801332c28713ef00a9eabf0",
   "blackthorn/recovery.py": "a48158ac504e79325ed2f2337cafabfc3bc78c6553ce3d545fb4e023c315510e",
-  "blackthorn/resume.py": "63fbe00b4b7173e19fb7705f6854385b6a288a20edb2e98abae85237127c1443",
+  "blackthorn/resume.py": "0d7a17c225e274ab0d6ae70d699aeea5b1d80b51dbf9d8762eb08569eb97e353",
   "blackthorn/route.py": "5274862bc7c70de1a35034f162560feeb99d1f6a5e416b3bfbb6721efd2426ef",
   "blackthorn/runs.py": "0bf90a149122f48f3052d73e492c308b8c78bf46be961718391fdcb2e3d1b7d2",
   "blackthorn/scripts/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -89,5 +89,5 @@
   "blackthorn/version.py": "a3e10b7f2f39b4d9374851f0c9eb11bb878f68c35925994f623db312cf433ffe",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.17.5"
+ "version": "5.17.6"
 }

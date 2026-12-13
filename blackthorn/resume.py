@@ -18,7 +18,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +37,11 @@ RESUME_TEXT = (
     "repeat a step whose result you can already see, and do not re-announce a plan you already "
     "started. If you need a result that is missing, run only that step."
 )
+
+
+# What the last sweep saw and did. Exposed by GET /api/chat/resume so "why did nothing resume?"
+# has an answer that does not require reading the host's logs (this deployment cannot).
+LAST: Dict[str, Any] = {"at": 0.0, "candidates": [], "resumed": [], "errors": []}
 
 
 def _resume_key(session_id: str) -> str:
@@ -117,7 +122,10 @@ async def resume_orphaned_turns(services: Any, *, now: Optional[float] = None) -
 
     store, runs = services.store, services.runs
     resumed: List[str] = []
-    for candidate in await _cut_sessions(store):
+    LAST.update({"at": time.time(), "candidates": [], "resumed": [], "errors": []})
+    candidates = await _cut_sessions(store)
+    LAST["candidates"] = [c["id"] for c in candidates]
+    for candidate in candidates:
         if len(resumed) >= MAX_SESSIONS:
             break
         sid = candidate["id"]
@@ -151,14 +159,33 @@ async def resume_orphaned_turns(services: Any, *, now: Optional[float] = None) -
             log.warning("resume: continuing the interrupted task in %s", sid)
         except Exception as exc:  # noqa: BLE001 - a rescue that fails must stay quiet
             log.warning("resume: %s could not be continued: %s: %s", sid, type(exc).__name__, str(exc)[:160])
+            LAST["errors"].append(f"{sid}: {type(exc).__name__}: {str(exc)[:200]}")
+    LAST["resumed"] = list(resumed)
     return resumed
 
 
-async def resume_after_restart(services: Any, *, delay_s: float = 20.0) -> List[str]:
-    """The startup hook: let the process finish coming up, then continue what a restart cut off."""
-    await asyncio.sleep(max(0.0, delay_s))
-    try:
-        return await resume_orphaned_turns(services)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("resume: startup sweep failed: %s: %s", type(exc).__name__, str(exc)[:160])
-        return []
+async def resume_after_restart(services: Any, *, delays: Sequence[float] = (20.0, 70.0, 160.0)) -> List[str]:
+    """The startup hook: continue what a restart cut off, retrying while the app warms up.
+
+    One shot at +20s was not enough on the live service: the first sweep ran before the route
+    resolver could answer, the per-session failure was caught (a rescue must never crash startup),
+    and the task sat there interrupted with no second chance. The sweep now retries a few times,
+    and stops as soon as there is nothing left to continue.
+    """
+    resumed: List[str] = []
+    waited = 0.0
+    for target in delays:
+        await asyncio.sleep(max(0.0, float(target) - waited))
+        waited = float(target)
+        try:
+            resumed = await resume_orphaned_turns(services)
+        except Exception as exc:  # noqa: BLE001 - a failed rescue is reported, never fatal
+            log.warning("resume: startup sweep failed: %s: %s", type(exc).__name__, str(exc)[:160])
+            resumed = []
+        try:
+            await services.store.set_setting("bt_resume_last", json.dumps(LAST))
+        except Exception:  # noqa: BLE001 - bookkeeping only
+            pass
+        if resumed or not LAST.get("candidates"):
+            return resumed
+    return resumed
