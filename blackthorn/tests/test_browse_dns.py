@@ -266,3 +266,31 @@ def test_the_error_reply_carries_what_the_recovery_attempted():
     assert "HTTP proxy" in session.recovery_notes[0]
     # The one-shot path reports this list, so the note survives the raise.
     assert any("HTTP proxy" in note for note in session.launch_notes)
+
+
+@pytest.mark.asyncio
+async def test_a_resolution_failure_reports_what_was_tried():
+    """The agent reads the failure text, so the recovery attempt has to be in it."""
+    from blackthorn.tools import security as sec
+
+    reply = ('{"ok": false, "error_kind": "dns", "error": "Page.goto: NS_ERROR_UNKNOWN_HOST", '
+             '"notes": ["the browser could not resolve the name www.armorcode.com; it was rebuilt '
+             'on the HTTP proxy that resolves names"]}')
+
+    class Computer:
+        async def call(self, path, payload=None, *, method="POST", timeout=90.0, idempotent=True):
+            if path == "/computer/write_file":
+                return {"ok": True, "path": payload["path"], "bytes": 1}
+            if "test -s" in str(payload.get("command") or ""):
+                return {"ok": True, "exit_code": 0, "output": "present"}
+            return {"ok": True, "exit_code": 0, "output": reply}
+
+    class Ctx:
+        computer = Computer()
+
+    sec._BROWSE_SYNCED.clear()
+    result = await sec.browse({"action": "open", "url": "https://www.armorcode.com/blog/x"}, Ctx())
+    assert result.ok is False
+    assert "browse dns" in result.content
+    assert "rebuilt on the HTTP proxy" in result.content
+    assert result.data["kind"] == "browser_dns"

@@ -336,8 +336,12 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
             kind = "dependency"
             detail = ("the browser could not start on the computer after automatic repair "
                       f"({detail[:180]}). Notes: {'; '.join(result.get('notes') or [])[:200] or 'none'}")
-        return _fail(f"browse {kind}: {detail}",
-                     data={"kind": "browser_" + kind, "notes": "; ".join(result.get("notes") or [])[:400]})
+        # Whatever the browser did to recover travels with the failure: without it an
+        # unknown-host error reads as "the site is unreachable" when the real answer may be
+        # "the browser was rebuilt on another exit and the name still did not resolve".
+        recovery = "; ".join(str(note) for note in (result.get("notes") or []))[:400]
+        return _fail(f"browse {kind}: {detail}" + (f" | notes: {recovery}" if recovery else ""),
+                     data={"kind": "browser_" + kind, "notes": recovery})
 
     notes.extend(str(note) for note in (result.get("notes") or []))
     note_text = f" | notes: {'; '.join(notes)}" if notes else ""
