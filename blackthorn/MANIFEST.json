@@ -3,7 +3,7 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "84e6e049ec59f2c94f6baa7f68994502ff1c8a44f1f43b32c4f11c0d6cd4ca14",
+  "blackthorn/__init__.py": "43cfec7d1868ae67e3532a21482ba430def5919eacfcd48d93a164bed3d7fa27",
   "blackthorn/agent.py": "93e71ad1c4a6c3aba40a7f55094be38840c9aee451176bc37c850540dba1c482",
   "blackthorn/api.py": "ebc44f4098bd219800cd80f7d3dde09dfe0840fd8a6ef896995c8464e27a52b1",
   "blackthorn/app.py": "e43f508013fac3149e2c3557c1ff42df160f9bafabd7f1a4516d71f2c59fc176",
@@ -27,7 +27,7 @@
   "blackthorn/computer_assets/sample_triage.py": "7b34f03d865799489badcef4468600c22b055c8b3bca9c528b994c7ba0956d74",
   "blackthorn/computer_assets/skillctl.py": "da12ef9c120a411ae923cce929d2a37aaf56b508d453444ccb2642a147ca2a62",
   "blackthorn/computer_assets/tools/bt-skills.py": "279034c53a7bb940a022ea408e0553b04d030cf58cc667dc0bc145ba38d75427",
-  "blackthorn/computer_assets/tools/provision.sh": "c1cd58274be0b24a55ce08b84fbae576730426138796c982ef0c44bf632235d3",
+  "blackthorn/computer_assets/tools/provision.sh": "dda0e974adc740ed5639d5e50dacce321c5605fd264472fca55af9d9d2eb26ec",
   "blackthorn/computer_drive.py": "c320b488954076948df9fcf8a69f9cc6817a1b67a7b0843d218babb6436aaa2e",
   "blackthorn/computer_tools.py": "47d4ffb5d72b3cf8f601cd77246b0bf41a2e795bdfd2018481acf1feb68840c8",
   "blackthorn/config.py": "a9f09000335ea6b09c976f433048fae6269bc3097610fa66a2a3f85e60dd2e72",
@@ -91,5 +91,5 @@
   "blackthorn/warp.py": "5b253b9fbf6f4c5b54be1c4b61ef8d25721d3f543f4f2453a8270e9e36fe3e81",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.18.4"
+ "version": "5.18.5"
 }

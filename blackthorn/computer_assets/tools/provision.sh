@@ -76,6 +76,43 @@ install_packages() {
   fi
 }
 
+# ProjectDiscovery tools are not in Debian, so they are pinned here: a release archive, extracted
+# into /usr/local/bin. They were installed by hand on a live machine and vanished with the sandbox,
+# which is exactly the "the agent installed it and it is gone" complaint. Binary first, then a
+# version check: a half-downloaded archive must never count as installed.
+install_release_binary() {
+  local name="$1" url="$2" tmp
+  command -v "$name" >/dev/null 2>&1 && { say "present $name ($("$name" -version 2>/dev/null | head -1))"; return 0; }
+  tmp="$(mktemp -d)"
+  say "download $name"
+  if ! curl -sSL --retry 3 --retry-delay 2 -o "$tmp/pkg" "$url" >>"$LOG" 2>&1; then
+    say "download failed: $name"; rm -rf "$tmp"; return 1
+  fi
+  case "$url" in
+    *.zip)
+      command -v unzip >/dev/null 2>&1 || as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip >>"$LOG" 2>&1
+      unzip -o -j "$tmp/pkg" -d "$tmp/x" >>"$LOG" 2>&1 ;;
+    *) mkdir -p "$tmp/x" && tar xzf "$tmp/pkg" -C "$tmp/x" >>"$LOG" 2>&1 ;;
+  esac
+  local f
+  f="$(find "$tmp/x" -maxdepth 2 -type f -name "$name" | head -1)"
+  if [ -z "${f:-}" ]; then say "no $name binary inside the archive"; rm -rf "$tmp"; return 1; fi
+  as_root install -m 755 "$f" "/usr/local/bin/$name" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  if command -v "$name" >/dev/null 2>&1; then
+    say "installed $name: $("$name" -version 2>/dev/null | head -1)"
+    DID_WORK=1
+    return 0
+  fi
+  say "installed but not on PATH: $name"
+  return 1
+}
+
+install_release_binaries() {
+  install_release_binary nuclei \
+    "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_amd64.zip"
+}
+
 install_repos() {
   local name url sub dir
   while IFS='|' read -r name url sub dir; do
@@ -229,6 +266,7 @@ case "${1:-ensure}" in
     say "ensure start"
     pk="$(install_packages)"
     [ -n "$pk" ] && DID_WORK=1
+    install_release_binaries
     install_repos
     link_skills
     write_index

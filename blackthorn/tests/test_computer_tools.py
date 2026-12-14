@@ -559,3 +559,12 @@ async def test_replay_drops_ledger_entries_this_machine_never_had():
     payload = shell.rewritten.split("printf %s '")[1].split("'")[0]
     ledger = json.loads(base64.b64decode(payload))
     assert ledger["pip"] == [] and "figlet" not in ledger["apt"]
+
+
+def test_nuclei_is_installed_by_the_provisioner_not_by_hand():
+    """Live, nuclei was installed by the agent into /usr/local/bin and vanished with the sandbox."""
+    script = (ASSETS / "provision.sh").read_text()
+    assert "install_release_binary nuclei" in script
+    assert "nuclei_3.11.1_linux_amd64.zip" in script, "the release must be pinned, not 'latest'"
+    assert 'command -v "$name"' in script, "a download is not an install until the binary answers"
+    assert "install_release_binaries" in script.split("ensure)")[1], "boot must call it"
