@@ -57,7 +57,11 @@ LISTS = {
     ),
 }
 MAX_CANDIDATES = 200
-PROBE_TIMEOUT = 12.0
+# A quick pass gets the first exit in under a minute; the deep pass fills the pool behind it.
+QUICK_LIMIT = 60
+QUICK_WORKERS = 40
+MIN_POOL = 5
+PROBE_TIMEOUT = 8.0
 # Free public proxies die within the hour, so the pool is re-probed well before it is empty.
 REFRESH_AFTER_S = 3600
 # The serving loop re-probes the lists in the background. Tests turn it off: a thread that outlives
@@ -181,6 +185,9 @@ class Pool:
         self.entries: List[Dict[str, Any]] = []
         self.index = 0
         self.updated = 0.0
+        # Set when a connection had to fall back to the Tor exit: the pool is depleted or rotten,
+        # and the refresher must not wait for its timer.
+        self.need_refresh = False
         self.load()
 
     def load(self) -> None:
@@ -189,6 +196,12 @@ class Pool:
                 data = json.load(handle)
             self.entries = [e for e in data.get("entries") or [] if e.get("host") and e.get("port")]
             self.updated = float(data.get("updated") or 0)
+            # The index is part of the state: a rotation that is not written down is reported as
+            # "still the old exit" while every new connection uses the new one.
+            try:
+                self.index = int(data.get("index") or 0) % max(1, len(self.entries))
+            except Exception:  # noqa: BLE001
+                self.index = 0
         except Exception:
             self.entries, self.updated = [], 0.0
 
@@ -197,7 +210,7 @@ class Pool:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump({"updated": self.updated, "entries": self.entries}, handle)
+                json.dump({"updated": self.updated, "index": self.index, "entries": self.entries}, handle)
             os.replace(tmp, self.path)
             # The hop may run as root while the panel and the shell read this file as the agent
             # user; a 0600 pool reads as "no proxies verified" from a plain shell.
@@ -217,13 +230,19 @@ class Pool:
             return
         if mtime <= getattr(self, "_loaded_mtime", 0.0):
             return
-        entries, updated = self.entries, self.updated
+        entries, updated, index = self.entries, self.updated, self.index
         self.load()
         self._loaded_mtime = mtime
         if not self.entries:
-            self.entries, self.updated = entries, updated
-        elif [e.get("exit_ip") for e in self.entries] != [e.get("exit_ip") for e in entries]:
-            log(f"pool reloaded from disk: {len(self.entries)} verified exit(s), next {self.entries[0].get('host')}")
+            self.entries, self.updated, self.index = entries, updated, index
+            return
+        if ([e.get("exit_ip") for e in self.entries] != [e.get("exit_ip") for e in entries]
+                or self.index != index):
+            # A rotate run from the shell (or by privacy.sh) writes the new index here. Without
+            # adopting it the CLI says "rotated" while this process keeps using the old exit -
+            # measured live: status said 118.69.117.165 and the world still saw 27.112.79.97.
+            current = (self.entries[self.index % len(self.entries)] or {}).get("exit_ip")
+            log(f"pool reloaded from disk: {len(self.entries)} verified exit(s), next {current}")
 
     def current(self) -> Optional[Dict[str, Any]]:
         self._reload_if_changed()
@@ -237,7 +256,9 @@ class Pool:
             if len(self.entries) < 2:
                 return self.entries[0] if self.entries else None
             self.index = (self.index + 1) % len(self.entries)
-            return self.entries[self.index]
+            entry = self.entries[self.index]
+        self.save()
+        return entry
 
     def drop(self, entry: Dict[str, Any]) -> None:
         with self.lock:
@@ -329,37 +350,45 @@ def probe(kind: str, host: str, port: int, tor: Tuple[str, int]) -> Optional[Dic
     return None
 
 
-def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES) -> List[Dict[str, Any]]:
+def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
+            workers: int = 24, want: int = 8) -> List[Dict[str, Any]]:
     import concurrent.futures as futures
 
     candidates: List[Tuple[str, str, int]] = []
     seen = set()
-    for kind, urls in LISTS.items():
-        for url in urls:
-            text = ""
-            for attempt in (lambda: urllib.request.urlopen(url, timeout=40).read().decode("utf-8", "ignore"),
-                            lambda: http_get(url, tor)):
-                try:
-                    text = attempt()
-                except Exception:
-                    continue
-                if text:
-                    break
-            if not text:
-                log("could not fetch", url)
+
+    def fetch(url: str) -> Tuple[str, str]:
+        for attempt in (lambda: urllib.request.urlopen(url, timeout=40).read().decode("utf-8", "ignore"),
+                        lambda: http_get(url, tor)):
+            try:
+                text = attempt()
+            except Exception:
                 continue
-            for line in text.splitlines()[:limit]:
-                line = line.strip()
-                if line.count(":") != 1:
-                    continue
-                host, _, port = line.partition(":")
-                if not port.isdigit() or line in seen:
-                    continue
-                seen.add(line)
-                candidates.append((kind, host, int(port)))
+            if text:
+                return url, text
+        log("could not fetch", url)
+        return url, ""
+
+    # The four lists are fetched in parallel. Sequentially, each of them could burn its whole
+    # timeout before the first probe ran, which put the first verified exit five minutes away.
+    urls_all = [(kind, url) for kind, urls in LISTS.items() for url in urls]
+    import concurrent.futures as futures
+
+    with futures.ThreadPoolExecutor(max_workers=len(urls_all)) as pool_fetch:
+        fetched = list(pool_fetch.map(lambda pair: (pair[0], *fetch(pair[1])), urls_all))
+    for kind, _url, text in fetched:
+        for line in text.splitlines()[:limit]:
+            line = line.strip()
+            if line.count(":") != 1:
+                continue
+            host, _, port = line.partition(":")
+            if not port.isdigit() or line in seen:
+                continue
+            seen.add(line)
+            candidates.append((kind, host, int(port)))
     log(f"probing {len(candidates)} candidates through tor")
     found: List[Dict[str, Any]] = []
-    with futures.ThreadPoolExecutor(max_workers=20) as executor:
+    with futures.ThreadPoolExecutor(max_workers=workers) as executor:
         jobs = {executor.submit(probe, kind, host, port, tor): (kind, host, port)
                 for kind, host, port in candidates}
         for job in futures.as_completed(jobs, timeout=600):
@@ -370,7 +399,16 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES) -> Li
             if result:
                 found.append(result)
                 log("verified exit", result["host"], result["port"], "->", result["exit_ip"])
-                if len(found) >= 8:
+                # Publish as soon as anything is verified: a sweep of 600 candidates takes minutes,
+                # and until the pool is non-empty the machine exits at a Tor exit. The first good
+                # proxy is worth having immediately, the rest can arrive behind it.
+                if len(pool.entries) < MIN_POOL:
+                    with pool.lock:
+                        pool.entries = list(found)
+                        pool.index = 0
+                        pool.updated = time.time()
+                    pool.save()
+                if len(found) >= want:
                     break
     if found:
         with pool.lock:
@@ -381,15 +419,70 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES) -> Li
     return found
 
 
+def refresher_tick(pool: Pool, tor: Tuple[str, int]) -> str:
+    """One pass of pool upkeep: refill when due, otherwise re-verify what is already there."""
+    due = (pool.need_refresh or len(pool.entries) < MIN_POOL
+           or time.time() - pool.updated > REFRESH_AFTER_S)
+    if due:
+        pool.need_refresh = False
+        refresh(pool, tor, limit=QUICK_LIMIT, workers=QUICK_WORKERS, want=MIN_POOL)
+        return "refresh"
+    if time.time() - getattr(pool, "_checked_exits", 0.0) > 600:
+        # Free proxies die within the hour. Re-verify the pool so a rotation does not hand the
+        # machine a corpse, and so the pool describes reality rather than a list scanned long ago.
+        pool._checked_exits = time.time()
+        verify_pool(pool, tor)
+        return "verify"
+    return "idle"
+
+
+def verify_pool(pool: Pool, tor: Tuple[str, int]) -> None:
+    """Re-probe the entries already in the pool and drop the ones that stopped answering."""
+    import concurrent.futures as futures
+
+    with pool.lock:
+        entries = list(pool.entries)
+    if not entries:
+        return
+    keep: List[Dict[str, Any]] = []
+    with futures.ThreadPoolExecutor(max_workers=min(8, len(entries))) as executor:
+        jobs = {executor.submit(probe, e.get("kind", "socks5"), e["host"], int(e["port"]), tor): e
+                for e in entries}
+        for job in futures.as_completed(jobs, timeout=180):
+            entry = jobs[job]
+            try:
+                result = job.result()
+            except Exception:  # noqa: BLE001
+                result = None
+            if result:
+                keep.append(result)
+            else:
+                log("exit", entry.get("host"), "stopped answering; dropped")
+    if len(keep) != len(entries):
+        with pool.lock:
+            pool.entries = keep
+            pool.index = 0
+            pool.updated = time.time()
+        pool.save()
+        if len(keep) < MIN_POOL:
+            pool.need_refresh = True
+
+
 # --------------------------------------------------------------------------- server
 def _bootstrap(pool: "Pool", tor: Tuple[str, int]) -> None:
-    """Fill an empty pool once, off the accept path."""
+    """Fill an empty pool, off the accept path: a quick pass first, then a deep one."""
     if pool.entries:
         return
     try:
-        refresh(pool, tor)
+        refresh(pool, tor, limit=QUICK_LIMIT, workers=QUICK_WORKERS, want=3)
     except Exception as exc:  # noqa: BLE001 - an empty pool degrades to a Tor exit, it never fails
-        log("initial pool refresh failed:", type(exc).__name__)
+        log("quick pool refresh failed:", type(exc).__name__)
+    if len(pool.entries) >= MIN_POOL:
+        return
+    try:
+        refresh(pool, tor)
+    except Exception as exc:  # noqa: BLE001
+        log("deep pool refresh failed:", type(exc).__name__)
 
 
 def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
@@ -407,39 +500,73 @@ def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
     # hold the machine's internet hostage while candidates are being probed.
     threading.Thread(target=_bootstrap, args=(pool, tor), daemon=True).start()
 
+    def open_upstream(entry: Optional[Dict[str, Any]], host: str, port: int) -> socket.socket:
+        """Dial Tor, then (when a proxy is in the pool) the proxy, then the destination."""
+        if entry is None:
+            return dial_tor(tor, host, port)
+        sock = dial_tor(tor, entry["host"], int(entry["port"]))
+        try:
+            proxy_connect(sock, str(entry.get("kind") or "socks5"), host, port)
+        except Exception:
+            sock.close()
+            raise
+        return sock
+
     def handle(client: socket.socket) -> None:
         upstream = None
         try:
             host, port = read_socks5_request(client)
-            tried = 0
-            last: Optional[Exception] = None
-            while tried < 3:
+            # The client cannot speak until it is told the connection is open, so the check happens
+            # after the reply: hold the client's first bytes, hand them to a proxy, and if that
+            # proxy closes without answering, hand them to the next one. A proxy that accepts every
+            # CONNECT and then drops the stream is the normal failure mode of a free list (measured
+            # live: the unproxied path through the relay answered nothing at all while the proxied
+            # path worked, because the relay asks for IP addresses and those proxies dropped them).
+            client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            client.settimeout(30)
+            try:
+                first = client.recv(65536)
+            except OSError:
+                first = b""
+            client.settimeout(None)
+            if not first:
                 entry = pool.current()
-                tried += 1
+                upstream = open_upstream(entry, host, port)
+                pump(upstream, client)
+                return
+
+            answered = False
+            for _ in range(3):
+                entry = pool.current()
                 try:
-                    if entry is None:
-                        upstream = dial_tor(tor, host, port)
-                        log("no exit proxy verified: this connection ended at the tor exit")
-                    else:
-                        upstream = dial_tor(tor, entry["host"], int(entry["port"]))
-                        proxy_connect(upstream, str(entry.get("kind") or "socks5"), host, port)
-                    break
+                    upstream = open_upstream(entry, host, port)
                 except Exception as exc:  # noqa: BLE001
-                    last = exc
-                    if upstream is not None:
-                        upstream.close()
-                        upstream = None
                     if entry is not None:
                         log("exit", entry.get("host"), "failed:", exc)
                         pool.drop(entry)
+                    upstream = None
                     continue
-            if upstream is None:
-                # Every verified proxy refused this connection. A hop exists to keep the chain
-                # working, so the last resort is the Tor exit - still not the Proton address - and
-                # the status says the last hop was Tor for exactly as long as the pool is empty.
+                try:
+                    upstream.sendall(first)
+                    upstream.settimeout(15)
+                    head = upstream.recv(65536)
+                    upstream.settimeout(None)
+                except OSError:
+                    head = b""
+                if head:
+                    client.sendall(head)
+                    answered = True
+                    break
+                upstream.close()
+                upstream = None
+                if entry is not None:
+                    log("exit", entry.get("host"), "accepted the connection and then went silent; dropped")
+                    pool.drop(entry)
+            if not answered:
                 log("every exit proxy failed; this connection ended at the tor exit")
+                pool.need_refresh = True
                 upstream = dial_tor(tor, host, port)
-            client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                upstream.sendall(first)
             threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
             pump(upstream, client)
         except Exception as exc:  # noqa: BLE001 - one bad client must not stop the front
@@ -456,14 +583,13 @@ def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
 
     def refresher() -> None:
         while REFRESH_ENABLED:
-            time.sleep(60)
+            time.sleep(15)
             if not REFRESH_ENABLED:
                 return
-            if len(pool.entries) < 3 or time.time() - pool.updated > REFRESH_AFTER_S:
-                try:
-                    refresh(pool, tor)
-                except Exception as exc:  # noqa: BLE001
-                    log("pool refresh failed:", type(exc).__name__)
+            try:
+                refresher_tick(pool, tor)
+            except Exception as exc:  # noqa: BLE001 - the pool is repaired, never fatal
+                log("pool upkeep failed:", type(exc).__name__)
 
     threading.Thread(target=refresher, daemon=True).start()
     while True:

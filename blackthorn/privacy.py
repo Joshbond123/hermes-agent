@@ -799,8 +799,12 @@ class PrivacyManager:
         three rotations in a row reported the same address because nothing had refreshed the file.
         This opens a fresh Tor stream for every call, which is what a rotation has to move.
         """
-        cmd = ("curl -s -m 25 --socks5-hostname 127.0.0.1:9050 https://api.ipify.org 2>/dev/null || "
-               "curl -s -m 25 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null")
+        # The hop first: with a proxy as the last hop, asking Tor directly measures a *different*
+        # layer and would report a rotation that did not happen (measured live: the hop moved
+        # 27.112.79.97 -> 118.69.117.165 while this reported two Tor exits).
+        cmd = ("curl -s -m 25 --socks5-hostname 127.0.0.1:8120 https://api.ipify.org 2>/dev/null || "
+               "curl -s -m 25 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null || "
+               "curl -s -m 25 --socks5-hostname 127.0.0.1:9050 https://api.ipify.org 2>/dev/null")
         try:
             res = await shell.exec(cmd, timeout=90)
             return str(res.get("stdout") or "").strip().splitlines()[0].strip() if str(res.get("stdout") or "").strip() else ""

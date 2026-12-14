@@ -14,6 +14,7 @@ import json
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,8 @@ spec.loader.exec_module(exit_hop)
 # The pool refresher talks to the network on a timer. A thread that outlives the test process must
 # not try to open a socket while the interpreter is shutting down.
 exit_hop.REFRESH_ENABLED = False
+# No background list sweeps in a unit test: the pool in each test is the pool under test.
+exit_hop._bootstrap = lambda pool, tor: None
 
 
 # --------------------------------------------------------------------------- a fake proxy pair
@@ -43,9 +46,12 @@ class FakeUpstream:
     handshake bytes instead of the payload and the assertion fails.
     """
 
-    def __init__(self, handshakes: int = 2, deny=()):
+    def __init__(self, handshakes: int = 2, deny=(), silent: bool = False):
         self.handshakes = handshakes
         self.deny = set(deny)
+        # A proxy that accepts every CONNECT and then drops the stream: the normal failure mode of
+        # a free list, and the one that made the unproxied path answer nothing.
+        self.silent = silent
         self.seen = []
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -98,13 +104,65 @@ class FakeUpstream:
                 conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
             while True:
                 data = conn.recv(4096)
-                if not data:
+                if not data or self.silent:
                     break
                 conn.sendall(b"echo:" + data)
         except OSError:
             pass
         finally:
             conn.close()
+
+
+class FakeTor:
+    """A SOCKS5 relay that actually connects to what it is asked for, like Tor does."""
+
+    def __init__(self):
+        self.seen = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.addr = self.sock.getsockname()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            exit_hop.recvn  # keep the import meaningful
+            ver, n = exit_hop.recvn(conn, 2)
+            exit_hop.recvn(conn, n)
+            conn.sendall(b"\x05\x00")
+            head = exit_hop.recvn(conn, 4)
+            atyp = head[3]
+            if atyp == 1:
+                host = socket.inet_ntoa(exit_hop.recvn(conn, 4))
+            elif atyp == 3:
+                host = exit_hop.recvn(conn, exit_hop.recvn(conn, 1)[0]).decode()
+            else:
+                host = socket.inet_ntop(socket.AF_INET6, exit_hop.recvn(conn, 16))
+            port = int.from_bytes(exit_hop.recvn(conn, 2), "big")
+            self.seen.append((host, port))
+            try:
+                upstream = socket.create_connection((host, port), timeout=5)
+            except OSError:
+                conn.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                conn.close()
+                return
+            conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            threading.Thread(target=exit_hop.pump, args=(conn, upstream), daemon=True).start()
+            exit_hop.pump(upstream, conn)
+        except OSError:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def read_socks5_reply(sock):
@@ -184,6 +242,21 @@ def test_a_failing_proxy_is_dropped_and_the_next_one_is_used(tmp_path):
     assert pool.entries, "a failed exit must not empty the pool"
 
 
+def test_a_proxy_that_accepts_then_goes_silent_is_skipped(tmp_path):
+    """Holding the client's first bytes is what lets the hop notice an exit that never answers."""
+    tor = FakeTor()
+    silent = FakeUpstream(handshakes=1, silent=True)
+    live = FakeUpstream(handshakes=1)
+    port, pool = start_hop(tmp_path, tor.addr, [
+        {"kind": "socks5", "host": "127.0.0.1", "port": silent.port, "exit_ip": "198.51.100.9"},
+        {"kind": "socks5", "host": "127.0.0.1", "port": live.port, "exit_ip": "203.0.113.9"},
+    ])
+    assert client_round_trip(port) == b"echo:hello"
+    # the silent exit was dialed once and then dropped; the pool keeps the one that answers
+    assert ("127.0.0.1", silent.port) in tor.seen, tor.seen
+    assert pool.entries and pool.entries[0]["port"] == live.port, pool.entries
+
+
 def test_when_every_verified_proxy_fails_the_hop_still_answers(tmp_path):
     """A dead pool must not take the internet away; the connection ends at the Tor exit instead."""
     dead = [{"kind": "socks5", "host": "127.0.0.1", "port": 1080 + i, "exit_ip": f"198.51.100.{i}"}
@@ -192,6 +265,31 @@ def test_when_every_verified_proxy_fails_the_hop_still_answers(tmp_path):
     port, _ = start_hop(tmp_path, upstream.addr, dead)
     assert client_round_trip(port) == b"echo:hello"
     assert upstream.seen[-1][1] == 80, upstream.seen
+
+
+def test_a_depleted_pool_is_refilled_without_waiting_for_the_timer(tmp_path, monkeypatch):
+    """The accept path raises need_refresh when it fell back; upkeep must honour it, not the timer."""
+    calls = []
+
+    def fake_refresh(pool, tor, limit=None, workers=None, want=None):
+        calls.append("refresh")
+        pool.entries = [{"host": "x", "port": 1, "exit_ip": "9.9.9.9"}]
+        pool.updated = time.time()
+        return pool.entries
+
+    monkeypatch.setattr(exit_hop, "refresh", fake_refresh)
+    monkeypatch.setattr(exit_hop, "verify_pool", lambda pool, tor: calls.append("verify"))
+    monkeypatch.setattr(exit_hop, "MIN_POOL", 1)
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"}]
+    pool.need_refresh = True
+    assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "refresh"
+    assert calls == ["refresh"] and pool.need_refresh is False
+    # a healthy, fresh pool is left alone until the re-verify interval
+    pool._checked_exits = time.time()
+    assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "idle"
+    pool._checked_exits = 0
+    assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "verify"
 
 
 def test_the_pool_picks_up_a_file_written_by_another_process(tmp_path):
@@ -220,6 +318,35 @@ def test_rotation_moves_to_a_different_exit_and_says_so(tmp_path):
     assert pool.current()["exit_ip"] == "1.1.1.1"
     assert pool.rotate()["exit_ip"] == "2.2.2.2"
     assert pool.rotate()["exit_ip"] == "1.1.1.1"
+
+
+def test_a_rotation_survives_a_reload(tmp_path):
+    """A rotation that is not written down reads as "still the old exit" to every other reader."""
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"},
+                    {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
+    pool.save()
+    assert pool.rotate()["exit_ip"] == "2.2.2.2"
+    again = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    assert again.current()["exit_ip"] == "2.2.2.2"
+
+
+def test_a_running_hop_adopts_a_rotation_written_by_another_process(tmp_path):
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"},
+                    {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
+    pool.save()
+    cli = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    assert cli.rotate()["exit_ip"] == "2.2.2.2"
+    pool._checked_at = 0
+    assert pool.current()["exit_ip"] == "2.2.2.2", "the serving process must use the rotated exit"
+
+
+def test_the_panel_measures_a_rotation_through_the_hop_first():
+    source = (Path(__file__).resolve().parents[1] / "privacy.py").read_text()
+    block = source.split("async def live_exit_ip", 1)[1].split("async def rotate", 1)[0]
+    assert block.index("8120") < block.index("8118") < block.index("9050"), \
+        "the hop is the exit; Tor is only the fallback measurement"
 
 
 def test_a_pool_of_one_cannot_pretend_to_rotate(tmp_path):
