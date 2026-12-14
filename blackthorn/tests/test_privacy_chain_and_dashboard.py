@@ -265,3 +265,52 @@ async def test_rotation_asks_again_when_the_first_newnym_keeps_the_same_exit():
         mod.asyncio.sleep, mod.time.time = real_sleep, real_time
     assert calls["n"] >= 2, "a rotation that did not move must try again before reporting"
     assert out["changed"] is True
+
+
+@pytest.mark.asyncio
+async def test_rotation_measures_the_live_address_not_the_stored_status():
+    """Three rotations reported the same address because nothing refreshed the stored status file."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Store:
+        async def get_setting(self, key):
+            return ""
+
+        async def set_setting(self, key, value):
+            pass
+
+    class Shell:
+        def __init__(self):
+            self.probes = 0
+
+        async def exec(self, command, timeout=60):
+            if "api.ipify.org" in command:
+                self.probes += 1
+                return {"exit_code": 0, "stdout": "9.9.9.9" if self.probes == 1 else "8.8.8.8"}
+            return {"exit_code": 0, "stdout": ""}
+
+    manager = PrivacyManager(store=Store())
+    shell = Shell()
+
+    async def stale_status(_shell):
+        return {"external_exit_ip": "0.0.0.0", "mode": "vpn+tor", "verified": True, "ready": True}
+
+    manager.status = stale_status  # type: ignore[assignment]
+
+    async def fake_run(*_a, **_k):
+        return {"ok": True, "output": '{"ok":true,"newnym":true}'}
+
+    manager._run = fake_run  # type: ignore[assignment]
+    import blackthorn.privacy as mod
+
+    async def no_sleep(*_a, **_k):
+        return None
+
+    real_sleep = mod.asyncio.sleep
+    mod.asyncio.sleep = no_sleep
+    try:
+        out = await manager.rotate(shell, reason="test")
+    finally:
+        mod.asyncio.sleep = real_sleep
+    assert out["before"] == "9.9.9.9" and out["after"] == "8.8.8.8"
+    assert out["changed"] is True

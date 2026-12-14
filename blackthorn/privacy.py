@@ -709,6 +709,22 @@ class PrivacyManager:
         state["checked_at"] = int(time.time())
         return state
 
+    async def live_exit_ip(self, shell: Any) -> str:
+        """The address the world sees *right now*, measured through the chain, not read from a file.
+
+        The stored status is written when the layer is applied or verified, so it is the right source
+        for "is this boot protected" and the wrong one for "did the rotation change the address" -
+        three rotations in a row reported the same address because nothing had refreshed the file.
+        This opens a fresh Tor stream for every call, which is what a rotation has to move.
+        """
+        cmd = ("curl -s -m 25 --socks5-hostname 127.0.0.1:9050 https://api.ipify.org 2>/dev/null || "
+               "curl -s -m 25 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null")
+        try:
+            res = await shell.exec(cmd, timeout=90)
+            return str(res.get("stdout") or "").strip().splitlines()[0].strip() if str(res.get("stdout") or "").strip() else ""
+        except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing, never a guess
+            return ""
+
     async def rotate(self, shell: Any, *, reason: str = "") -> Dict[str, Any]:
         """Ask the chain for a new exit and *verify* that the address the world sees changed.
 
@@ -719,7 +735,7 @@ class PrivacyManager:
         re-applies the layer, so the chain cannot be broken by rotating it.
         """
         before_state = await self.status(shell)
-        before = str(before_state.get("external_exit_ip") or "").strip()
+        before = (await self.live_exit_ip(shell)) or str(before_state.get("external_exit_ip") or "").strip()
         mode = str(before_state.get("mode") or self.mode)
         started = time.time()
         after_state: Dict[str, Any] = {}
@@ -735,7 +751,7 @@ class PrivacyManager:
             deadline = time.time() + 45
             while time.time() < deadline:
                 after_state = await self.status(shell)
-                after = str(after_state.get("external_exit_ip") or "").strip()
+                after = (await self.live_exit_ip(shell)) or str(after_state.get("external_exit_ip") or "").strip()
                 if after and after != before:
                     break
                 await asyncio.sleep(3)
