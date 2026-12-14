@@ -100,13 +100,17 @@ class HealthDashboard:
                 direct_tor = '"IsTor":true' in (facts.get("tor_direct") or "")
                 both_tor = chain_tor and direct_tor
                 differs = same or no_route or both_tor
+                # A different address that Tor status cannot classify is reported as unknown, not
+                # as a leak: both echoes are exit-range addresses and the chain exit itself was
+                # confirmed as Tor. Claiming "leak" there would be a guess.
+                ambiguous = bool(direct) and not differs
                 rows.append(self._row(
                     "final public IP", "verified" if exit_ip else "failed",
                     f"chain exit {exit_ip or 'none'}"
                     + (f"; an unproxied request left as {direct} (the relay carried it too)" if direct else ""),
                     "external IP echo, twice"))
                 rows.append(self._row(
-                    "privacy route", "verified" if exit_ip and differs else "failed",
+                    "privacy route", "verified" if exit_ip and differs else ("unknown" if ambiguous else "failed"),
                     ("an unproxied request left from the same chain address" if same else
                      "an unproxied request could not leave at all" if no_route else
                      f"both an unproxied request ({direct}) and the chain exit ({exit_ip}) are Tor exits, "

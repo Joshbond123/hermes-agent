@@ -3,7 +3,7 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "961afd04ed9d2c6649f7dbf0141ff679c607e5b92aae4c419c1c1a8206838466",
+  "blackthorn/__init__.py": "ed67999f4dcac7dcf982f0adb0e1bc4fea187f88d594af652fb8e42e9bc71e50",
   "blackthorn/agent.py": "93e71ad1c4a6c3aba40a7f55094be38840c9aee451176bc37c850540dba1c482",
   "blackthorn/api.py": "ebc44f4098bd219800cd80f7d3dde09dfe0840fd8a6ef896995c8464e27a52b1",
   "blackthorn/app.py": "b045b6456c10fc46f036dd14f2573b6c23a5a372755f7370904a2d4c60ae4f50",
@@ -33,7 +33,7 @@
   "blackthorn/config.py": "a9f09000335ea6b09c976f433048fae6269bc3097610fa66a2a3f85e60dd2e72",
   "blackthorn/egress.py": "fbb5f8fb2870c04e92de0da3beeba375405cdac416bdc8cdcd25190d7081a771",
   "blackthorn/gpu_pool.py": "48e085b0d9fff813b76030ee414d0cbab0ecb4d21e6dbee97194da3dcdc08305",
-  "blackthorn/health.py": "c83e2843188704585bbd4db9cf67930454f478d0d360cc2d6bcea98300445a71",
+  "blackthorn/health.py": "12441ed71eb2628c8d3e8e03528f1126e2d1dfda2c6d030dbe524d1f93c1966b",
   "blackthorn/kaggle_endpoint.py": "e10df93287cf9d3c18bb86149bd54141f1e7933f3bd97f310e953a332f201475",
   "blackthorn/kaggle_gpu.py": "877b9a62726dc2507f7a205a72b384aa7bd08608a486e3f48e9ef236013939be",
   "blackthorn/kaggle_kernels.py": "c8d3da99b8065590fe3341c044b364b66ef93f62e8a05e03aee29afd39548371",
@@ -91,5 +91,5 @@
   "blackthorn/warp.py": "5b253b9fbf6f4c5b54be1c4b61ef8d25721d3f543f4f2453a8270e9e36fe3e81",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.19.1"
+ "version": "5.19.2"
 }
