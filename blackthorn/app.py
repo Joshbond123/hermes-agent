@@ -370,14 +370,16 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                 this covers what it cannot: a resume, a redeploy, a new key, a crashed daemon.
                 """
                 try:
-                    interval = float(os.environ.get("BLACKTHORN_PRIVACY_INTERVAL_SECONDS") or 120)
+                    interval = float(os.environ.get("BLACKTHORN_PRIVACY_INTERVAL_SECONDS") or 45)
                 except ValueError:
                     interval = 120.0
                 while True:
                     try:
                         # `linked` (not `attached`) so a BLOCKED machine is still watched: that is
                         # exactly the state the watchdog exists to get out of.
-                        if getattr(bt.power, "linked", False):
+                        # A shell is what the repair needs; "linked" was False on a machine that
+                        # was attached but had lost its chain, and nothing repaired it.
+                        if getattr(bt.power, "_shell", None) is not None:
                             result = await bt.power.privacy_watchdog()
                             if result.get("recovered"):
                                 log.info("privacy recovered and re-verified")

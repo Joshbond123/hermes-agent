@@ -434,17 +434,32 @@ class PrivacyManager:
         return {"ok": False, "reason": state.get("error") or reason, "state": state}
 
     async def probe(self, shell: Any) -> Dict[str, Any]:
-        """Cheap liveness: the two sockets and the kernel rule, with no network round trip.
+        """Is the chain *carrying traffic* right now? Sockets alone are not the answer.
 
-        ``ensure`` re-applies (seconds of work); a watchdog needs to ask "is it still up?" every
-        couple of minutes and only pay that cost when the answer is no.
+        This used to be sockets and the kernel rule only, and that is the bug the owner kept hitting:
+        the browser controller reported "the HTTP proxy on 127.0.0.1:8118 is listening but would not
+        open a test tunnel", the watchdog saw a listening port, called the layer healthy, and every
+        command went on failing with *exit 6 / exit 7 / network unreachable* until a human noticed.
+        A listening socket with a dead tunnel is exactly the state that must trigger a re-apply, so
+        the probe now also asks the chain to carry one small request.
         """
         try:
             res = await shell.exec(f"sudo -n bash {self.remote_dir}/privacy.sh probe", timeout=90)
         except Exception as exc:  # noqa: BLE001 - a watchdog must not die on one failed exec
             return {"ok": False, "detail": type(exc).__name__}
-        return {"ok": res.get("exit_code") == 0,
-                "detail": str(res.get("stdout") or "").strip()[:200]}
+        if res.get("exit_code") != 0:
+            return {"ok": False, "detail": str(res.get("stdout") or "").strip()[:200] or "probe failed"}
+        try:
+            carried = await shell.exec(
+                "curl -s -m 12 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null", timeout=45)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "detail": f"the tunnel test could not run: {type(exc).__name__}"}
+        answer = str(carried.get("stdout") or "").strip()
+        if not answer:
+            return {"ok": False,
+                    "detail": ("the proxies are listening but no request passed through them "
+                               "(the tunnel is dead)")}
+        return {"ok": True, "detail": f"carried a request; the world answers {answer[:60]}"}
 
     async def _read_json(self, shell: Any, name: str) -> Dict[str, Any]:
         """Read one report file, as the agent user and then as root.
@@ -907,13 +922,23 @@ class PrivacyManager:
         Every exec runs through this, so ``curl``/``pip``/``git``/``npm`` in the sandbox use the
         tunnel without the agent having to remember a flag.
 
+        Measured live, twice: a sandbox came back with the layer's processes gone while the proxy
+        file was still on disk, so every command ran with ``HTTP_PROXY=http://127.0.0.1:8118``
+        pointing at nothing. curl answered *exit 6 - couldn't resolve host / proxy failure*, DNS
+        answered *network unreachable*, and the agent reported "the sandbox has no internet". The
+        proxies are only exported when the chain answers; otherwise the command is told what is
+        wrong, by name, so a failure is never mistaken for the network being down.
+
         ``.`` is a POSIX *special builtin*: sourcing a file that does not exist makes a
         non-interactive shell exit immediately (status 2) before anything else runs, and the
-        ``2>/dev/null`` that hides the message made that look like a dead sandbox. The prefix is
-        therefore inert until ``apply`` has actually written ``proxy.env`` (no Proton profile, or
-        a boot that has not applied yet, must not break every command).
+        ``2>/dev/null`` that hid the message made that look like a dead sandbox. The file is only
+        sourced after a readability test, inside the branch that already proved the proxy is up.
         """
-        return ("[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
+        return ("if (exec 3<>/dev/tcp/127.0.0.1/8118) 2>/dev/null; then "
+                "[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
+                "else echo '[blackthorn] the privacy chain is down: 127.0.0.1:8118 is not listening, so no "
+                "proxy was exported. It is repaired automatically; a command that needs the internet will "
+                "fail until it is up, and the fault is the chain, not the machine.' >&2; fi; "
                 # The uname shim is exported here rather than in proxy.env: it belongs to the identity
                 # policy, not the network path, and a machine without a compiler simply has no file.
                 "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; "

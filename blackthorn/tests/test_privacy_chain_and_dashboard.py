@@ -314,3 +314,41 @@ async def test_rotation_measures_the_live_address_not_the_stored_status():
         mod.asyncio.sleep = real_sleep
     assert out["before"] == "9.9.9.9" and out["after"] == "8.8.8.8"
     assert out["changed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_listening_proxy_with_a_dead_tunnel_is_not_healthy():
+    """The owner's bug: 8118 was listening, no request passed, and every command failed exit 6/7."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Shell:
+        def __init__(self, answer=""):
+            self.answer = answer
+
+        async def exec(self, command, timeout=60):
+            if "privacy.sh probe" in command:
+                return {"exit_code": 0, "stdout": "ok"}
+            if "api.ipify.org" in command:
+                return {"exit_code": 0, "stdout": self.answer}
+            return {"exit_code": 0, "stdout": ""}
+
+    manager = PrivacyManager()
+    dead = await manager.probe(Shell(""))
+    assert dead["ok"] is False and "no request passed" in dead["detail"]
+    alive = await manager.probe(Shell("192.42.116.5\n"))
+    assert alive["ok"] is True and "192.42.116.5" in alive["detail"]
+
+
+@pytest.mark.asyncio
+async def test_the_exec_prefix_does_not_export_a_proxy_that_is_not_listening():
+    """Measured: HTTP_PROXY=http://127.0.0.1:8118 pointed at nothing after a resume."""
+    import subprocess
+    from blackthorn.privacy import PrivacyManager
+
+    prefix = PrivacyManager.env_prefix()
+    assert "/dev/tcp/127.0.0.1/8118" in prefix, "the prefix must test the proxy before exporting it"
+    assert "is not listening" in prefix, "and it must say what is wrong when it is down"
+    # it is still valid shell that runs the rest of the command
+    res = subprocess.run(["bash", "-c", prefix + "echo BODY_RAN"], capture_output=True, text=True)
+    assert res.returncode == 0 and "BODY_RAN" in res.stdout
+    assert "[blackthorn] the privacy chain is down" in res.stderr
