@@ -91,6 +91,9 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
         proton_address=_env("PROTON_WG_ADDRESS", "PROTON_ADDRESS") or "10.2.0.2/32",
         proton_dns=_env("PROTON_WG_DNS", "PROTON_DNS") or "10.2.0.1",
         exclude_nodes=(os.environ.get("BLACKTHORN_PRIVACY_EXCLUDE_NODES") or "{us}").strip(),
+        # Optional: "host:port" (SOCKS5) or "http://host:port", comma separated. The last hop the
+        # owner wants, tried before anything from a public list.
+        exit_proxies=(os.environ.get("BLACKTHORN_EXIT_PROXIES") or "").strip(),
         verify_ttl=int(float(os.environ.get("BLACKTHORN_PRIVACY_VERIFY_TTL_SECONDS") or 600)))
     checkpoint = None
     drive_token = (os.environ.get("COMPUTER_DRIVE_GITHUB_PAT") or "").strip()

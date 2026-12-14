@@ -40,14 +40,18 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 STATE_DEFAULT = "/workspace/privacy/exit_hop.json"
+# An owner-supplied exit, comma separated: "host:port:kind" or "socks5://host:port". A paid or
+# self-hosted proxy is stable where a public list is not, so these are probed first, kept at the
+# front of the pool, and never thrown away by a single failure.
+EXIT_ENV = "BT_EXIT_PROXIES"
 # The echo is fetched over TLS on purpose. Nearly everything this machine does is HTTPS, and a
 # proxy that answers on port 80 but not 443 is not an exit: measured live, the first pool filled
 # with proxies that passed an :80 probe and silently dropped every :443 connection, so the hop
 # answered plain HTTP and nothing else.
 # Budgets. A hop must not make the machine look offline while it hunts for a working exit: free
 # proxies die constantly, and a client that waits 25 s for a dead proxy has already given up.
-DIAL_TIMEOUT = 6.0
-ANSWER_TIMEOUT = 8.0
+DIAL_TIMEOUT = 5.0
+ANSWER_TIMEOUT = 6.0
 ATTEMPTS = 2
 ECHO_HOST, ECHO_PORT = "api.ipify.org", 443
 ECHO_PATH = "/"
@@ -266,6 +270,14 @@ class Pool:
         return entry
 
     def drop(self, entry: Dict[str, Any]) -> None:
+        if entry.get("pinned"):
+            # The owner's exit stays in the pool even when it fails: it is rotated away from, not
+            # deleted, and the next connection tries it again.
+            with self.lock:
+                if len(self.entries) > 1:
+                    self.index = (self.index + 1) % len(self.entries)
+            self.save()
+            return
         with self.lock:
             self.entries = [e for e in self.entries if not (e["host"] == entry.get("host") and e["port"] == entry.get("port"))]
             if self.index >= len(self.entries):
@@ -355,8 +367,32 @@ def probe(kind: str, host: str, port: int, tor: Tuple[str, int]) -> Optional[Dic
     return None
 
 
-def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
-            workers: int = 24, want: int = 8) -> List[Dict[str, Any]]:
+def configured_exits() -> List[Tuple[str, str, int]]:
+    """The exits the owner configured, parsed from ``BT_EXIT_PROXIES``."""
+    import os as _os
+
+    out: List[Tuple[str, str, int]] = []
+    for item in (_os.environ.get(EXIT_ENV) or "").replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        kind = "socks5"
+        if "://" in item:
+            kind, item = item.split("://", 1)
+            kind = "http" if kind.lower().startswith("http") else "socks5"
+        parts = item.split(":")
+        if len(parts) < 2:
+            continue
+        host, port = parts[0], parts[1]
+        if len(parts) > 2:
+            kind = "http" if parts[2].lower().startswith("http") else "socks5"
+        if port.isdigit() and host:
+            out.append((kind, host, int(port)))
+    return out
+
+
+def load_candidates(tor: Tuple[str, int], limit: int) -> List[Tuple[str, str, int]]:
+    """Candidate ``(kind, host, port)`` tuples from the public lists."""
     import concurrent.futures as futures
 
     candidates: List[Tuple[str, str, int]] = []
@@ -377,8 +413,6 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
     # The four lists are fetched in parallel. Sequentially, each of them could burn its whole
     # timeout before the first probe ran, which put the first verified exit five minutes away.
     urls_all = [(kind, url) for kind, urls in LISTS.items() for url in urls]
-    import concurrent.futures as futures
-
     with futures.ThreadPoolExecutor(max_workers=len(urls_all)) as pool_fetch:
         fetched = list(pool_fetch.map(lambda pair: (pair[0], *fetch(pair[1])), urls_all))
     for kind, _url, text in fetched:
@@ -391,6 +425,14 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
                 continue
             seen.add(line)
             candidates.append((kind, host, int(port)))
+    return candidates
+
+
+def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
+            workers: int = 24, want: int = 8) -> List[Dict[str, Any]]:
+    import concurrent.futures as futures
+
+    candidates = load_candidates(tor, limit)
     log(f"probing {len(candidates)} candidates through tor")
     found: List[Dict[str, Any]] = []
     with futures.ThreadPoolExecutor(max_workers=workers) as executor:
@@ -404,9 +446,9 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
             if result:
                 found.append(result)
                 log("verified exit", result["host"], result["port"], "->", result["exit_ip"])
-                # Publish as soon as anything is verified: a sweep of 600 candidates takes minutes,
-                # and until the pool is non-empty the machine exits at a Tor exit. The first good
-                # proxy is worth having immediately, the rest can arrive behind it.
+                # Publish as soon as anything is verified: a sweep of hundreds of candidates takes
+                # minutes, and until the pool is non-empty the machine exits at a Tor exit. The
+                # first good proxy is worth having immediately, the rest can arrive behind it.
                 if len(pool.entries) < MIN_POOL:
                     with pool.lock:
                         pool.entries = list(found)
@@ -415,9 +457,21 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
                     pool.save()
                 if len(found) >= want:
                     break
-    if found:
+    pinned: List[Dict[str, Any]] = []
+    for kind, host, port in configured_exits():
+        verified = probe(kind, host, port, tor)
+        if verified:
+            verified["pinned"] = True
+            pinned.append(verified)
+        else:
+            # A pinned exit that does not answer is still kept: it is the owner's, and a transient
+            # failure is not a reason to forget it.
+            pinned.append({"kind": kind, "host": host, "port": port, "exit_ip": "",
+                           "verified_at": 0, "pinned": True})
+    if pinned or found:
         with pool.lock:
-            pool.entries = found
+            pinned_keys = {(e["host"], e["port"]) for e in pinned}
+            pool.entries = pinned + [e for e in found if (e["host"], e["port"]) not in pinned_keys]
             pool.index = 0
             pool.updated = time.time()
         pool.save()
@@ -432,6 +486,14 @@ def refresher_tick(pool: Pool, tor: Tuple[str, int]) -> str:
         pool.need_refresh = False
         refresh(pool, tor, limit=QUICK_LIMIT, workers=QUICK_WORKERS, want=MIN_POOL)
         return "refresh"
+    if time.time() - getattr(pool, "_checked_current", 0.0) > 45:
+        # The exit in use is the one that matters. Re-probing it every 45 s means a dead exit is
+        # replaced before a client has to pay for the retry, which is what keeps a three-hop chain
+        # inside a normal HTTP timeout.
+        pool._checked_current = time.time()
+        validate_current(pool, tor)
+        if len(pool.entries) < MIN_POOL:
+            pool.need_refresh = True
     if time.time() - getattr(pool, "_checked_exits", 0.0) > 600:
         # Free proxies die within the hour. Re-verify the pool so a rotation does not hand the
         # machine a corpse, and so the pool describes reality rather than a list scanned long ago.
@@ -439,6 +501,18 @@ def refresher_tick(pool: Pool, tor: Tuple[str, int]) -> str:
         verify_pool(pool, tor)
         return "verify"
     return "idle"
+
+
+def validate_current(pool: Pool, tor: Tuple[str, int]) -> Optional[Dict[str, Any]]:
+    """Re-probe the exit the hop is using, and move on if it stopped answering."""
+    entry = pool.current()
+    if not entry:
+        return None
+    if probe(str(entry.get("kind") or "socks5"), entry["host"], int(entry["port"]), tor):
+        return entry
+    log("exit", entry.get("host"), "stopped answering; rotating away from it")
+    pool.drop(entry)
+    return pool.current()
 
 
 def verify_pool(pool: Pool, tor: Tuple[str, int]) -> None:

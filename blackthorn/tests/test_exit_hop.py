@@ -279,6 +279,7 @@ def test_a_depleted_pool_is_refilled_without_waiting_for_the_timer(tmp_path, mon
 
     monkeypatch.setattr(exit_hop, "refresh", fake_refresh)
     monkeypatch.setattr(exit_hop, "verify_pool", lambda pool, tor: calls.append("verify"))
+    monkeypatch.setattr(exit_hop, "validate_current", lambda pool, tor: pool.current())
     monkeypatch.setattr(exit_hop, "MIN_POOL", 1)
     pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
     pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"}]
@@ -286,10 +287,39 @@ def test_a_depleted_pool_is_refilled_without_waiting_for_the_timer(tmp_path, mon
     assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "refresh"
     assert calls == ["refresh"] and pool.need_refresh is False
     # a healthy, fresh pool is left alone until the re-verify interval
-    pool._checked_exits = time.time()
+    pool._checked_exits = time.time(); pool._checked_current = time.time()
     assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "idle"
     pool._checked_exits = 0
     assert exit_hop.refresher_tick(pool, ("127.0.0.1", 9050)) == "verify"
+
+
+def test_the_exit_in_use_is_revalidated_and_dropped_when_it_dies(monkeypatch, tmp_path):
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"},
+                    {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
+    monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: None)
+    assert exit_hop.validate_current(pool, ("127.0.0.1", 9050))["exit_ip"] == "2.2.2.2"
+    assert [e["exit_ip"] for e in pool.entries] == ["2.2.2.2"]
+    monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: {"exit_ip": "2.2.2.2"})
+    assert exit_hop.validate_current(pool, ("127.0.0.1", 9050))["exit_ip"] == "2.2.2.2"
+
+
+def test_an_owner_supplied_exit_is_parsed_and_preferred(monkeypatch, tmp_path):
+    monkeypatch.setenv("BT_EXIT_PROXIES", "socks5://10.0.0.9:1080, http://10.0.0.10:3128, 10.0.0.11:1080")
+    assert exit_hop.configured_exits() == [("socks5", "10.0.0.9", 1080),
+                                          ("http", "10.0.0.10", 3128),
+                                          ("socks5", "10.0.0.11", 1080)]
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "public", "port": 1, "exit_ip": "1.1.1.1"}]
+    monkeypatch.setattr(exit_hop, "probe", lambda kind, host, port, tor: {
+        "kind": kind, "host": host, "port": port, "exit_ip": "203.0.113.5", "verified_at": 1})
+    monkeypatch.setattr(exit_hop, "load_candidates", lambda tor, limit: [("socks5", "public", 1)])
+    exit_hop.refresh(pool, ("127.0.0.1", 9050), limit=5)
+    assert pool.entries[0]["pinned"] is True and pool.entries[0]["host"] == "10.0.0.9"
+    # a pinned exit that fails is rotated away from, not deleted
+    before = len(pool.entries)
+    pool.drop(pool.current())
+    assert len(pool.entries) == before
 
 
 def test_the_pool_picks_up_a_file_written_by_another_process(tmp_path):
@@ -367,11 +397,14 @@ def test_probe_rejects_a_candidate_that_does_not_answer_the_echo(monkeypatch, tm
 
 def test_the_hop_cannot_stall_the_machine():
     """Every wait a hop adds is a wait the machine's own traffic pays."""
-    assert exit_hop.DIAL_TIMEOUT <= 8, "a dead proxy must be abandoned quickly"
-    assert exit_hop.ANSWER_TIMEOUT <= 10
-    assert exit_hop.ATTEMPTS <= 3
+    assert exit_hop.DIAL_TIMEOUT <= 6, "a dead proxy must be abandoned quickly"
+    assert exit_hop.ANSWER_TIMEOUT <= 8
+    assert exit_hop.ATTEMPTS <= 2
     worst = exit_hop.ATTEMPTS * (exit_hop.DIAL_TIMEOUT + exit_hop.ANSWER_TIMEOUT)
-    assert worst <= 30, f"worst case before the Tor fallback is {worst}s"
+    assert worst <= 25, f"worst case before the Tor fallback is {worst}s"
+    # and the panel's own probe must allow for three hops rather than two
+    probe = (Path(__file__).resolve().parents[1] / "health.py").read_text()
+    assert "-m 35 -w" in probe and probe.count("-m 40") >= 2
 
 
 def test_status_never_calls_the_uplink_an_exit(tmp_path):

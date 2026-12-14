@@ -358,7 +358,10 @@ start_hop() {
   [ -f "$(hop_script)" ] || { log "exit hop script is missing; the chain will end at the Tor exit"; return 1; }
   # One tourniquet for a slow list: the hop starts serving immediately and fills its pool in the
   # background, so a dead proxy list can never hold up the machine's internet.
-  setsid python3 "$(hop_script)" serve --listen "127.0.0.1:$HOP_PORT" \
+  # BT_EXIT_PROXIES (from profile.env) names exits the owner pays for or hosts; the hop prefers them
+  # over anything it finds in a public list.
+  setsid env BT_EXIT_PROXIES="${BT_EXIT_PROXIES:-}" \
+    python3 "$(hop_script)" serve --listen "127.0.0.1:$HOP_PORT" \
     --tor "127.0.0.1:$TOR_SOCKS_PORT" --state "$HOP_STATE" \
     >> "$STATE_DIR/exit_hop.log" 2>&1 < /dev/null 9>&- &
   local i=0

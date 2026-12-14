@@ -78,7 +78,8 @@ class PrivacyManager:
     def __init__(self, *, store: Any = None, mode: str = DEFAULT_MODE, kill_switch: bool = True,
                  proton_private_key: str = "", proton_peer_public_key: str = "", proton_endpoint: str = "",
                  proton_address: str = "10.2.0.2/32", proton_dns: str = "10.2.0.1",
-                 exclude_nodes: str = "{us}", remote_dir: str = REMOTE_DIR, verify_ttl: int = 1800):
+                 exclude_nodes: str = "{us}", exit_proxies: str = "", remote_dir: str = REMOTE_DIR,
+                 verify_ttl: int = 1800):
         # One apply/verify at a time; a fresh passing result is reused by later callers.
         self._lock = asyncio.Lock()
         self._applied_at = 0.0
@@ -96,6 +97,7 @@ class PrivacyManager:
             "BT_PROTON_ADDRESS": (proton_address or "").strip(),
             "BT_PROTON_DNS": (proton_dns or "").strip(),
             "BT_EXCLUDE_NODES": (exclude_nodes or "").strip() or "{us}",
+            "BT_EXIT_PROXIES": (exit_proxies or "").strip(),
         }
         self.remote_dir = remote_dir.rstrip("/")
         self._script_sha: Dict[str, str] = {}
