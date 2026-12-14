@@ -608,6 +608,13 @@ if not auth.startswith("250"):
 f.write("SIGNAL NEWNYM\r\n"); f.flush()
 print('{"ok":true,"newnym":%s}' % ("true" if f.readline().startswith("250") else "false"))
 PYEOF
+  # NEWNYM dirties circuits but does not close the streams that are already open, and privoxy keeps
+  # its upstream connection to Tor alive - measured live: three NEWNYM requests in a row and the
+  # public address stayed 185.220.100.254 for 145 s. Restarting privoxy forces fresh streams, which
+  # is what actually moves the exit.
+  stop_privoxy >/dev/null 2>&1
+  start_privoxy >/dev/null 2>&1
+  log "privoxy restarted so the next request opens a stream on the new circuit"
 }
 
 # Tor bootstraps and the WireGuard handshake completes a few seconds after the processes start.
