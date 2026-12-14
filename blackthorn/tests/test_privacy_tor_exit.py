@@ -170,10 +170,17 @@ def test_the_redirect_covers_every_port_and_leaves_root_alone():
 
 
 def test_a_second_relay_carries_bypass_traffic_through_tor_socks():
+    """The relay still speaks SOCKS5 to a local front - now the exit hop, which is Tor plus a proxy.
+
+    What must not change is that a program outside the proxy environment is sent through the same
+    front as a proxied one; where that front leads is the exit hop's business.
+    """
     source = _script()
     assert "TOR_RELAY_PORT=9041" in source
     assert '--listen "127.0.0.1:$TOR_RELAY_PORT"' in source
-    assert '--socks "127.0.0.1:$TOR_SOCKS_PORT"' in source
+    assert 'local socks="$TOR_SOCKS_PORT"' in source, "Tor is the fallback front"
+    assert 'hop_up && socks="$HOP_PORT"' in source, "the hop is the preferred front"
+    assert '--socks "127.0.0.1:$socks"' in source
     assert "start_tor_relay" in source and "stop_tor_relay" in source
 
 
@@ -181,7 +188,7 @@ def test_the_leak_probe_measures_a_proxy_bypassing_request_as_the_sandbox_user()
     source = _script()
     assert 'bypass_out="$("${as_agent[@]}" curl -q --noproxy' in source.replace("\n        ", "")
     assert 'bypass="leaked"' in source
-    assert 'case "$bypass" in\n      tor|blocked)' in source, "a leak must fail the gate"
+    assert 'case "$bypass" in\n      tor|chain|blocked)' in source, "a leak must fail the gate"
     assert '"proxy_bypass":"$bypass"' in source
 
 

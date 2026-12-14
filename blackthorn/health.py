@@ -151,6 +151,23 @@ class HealthDashboard:
                 rows.append(self._row("tor over proton", "verified" if str(st.get("tor") or "") == "up" else "unknown",
                                       f"exit {st.get('external_exit_ip') or st.get('tor_exit_ip') or '?'}",
                                       "Tor bootstrapped 100% with the tunnel as its only uplink"))
+                # The last hop, named separately from the uplink: the owner's rule is that the exit
+                # is never the Proton address, and this row is where that rule is visible.
+                hop_ip = str(st.get("exit_hop_ip") or "").strip()
+                hop_up = str(st.get("exit_hop") or "").lower() == "up"
+                hop_layer = str(st.get("exit_hop_layer") or "").lower()
+                uplink_ip = str(st.get("exit_ip") or "").strip()
+                rows.append(self._row(
+                    "exit hop (proxy)",
+                    "verified" if hop_up and hop_layer == "proxy" and hop_ip and hop_ip != uplink_ip else
+                    ("unknown" if hop_up else "failed"),
+                    (f"the world sees {hop_ip}; the Proton address {uplink_ip or '?'} is the uplink, not the exit"
+                     if hop_layer == "proxy" and hop_ip else
+                     f"the hop is running but no exit proxy is verified ({st.get('exit_hop_pool') or 0} in the "
+                     f"pool), so the last hop is a Tor exit "
+                     f"{st.get('external_exit_ip') or st.get('tor_exit_ip') or '?'} (still not the Proton address "
+                     f"{uplink_ip or '?'})"),
+                    "a request carried through 127.0.0.1:8120, Tor, then the exit proxy"))
             warp = getattr(power, "warp", None) if power is not None else None
             if warp is not None:
                 w = warp.summary()

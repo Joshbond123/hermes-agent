@@ -41,6 +41,8 @@ TUNNEL_PROXY_PORT=25346
 # A second relay, for traffic that would otherwise bypass the proxy entirely (curl --noproxy,
 # a program with its own stack): it reads the original destination and dials Tor's SOCKS port.
 TOR_RELAY_PORT=9041
+HOP_PORT=8120
+HOP_STATE="$STATE_DIR/exit_hop.json"
 BIN="$STATE_DIR/bin"
 WP_CONF="$STATE_DIR/proton.conf"
 TORRC="$STATE_DIR/torrc"
@@ -275,7 +277,11 @@ start_privoxy() {
   local as_user=""
   if ensure_privoxy_user; then as_user="--user privoxy"; else log "no privoxy user; starting as root"; fi
   as_root mkdir -p /etc/privoxy
-  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$TOR_SOCKS_PORT" \
+  # Upstream is the exit hop when it is up, Tor otherwise: the hop is the same SOCKS5 protocol in
+  # front of the same Tor, so the only difference is that the connection keeps going past the exit.
+  local upstream="$TOR_SOCKS_PORT"
+  hop_up && upstream="$HOP_PORT"
+  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$upstream" \
     | as_root tee /etc/privoxy/config >/dev/null
   # The daemon drops privileges before it opens the config, so root-only perms are a fatal error.
   as_root chmod 755 /etc/privoxy
@@ -319,8 +325,12 @@ tor_relay_running() { port_up "$TOR_RELAY_PORT"; }
 
 start_tor_relay() {
   tor_relay_running && return 0
+  # A program that ignores the proxy environment is still sent to the same front, so it cannot end
+  # at a different exit than a proxied program.
+  local socks="$TOR_SOCKS_PORT"
+  hop_up && socks="$HOP_PORT"
   setsid python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" serve --listen "127.0.0.1:$TOR_RELAY_PORT" \
-    --socks "127.0.0.1:$TOR_SOCKS_PORT" >> "$STATE_DIR/tor_relay.log" 2>&1 < /dev/null 9>&- &
+    --socks "127.0.0.1:$socks" >> "$STATE_DIR/tor_relay.log" 2>&1 < /dev/null 9>&- &
   local i=0
   while [ "$i" -lt 10 ]; do
     tor_relay_running && return 0
@@ -334,6 +344,58 @@ start_tor_relay() {
 stop_tor_relay() {
   pkill -f "tunnel_proxy.py serve --listen 127.0.0.1:$TOR_RELAY_PORT" >/dev/null 2>&1 || true
   return 0
+}
+
+# The last hop: Tor, then a public proxy, so the address a site sees belongs to neither the machine,
+# nor the Proton uplink, nor a Tor exit. exit_hop.py speaks SOCKS5 on the loopback; privoxy and the
+# relay dial it exactly where they used to dial Tor, so every path on the machine ends the same way.
+hop_up() { port_up "$HOP_PORT"; }
+
+hop_script() { echo "$(dirname "$SCRIPT")/exit_hop.py"; }
+
+start_hop() {
+  hop_up && return 0
+  [ -f "$(hop_script)" ] || { log "exit hop script is missing; the chain will end at the Tor exit"; return 1; }
+  # One tourniquet for a slow list: the hop starts serving immediately and fills its pool in the
+  # background, so a dead proxy list can never hold up the machine's internet.
+  setsid python3 "$(hop_script)" serve --listen "127.0.0.1:$HOP_PORT" \
+    --tor "127.0.0.1:$TOR_SOCKS_PORT" --state "$HOP_STATE" \
+    >> "$STATE_DIR/exit_hop.log" 2>&1 < /dev/null 9>&- &
+  local i=0
+  while [ "$i" -lt 12 ]; do
+    hop_up && {
+      log "exit hop listening on $HOP_PORT"
+      # Written by root, read by the panel: the log and the pool must not be root-only.
+      chmod 644 "$STATE_DIR/exit_hop.log" "$HOP_STATE" 2>/dev/null || true
+      chown openhands:openhands "$STATE_DIR/exit_hop.log" "$HOP_STATE" 2>/dev/null || true
+      return 0
+    }
+    sleep 0.5
+    i=$((i + 1))
+  done
+  log "exit hop did not start; traffic will use the Tor exit"
+  return 1
+}
+
+stop_hop() {
+  pkill -f "exit_hop.py serve --listen 127.0.0.1:$HOP_PORT" >/dev/null 2>&1 || true
+  return 0
+}
+
+# The address the proxy hands back is the one services must see. Measured through the hop itself,
+# never inferred from a config file: a listening hop with a dead upstream is still a dead chain.
+hop_exit_ip() {
+  hop_up || { echo ""; return 0; }
+  # Two attempts: the first connection through a fresh proxy pays the Tor circuit plus the proxy
+  # handshake plus TLS, which can outlast a single timeout right after an apply.
+  local i=0 out=""
+  while [ "$i" -lt 2 ]; do
+    out="$(curl -q -s --connect-timeout 8 --max-time 30 --socks5-hostname "127.0.0.1:$HOP_PORT" \
+      https://api.ipify.org 2>/dev/null || true)"
+    [ -n "$out" ] && break
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
 }
 
 # A connection the agent runtime opened before the rules existed keeps its route until it is
@@ -533,6 +595,7 @@ profile_sha() {
 
 emit_status() {
   local wp="down" torp="down" pv="down" ks="false" boot exit_ip tor_ip ok="false"
+  local hop="down" hop_ip="" hop_layer="none" hop_pool=0
   local verified="false" verified_at=0 vboot="" vpass="" vsha="" psha="" pid="" age=999999 now role="dns"
   port_up "$WP_SOCKS_PORT" && wp="up"
   port_up "$TOR_SOCKS_PORT" && torp="up"
@@ -549,6 +612,17 @@ emit_status() {
   if [ "$torp" = up ] && [ -z "$tor_ip" ]; then
     sleep 2
     tor_ip="$(curl -q -s --connect-timeout 5 --max-time 20 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://api.ipify.org 2>/dev/null || true)"
+  fi
+  # The hop is measured through itself, and its own state says whether a proxy is carrying that
+  # request or whether it fell back to a Tor exit. An address measured through a hop with an empty
+  # pool is a Tor exit, and calling it a proxy would be the same lie as calling the uplink an exit.
+  if hop_up; then
+    hop="up"
+    hop_ip="$(hop_exit_ip)"
+    hop_pool="$(python3 "$(hop_script)" status --state "$HOP_STATE" 2>/dev/null \
+      | sed -n 's/.*"pool": *\([0-9]*\).*/\1/p' | head -1)"
+    hop_pool="${hop_pool:-0}"
+    [ "$hop_pool" -gt 0 ] && hop_layer="proxy"
   fi
   local tundns="down" fails=0 restarts=0
   resolver_ok && tundns="up"
@@ -574,15 +648,22 @@ emit_status() {
   # the Tor circuit is the one carrying traffic. A socket that merely listens is not enough.
   if [ "$wp" = up ] && [ -n "$exit_ip" ] && [ "$ks" = true ] && [ "$torp" = up ]; then
     if [ "$MODE" = "vpn+tor" ]; then
-      [ -n "$tor_ip" ] && ok="true"
+      # The hop carries the traffic, so it has to answer with an address of its own. A hop that
+      # listens but cannot reach its proxy is a dead chain, exactly like a listening privoxy was.
+      if [ -n "$hop_ip" ]; then
+        ok="true"
+      else
+        [ -n "$tor_ip" ] && ok="true"
+      fi
     else
       ok="true"
     fi
   fi
-  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","tor_relay":"%s","exit_ip":"%s","tor_exit_ip":"%s","dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
+  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","tor_relay":"%s","exit_ip":"%s","tor_exit_ip":"%s","exit_hop":"%s","exit_hop_ip":"%s","exit_hop_layer":"%s","exit_hop_pool":%s,"dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
     "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" "$(proxy_running && echo up || echo down)" \
     "$(tor_relay_running && echo up || echo down)" \
-    "$exit_ip" "$tor_ip" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
+    "$exit_ip" "$tor_ip" "$hop" \
+    "$([ "$hop_layer" = proxy ] && echo "$hop_ip" || echo "")" "$hop_layer" "$hop_pool" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
     "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" \
     "$tundns" "$fails" "$restarts" > "$STATUS.tmp"
   chmod 644 "$STATUS.tmp"; chown openhands:openhands "$STATUS.tmp" 2>/dev/null || true
@@ -615,6 +696,13 @@ PYEOF
   stop_privoxy >/dev/null 2>&1
   start_privoxy >/dev/null 2>&1
   log "privoxy restarted so the next request opens a stream on the new circuit"
+  # A new Tor circuit alone changes the Tor exit, but the address the world sees is the proxy's.
+  # Rotating the hop is what actually moves the public address when the exit is a proxy.
+  if hop_up; then
+    local hoprot
+    hoprot="$(python3 "$(hop_script)" rotate --state "$HOP_STATE" 2>/dev/null || true)"
+    [ -n "$hoprot" ] && log "exit hop rotated: $hoprot"
+  fi
 }
 
 # Tor bootstraps and the WireGuard handshake completes a few seconds after the processes start.
@@ -648,6 +736,32 @@ verify() {
   # above can measure the rule. With Tor as the exit the redirect must land the request on a Tor
   # exit; anything else (the VPN's address, the sandbox's own) breaks the promise.
   local bypass_ip="" bypass="skipped"
+  # The last hop, measured through itself: when it answers, it answers with the address a site sees.
+  # check.torproject is asked rather than api.ipify so the same request also says whether that exit
+  # is a Tor node; with a proxy in front of Tor the answer is expected to be "not Tor", and the
+  # address is the proxy's.
+  local hop_ip="" exit_kind="tor" tor_layer_ip=""
+  if hop_up; then
+    # api.ipify.org, not check.torproject: many exit proxies refuse the Tor project's own checker,
+    # and a checker that refuses the request would make the hop look dead while it is carrying
+    # everything. Whether the request ended at a proxy or at a Tor exit is answered by the hop's
+    # own state (its verified pool), which is what its status file is for.
+    local hop_out hop_pool
+    hop_out="$(curl -q -s --max-time 45 --socks5-hostname "127.0.0.1:$HOP_PORT" \
+      https://api.ipify.org 2>/dev/null || true)"
+    hop_ip="$(printf '%s' "$hop_out" | tr -d '\r\n' | grep -Eo '^[0-9a-fA-F.:]{7,45}$' || true)"
+    hop_pool="$(python3 "$(hop_script)" status --state "$HOP_STATE" 2>/dev/null \
+      | sed -n 's/.*"pool": *\([0-9]*\).*/\1/p' | head -1)"
+    hop_pool="${hop_pool:-0}"
+    if [ -n "$hop_ip" ] && [ "$hop_pool" -gt 0 ]; then
+      exit_kind="proxy"
+    else
+      [ -n "$hop_ip" ] || log "the exit hop is listening but carried no request; falling back to the Tor exit"
+      [ "$hop_pool" -gt 0 ] || log "the exit hop has no verified proxy; this verdict describes a Tor exit"
+    fi
+    tor_layer_ip="$(curl -q -s --max-time 30 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" \
+      https://check.torproject.org/api/ip 2>/dev/null | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p' || true)"
+  fi
   if [ "$MODE" = "vpn+tor" ]; then
     local as_agent=()
     if command -v setpriv >/dev/null 2>&1; then
@@ -662,6 +776,10 @@ verify() {
       bypass_ip="$(printf '%s' "$bypass_out" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
       if printf '%s' "$bypass_out" | grep -q '"IsTor":true'; then
         bypass="tor"
+      elif [ -n "$bypass_out" ] && [ -n "$hop_ip" ] && [ "$bypass_ip" = "$hop_ip" ]; then
+        # A program that ignores the proxy env is redirected into the relay, which now dials the
+        # same exit hop. Same address as the proxied path means one chain, not a second path.
+        bypass="chain"
       elif [ -n "$bypass_out" ]; then
         bypass="leaked"
       else
@@ -682,6 +800,14 @@ verify() {
   tor_check="$(curl -q -s --max-time 40 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://check.torproject.org/api/ip 2>/dev/null || true)"
   tor="$(printf '%s' "$tor_check" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')"
   printf '%s' "$tor_check" | grep -q '"IsTor":true' && tor_ok=true
+  # What a site sees is the hop's address when the hop is carrying traffic, so that is the number
+  # that goes into tor_exit_ip - the field every consumer already reads as "the world's view".
+  if [ "$exit_kind" = "proxy" ] && [ -n "$hop_ip" ]; then
+    # The measured exit is the proxy's, and it is *not* a Tor node - that is the whole point of the
+    # hop. tor_confirmed keeps its old meaning (check.torproject said IsTor), which the 9050
+    # measurement above still answers, and the exit proof reads exit_kind for the proxy case.
+    tor="$hop_ip"
+  fi
   # DNS leak: an authoritative server reports the resolver address it saw. Ask it through the
   # machine's own resolver, so the answer is what a system lookup really exposes. A private
   # address here means lookups went to the host's resolver instead of the tunnel.
@@ -723,8 +849,11 @@ verify() {
         i=$((i + 1))
       done
       [ -n "$vpn_after" ] || failover="tunnel did not carry traffic after restart"
+      # Tor has to build a fresh circuit after its transport was killed and replaced, and the
+      # lookups ride that circuit: measured live, 24 s was not always enough and the verdict said
+      # "dns did not recover" while the chain was healthy. 60 s is the honest budget for it.
       i=0
-      while [ "$i" -lt 8 ]; do
+      while [ "$i" -lt 20 ]; do
         dns_after="$(getent ahostsv4 resolver.dnscrypt.info 2>/dev/null | awk '{print $1; exit}')"
         [ -n "$dns_after" ] && break
         sleep 3
@@ -764,16 +893,24 @@ verify() {
   # The verdict is computed here, once, so the control plane and a human read the same answer.
   [ -z "$direct" ] || passed=false
   [ -n "$vpn" ] || passed=false
+  # The owner's rule, enforced where the measurement is made: whatever the last hop is, it must not
+  # be the Proton uplink. An exit that equals the uplink is a failure, not a configuration choice.
+  if [ -n "$tor" ] && [ "$tor" = "$vpn" ]; then
+    passed=false
+    log "the measured exit $tor is the Proton uplink: refusing to report this as private"
+  fi
   [ "$ks" = true ] || passed=false
   [ "$dns_ok" = true ] || passed=false
   [ -z "$v6" ] || passed=false
   [ "$failover" = held ] || passed=false
   if [ "$MODE" = "vpn+tor" ]; then
-    { [ "$tor_ok" = true ] && [ -n "$tor" ]; } || passed=false
+    # Either a confirmed Tor exit or a measured proxy exit in front of Tor satisfies the last hop.
+    [ -n "$tor" ] || passed=false
+    { [ "$tor_ok" = true ] || [ "$exit_kind" = "proxy" ]; } || passed=false
     # A bypass that turns out blocked is acceptable (nothing left); one that leaves by anything
     # other than Tor is not, and neither is a probe that could not be run at all.
     case "$bypass" in
-      tor|blocked) ;;
+      tor|chain|blocked) ;;
       *) passed=false ;;
     esac
   fi
@@ -781,7 +918,7 @@ verify() {
   cat > "$STATE_DIR/verify.json.tmp" <<EOF
 {"passed":$passed,"at":$now,"boot_id":"$boot","profile_sha":"$(profile_sha)","mode":"$MODE",
  "direct_egress":"$([ -z "$direct" ] && echo blocked || echo "$direct")",
- "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,"proxy_bypass":"$bypass","proxy_bypass_exit_ip":"$bypass_ip",
+ "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,"exit_kind":"$exit_kind","exit_hop_ip":"$([ "$exit_kind" = proxy ] && echo "$hop_ip" || echo "")","hop_measured_ip":"$hop_ip","tor_layer_exit_ip":"$tor_layer_ip","proxy_bypass":"$bypass","proxy_bypass_exit_ip":"$bypass_ip",
  "dns_resolver_ip":"$dns_ip","dns_tunneled":$dns_ok,
  "ipv6_egress":"$([ -z "$v6" ] && echo blocked || echo "$v6")",
  "kill_switch":$ks,"kill_switch_failover":"$failover","tunnel_dns":"$tundns","restarts":$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0),
@@ -833,11 +970,20 @@ apply() {
   # The traffic exit is what services see, and that is the WireGuard endpoint in vpn mode.
   start_tor || log "tor did not bootstrap; system DNS will be unavailable"
   if [ "$MODE" = "vpn+tor" ]; then
+    # The hop must exist before privoxy and the relay read their upstream, otherwise they would be
+    # configured against Tor and the first apply after a boot would end at a Tor exit.
+    start_hop || log "no proxy exit hop; the chain ends at the Tor exit"
+    # Both are restarted rather than reused: their upstream is written at start-up, so a privoxy
+    # that was serving before the hop existed would keep dialing Tor and quietly end the chain at a
+    # Tor exit (measured live: 8118 answered with a Tor exit while 8120 answered with the proxy).
+    stop_privoxy >/dev/null 2>&1 || true
+    stop_tor_relay >/dev/null 2>&1 || true
     start_privoxy || log "privoxy did not start"
     start_tor_relay || log "tor relay did not start; unproxied traffic would not exit through Tor"
   else
     stop_privoxy || true
     stop_tor_relay || true
+    stop_hop || true
   fi
   write_proxy_env
   write_installer_proxy "$( [ "$MODE" = "vpn+tor" ] && echo "http://127.0.0.1:$PRIVOXY_PORT" || echo "http://127.0.0.1:$WP_HTTP_PORT" )"
@@ -916,6 +1062,10 @@ watch() {
     tor_running || start_tor || true
     proxy_running || start_tunnel_proxy || true
     if [ "$MODE" = "vpn+tor" ]; then
+      # Tor first (the hop dials it), then the hop, then the proxy that fronts it. These three are
+      # one chain: repairing only the first two would leave the last hop missing and the exit would
+      # silently fall back to a Tor exit.
+      hop_up || start_hop || true
       port_up "$PRIVOXY_PORT" || start_privoxy || true
     fi
     if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
@@ -971,6 +1121,7 @@ off() {
   pkill -x wireproxy >/dev/null 2>&1
   pkill -x tor >/dev/null 2>&1
   as_root pkill -x privoxy >/dev/null 2>&1
+  stop_hop || true
   stop_tor_relay || true
   log "privacy layer stopped"
 }

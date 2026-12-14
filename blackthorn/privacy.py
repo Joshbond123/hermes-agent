@@ -210,7 +210,7 @@ class PrivacyManager:
         asking the control plane.
         """
         for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
-                     "identity_mask.c", "README.md"):
+                     "exit_hop.py", "identity_mask.c", "README.md"):
             script = (ASSET_DIR / name).read_text()
             if not script.strip():
                 raise PrivacyError("empty_asset", f"the packaged privacy asset {name} is empty")
@@ -527,6 +527,14 @@ class PrivacyManager:
                         f"in-tunnel resolver {str(data.get('tunnel_dns') or 'unknown')}"
                         + (f"; {int(data.get('restarts'))} restart(s) this boot" if _int(data.get("restarts")) else ""))},
             {"name": "Tor", "status": tor, "detail": tor_detail},
+            {"name": "Exit hop (proxy)",
+             "status": ("VERIFIED" if str(data.get("exit_hop") or "").lower() == "up"
+                        and str(data.get("exit_hop_ip") or "").strip() else "FAILED"),
+             "detail": (f"the world sees {data.get('exit_hop_ip')}; the last handshake out of the machine "
+                        f"is {data.get('exit_kind') or 'tor'} - not the Proton uplink "
+                        f"({data.get('vpn_uplink_ip') or data.get('exit_ip') or 'n/a'})"
+                        if str(data.get("exit_hop_ip") or "").strip() else
+                        "no proxy exit verified: the chain currently ends at a Tor exit")},
             {"name": "Bridges", "status": bridge,
              "detail": f"{bridges} UseBridges line(s)" if bridges else
                        "no bridge lines supplied (BT_TOR_BRIDGES); obfs4 support is present"},
@@ -564,21 +572,33 @@ class PrivacyManager:
         confirmed = data.get("tor_confirmed") is True
         # The unproxied path may legitimately end up blocked (nothing leaves at all), but it must
         # never leave by anything other than Tor.
-        bypass_ok = bypass in ("tor", "blocked", "skipped") and (bypass != "tor" or bool(bypass_ip))
+        bypass_ok = bypass in ("tor", "chain", "blocked", "skipped") and (
+            bypass not in ("tor", "chain") or bool(bypass_ip))
         if mode != "vpn+tor":
             return {"required": False, "ok": True, "tor_exit_ip": "", "tor_confirmed": None,
                     "proxy_bypass": bypass, "proxy_bypass_exit_ip": bypass_ip, "why": "not a Tor-exit mode"}
         missing = []
-        if not confirmed:
-            missing.append("tor_confirmed")
+        # Two shapes of a last hop are acceptable, and both must be measured: a Tor exit
+        # ("IsTor": true) or a proxy in front of Tor, which answers with its own address and is not
+        # a Tor node. The one thing that is never acceptable is the Proton uplink itself - the
+        # owner's rule - so a proxy exit equal to the uplink is treated as no exit at all.
+        kind = str(data.get("exit_kind") or ("tor" if confirmed else "")).strip().lower()
+        hop_ip = str(data.get("exit_hop_ip") or "").strip()
+        vpn_ip = str(data.get("vpn_exit_ip") or "").strip()
+        proxy_ok = bool(kind == "proxy" and hop_ip and (not vpn_ip or hop_ip != vpn_ip))
+        if not (confirmed or proxy_ok):
+            missing.append("tor_confirmed" if kind != "proxy" else "exit_hop_ip")
         if not tor_ip:
             missing.append("tor_exit_ip")
         if not bypass_ok:
             missing.append("proxy_bypass")
         return {"required": True, "ok": not missing, "tor_exit_ip": tor_ip, "tor_confirmed": confirmed,
+                "exit_kind": kind or "unknown", "exit_hop_ip": hop_ip,
                 "proxy_bypass": bypass, "proxy_bypass_exit_ip": bypass_ip,
-                "why": "the probe recorded a Tor exit for both the proxied and the unproxied path" if not missing
-                       else "no proof the exit is Tor: " + ", ".join(missing) + " missing from the probe"}
+                "why": (f"the probe recorded a {kind or 'last'} exit ({tor_ip or 'n/a'}) that is not the Proton "
+                        f"uplink, for both the proxied and the unproxied path" if not missing
+                        else "no proof of a last hop that is not the Proton uplink: "
+                             + ", ".join(missing) + " missing from the probe")}
 
     def _verification(self, data: Dict[str, Any], boot: str, profile_sha: str = "",
                       profile_matches: bool = True, mode: str = "") -> Dict[str, Any]:
@@ -643,21 +663,36 @@ class PrivacyManager:
         live_tor = str((probe or {}).get("tor_exit_ip") or "").strip()
         uplink = str(data.get("exit_ip") or "").strip()
         if mode == "vpn+tor":
+            # tor_exit_ip is what a site sees - the hop's address when the hop is carrying traffic,
+            # a Tor exit otherwise - so it is the external exit either way; exit_kind names which.
             external, kind = live_tor, ("tor" if live_tor else "unknown")
             if not live_tor:
                 external = str(data.get("tor_exit_ip") or "").strip()
                 kind = "tor" if external else "unknown"
+            hop_ip = str(data.get("exit_hop_ip") or "").strip()
+            if hop_ip and str(data.get("exit_hop_layer") or "") == "proxy":
+                external, kind = hop_ip, "proxy"
         else:
             external, kind = uplink, ("vpn" if uplink else "unknown")
         data["mode"] = mode
         data["external_exit_ip"] = external
         data["external_exit_kind"] = kind
         data["external_exit_confirmed"] = bool(
-            kind == "tor" and verification["exit_proof"]["ok"] and verification["ok"])
+            kind in ("tor", "proxy") and verification["exit_proof"]["ok"] and verification["ok"])
         data["vpn_uplink_ip"] = uplink if mode == "vpn+tor" else ""
-        data["exit_path"] = ("agent/browser -> Tor -> wireproxy -> Proton WireGuard -> internet"
-                             if mode == "vpn+tor" else
-                             "agent/browser -> wireproxy -> Proton WireGuard -> internet")
+        data["exit_hop"] = str(data.get("exit_hop") or "down")
+        data["exit_hop_ip"] = str(data.get("exit_hop_ip") or "").strip()
+        # "proxy" only when the hop itself reported a verified exit proxy behind it; the hop with an
+        # empty pool forwards to Tor, and that exit must keep being called a Tor exit.
+        data["exit_hop_layer"] = str(data.get("exit_hop_layer") or "none")
+        data["exit_path"] = (
+            "agent/browser -> Tor -> proxy exit hop -> internet, with Tor riding the Proton "
+            "WireGuard tunnel (the Proton address is the uplink, never the exit)"
+            if mode == "vpn+tor" and data["exit_hop_ip"] else
+            "agent/browser -> Tor -> internet, with Tor riding the Proton WireGuard tunnel "
+            "(no proxy exit verified: the last hop is a Tor exit)"
+            if mode == "vpn+tor" else
+            "agent/browser -> wireproxy -> Proton WireGuard -> internet")
         if live_tor:
             # Prefer what a probe measured on this boot over the snapshot taken at apply time.
             data["tor_exit_ip"] = live_tor
