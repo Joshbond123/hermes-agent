@@ -722,6 +722,48 @@ class OpenHandsComputer:
         elif self.tools is not None:
             log.info("tools on %s deferred until privacy is verified", self._boot[:8])
 
+
+    async def _refresh_shell_key(self) -> bool:
+        """Re-read the sandbox record after a resume rotated its session key.
+
+        ``session_api_key`` changes on every resume, and the privacy gate, the tool provisioner and
+        ``/computer/exec`` all hold a ``SandboxShell`` that was built with the old one. Measured live:
+        after a sandbox reboot the app kept answering "The sandbox rejected its session key" from
+        ``privacy_verify`` while a fresh client with the current key could run commands - the machine
+        was up and the app simply never looked again. One re-read rebuilds the shell in place.
+        """
+        sid = self._sandbox_id
+        if not sid:
+            return False
+        rec = await self.api.find(sid)
+        if rec is None:
+            return False
+        key = str(rec.get("session_api_key") or "")
+        url = self._agent_url(rec)
+        if not key or not url:
+            return False
+        shell = SandboxShell(self.http, url, key)
+        try:
+            await shell.alive(timeout=20.0)
+        except OpenHandsError as exc:
+            log.warning("key refresh: the sandbox still refuses the current key (%s)", exc.code)
+            return False
+        self._sandbox, self._shell = rec, shell
+        self._netns_ok = None
+        log.info("key refresh: re-attached to sandbox %s with the rotated session key", sid)
+        return True
+
+    async def _with_fresh_key(self, call):
+        """Await ``call()``, healing a rotated session key once instead of failing the operation."""
+        try:
+            return await call()
+        except OpenHandsError as exc:
+            if exc.code != "session_key_stale":
+                raise
+            if not await self._refresh_shell_key():
+                raise
+            return await call()
+
     async def _ensure_privacy_gate(self) -> bool:
         """Run the privacy gate and record the result. Never returns True without a live pass.
 
@@ -743,7 +785,7 @@ class OpenHandsComputer:
             return False
         try:
             if hasattr(self.privacy, "enforce"):
-                result = await self.privacy.enforce(self._shell)
+                result = await self._with_fresh_key(lambda: self.privacy.enforce(self._shell))
             else:  # a test double or an older manager: only an explicit "ready" counts
                 st = await self.privacy.ensure(self._shell)
                 result = {"ok": (st or {}).get("ready") is True,
@@ -1547,7 +1589,7 @@ class OpenHandsComputer:
             return {**self.privacy.summary(), "applied": False, "verified": False, "ready": False,
                     "privacy_required": self._privacy_required, "state": "computer_off",
                     "privacy_reason": self._privacy_reason}
-        state = await self.privacy.status(self._shell)
+        state = await self._with_fresh_key(lambda: self.privacy.status(self._shell))
         state["privacy_required"] = self._privacy_required
         state["privacy_ready"] = bool(self._privacy_ready)
         state["local_ready"] = self._shell is not None
@@ -1564,8 +1606,8 @@ class OpenHandsComputer:
             return {"ok": False, "error": "no privacy layer is configured"}
         await self._attach_for_control()
         self.note_activity("privacy_verify")
-        result = await self.privacy.verify(self._shell)
-        state = await self.privacy.status(self._shell)
+        result = await self._with_fresh_key(lambda: self.privacy.verify(self._shell))
+        state = await self._with_fresh_key(lambda: self.privacy.status(self._shell))
         self._record_privacy(state, str(result.get("error") or ""))
         result["ready"] = self._privacy_ready
         result["privacy_state"] = state

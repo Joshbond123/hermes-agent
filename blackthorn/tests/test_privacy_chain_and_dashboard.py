@@ -1,0 +1,216 @@
+"""The privacy chain, the WARP answer and the dashboard must be measured, never assumed."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from blackthorn.health import HealthDashboard  # noqa: E402
+from blackthorn.warp import WarpLayer  # noqa: E402
+
+
+class Shell:
+    """A sandbox shell that answers with a dict of stdout keyed by a marker in the command."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.commands = []
+
+    async def exec(self, command, timeout=60):
+        self.commands.append(command)
+        for marker, out in self.answers.items():
+            if marker in command:
+                return {"exit_code": 0, "stdout": out}
+        return {"exit_code": 0, "stdout": ""}
+
+
+@pytest.mark.asyncio
+async def test_warp_is_reported_blocked_with_evidence_not_guessed():
+    shell = Shell({"tor_udp=": "tor_udp=rep=0x07\ndirect_udp=blocked:Operation not permitted\n"
+                              "profile=present\nwireproxy=present\nkill_switch=on\n"})
+    out = await WarpLayer().probe(shell)
+    assert out["state"] == "blocked"
+    assert out["verified"] is False, "an unverified WARP must never read as verified"
+    assert "0x07" in out["evidence"]["tor_socks5_udp_associate"]
+    assert "Proton" in out["prerequisite"]
+
+
+@pytest.mark.asyncio
+async def test_warp_is_not_used_when_direct_udp_would_work_but_leaks():
+    shell = Shell({"tor_udp=": "tor_udp=rep=0x07\ndirect_udp=allowed\nprofile=present\nkill_switch=off\n"})
+    out = await WarpLayer().probe(shell)
+    assert out["state"] == "not used"
+    assert "leak" in out["reason"]
+
+
+@pytest.mark.asyncio
+async def test_warp_probe_survives_an_unreachable_computer():
+    class Broken:
+        async def exec(self, command, timeout=60):
+            raise RuntimeError("sandbox down")
+
+    out = await WarpLayer().probe(Broken())
+    assert out["ok"] is False and out["state"] == "unknown"
+
+
+FACTS = (
+    "exec=bt-1700000000-42\n"
+    "python=3.13.5\nnode=v24.22.3\npip=pip 26.2.2\n"
+    "dns=ok\nhttps=200\nexit_ip=192.42.116.45\ndirect_exit=192.42.116.45\nv6=000\n"
+    "tor={\"IsTor\":true,\"IP\":\"192.42.116.45\"}\n"
+    "nuclei=Nuclei Engine Version: v3.11.1\nbins=3\nledger={\"apt\": [\"nmap\"]}\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_rows_are_proofs_not_config_reads():
+    power = type("P", (), {"_shell": Shell({"echo \"exec=": FACTS}), "privacy": None})()
+    services = type("S", (), {"power": power})()
+    report = await HealthDashboard(services).report()
+    rows = {row["component"]: row for row in report["rows"]}
+    assert rows["computer execution"]["state"] == "verified"
+    assert rows["sandbox internet"]["state"] == "verified"
+    assert rows["tor circuit"]["state"] == "verified"
+    assert rows["nuclei"]["state"] == "verified"
+    # The unproxied request left from the same address as the chain exit: that is the proof that
+    # nothing bypassed the relay, and it must be stated as such rather than as a leak.
+    assert rows["privacy route"]["state"] == "verified"
+    assert "ipv6" in " ".join(rows).lower()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_is_failed_not_green():
+    facts = FACTS.replace("https=200", "https=000").replace("nuclei=Nuclei Engine Version: v3.11.1",
+                                                             "nuclei=missing")
+    power = type("P", (), {"_shell": Shell({"echo \"exec=": facts}), "privacy": None})()
+    services = type("S", (), {"power": power})()
+    rows = {r["component"]: r for r in (await HealthDashboard(services).report())["rows"]}
+    assert rows["sandbox internet"]["state"] == "failed"
+    assert rows["nuclei"]["state"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_the_dashboard_says_unknown_without_a_computer():
+    power = type("P", (), {"_shell": None, "privacy": None})()
+    services = type("S", (), {"power": power})()
+    rows = (await HealthDashboard(services).report())["rows"]
+    assert rows[0]["state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_rotation_reports_the_truth_including_no_change():
+    """A fixed WireGuard peer cannot change its address; saying "rotated" would be a lie."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Store:
+        def __init__(self):
+            self.saved = {}
+
+        async def get_setting(self, key):
+            return self.saved.get(key, "")
+
+        async def set_setting(self, key, value):
+            self.saved[key] = value
+
+    manager = PrivacyManager(store=Store())
+    states = [{"external_exit_ip": "1.1.1.1", "mode": "vpn", "verified": True, "ready": True}]
+    calls = {"n": 0}
+
+    async def fake_status(shell):
+        state = states[min(calls["n"], len(states) - 1)]
+        calls["n"] += 1
+        holy = dict(state)
+        holy["external_exit_ip"] = state["external_exit_ip"]
+        return holy
+
+    manager.status = fake_status  # type: ignore[assignment]
+
+    async def fake_run(shell, *args, timeout=300):
+        return {"ok": True, "output": "rotated"}
+
+    manager._run = fake_run  # type: ignore[assignment]
+
+    import blackthorn.privacy as mod
+
+    async def no_sleep(*_a, **_k):
+        return None
+
+    clock = {"n": 0}
+
+    def fake_time():
+        clock["n"] += 1
+        # the loop polls for 90 s of wall clock; jump past it so the test does not wait
+        return 1000.0 + (0.0 if clock["n"] < 4 else 10_000.0)
+
+    real_sleep, real_time = mod.asyncio.sleep, mod.time.time
+    mod.asyncio.sleep = no_sleep
+    mod.time.time = fake_time
+    try:
+        out = await manager.rotate(object(), reason="test")
+    finally:
+        mod.asyncio.sleep, mod.time.time = real_sleep, real_time
+    assert out["changed"] is False
+    assert "does not" in out["note"] and "vpn+tor" in out["note"]
+    history = await manager.rotation_history()
+    assert history and history[-1]["changed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_rotated_session_key_is_healed_instead_of_failing_the_call():
+    """Measured live: after a sandbox reboot the app kept answering 401 with the old key while a
+    fresh client ran commands fine - the machine was up and the app never looked again."""
+    from blackthorn.openhands_computer import OpenHandsComputer, OpenHandsError
+
+    class Api:
+        def __init__(self):
+            self.finds = 0
+
+        async def find(self, sid):
+            self.finds += 1
+            return {"id": sid, "session_api_key": "new-key",
+                    "exposed_urls": [{"name": "AGENT_SERVER", "url": "https://agent.example"}]}
+
+    class FakeShell:
+        def __init__(self, http, url, key):
+            self.url, self.key = url, key
+
+        async def alive(self, timeout=15.0):
+            if self.key != "new-key":
+                raise OpenHandsError("session_key_stale", "The sandbox rejected its session key")
+            return {"ok": True}
+
+    computer = object.__new__(OpenHandsComputer)
+    computer._sandbox_id, computer._sandbox = "sb-1", {}
+    computer._shell, computer._netns_ok = FakeShell(None, "u", "old-key"), True
+    import httpx
+    import blackthorn.openhands_computer as mod
+
+    computer.http, computer.api = httpx.AsyncClient(), Api()
+    real_shell, mod.SandboxShell = mod.SandboxShell, FakeShell
+    try:
+        assert await computer._refresh_shell_key() is True
+    finally:
+        mod.SandboxShell = real_shell
+    assert computer._shell.key == "new-key"
+    mod.SandboxShell = FakeShell
+    computer._shell = FakeShell(None, "u", "new-key")
+
+    calls = {"n": 0}
+
+    async def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OpenHandsError("session_key_stale", "The sandbox rejected its session key")
+        return "done"
+
+    try:
+        assert await computer._with_fresh_key(flaky) == "done"
+        assert calls["n"] == 2
+    finally:
+        mod.SandboxShell = real_shell
+        await computer.http.aclose()

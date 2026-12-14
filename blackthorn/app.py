@@ -188,18 +188,33 @@ def build_services(settings: Settings, *, executor: Any = None, http: Any = None
             username=backup_user, kaggle_key=backup_key,
             kernel=(os.environ.get("KAGGLE_KERNEL_BACKUP") or "youmu6/vexa-direct-gpu-endpoint").strip(),
             runs=runs, slot="backup")
+    from .health import HealthDashboard
+    _dashboard = None
     from .gpu_pool import GpuPool
     pool = GpuPool(kaggle, backup)
     from .colab_accounts import ColabAccounts
     colab = ColabAccounts(store)
     pool.colab = colab
+    # Cloudflare WARP is measured on the machine, never assumed: the layer answers with evidence.
+    if power is not None:
+        from .warp import WarpLayer
+        power.warp = WarpLayer()
     # The catalogue resolves the hosted model against the endpoint's live address and health.
     resolver._live = pool
     return Services(settings=settings, store=store, resolver=resolver, registry=default_registry(), http=http,
                     tavily=TavilyKeys(store), computer=computer, runs=runs,
                     power=power, static_dir=static_dir or STATIC_DIR,
-                    lab=lab, capabilities=capabilities, gpu=pool, colab=colab)
+                    lab=lab, capabilities=capabilities, gpu=pool, colab=colab,
+                    dashboard=None)
 
+
+
+def _bind_dashboard(app: Any) -> None:
+    """The dashboard needs the finished Services object, so it is bound right after construction."""
+    from .health import HealthDashboard
+    services = getattr(app.state, "services", None)
+    if services is not None and getattr(services, "dashboard", None) is None:
+        services.dashboard = HealthDashboard(services)
 
 
 class SecurityHeadersMiddleware:
@@ -415,6 +430,9 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
     app = FastAPI(title="Blackthorn", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.bt = bt
     app.state.settings = settings
+    if getattr(bt, "dashboard", None) is None:
+        from .health import HealthDashboard
+        bt.dashboard = HealthDashboard(bt)
     app.include_router(router)
     app.include_router(auth_router)
 

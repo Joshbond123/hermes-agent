@@ -709,6 +709,69 @@ class PrivacyManager:
         state["checked_at"] = int(time.time())
         return state
 
+    async def rotate(self, shell: Any, *, reason: str = "") -> Dict[str, Any]:
+        """Ask the chain for a new exit and *verify* that the address the world sees changed.
+
+        What can and cannot rotate is stated, not implied. In ``vpn+tor`` the visible address is a
+        Tor exit, and one ``SIGNAL NEWNYM`` makes Tor build fresh circuits - a real new address. In
+        ``vpn`` the Proton endpoint is a fixed WireGuard peer, so the visible address stays the same
+        and "rotated" would be a lie: the reply says ``changed: false`` and why. Rotation never
+        re-applies the layer, so the chain cannot be broken by rotating it.
+        """
+        before_state = await self.status(shell)
+        before = str(before_state.get("external_exit_ip") or "").strip()
+        mode = str(before_state.get("mode") or self.mode)
+        started = time.time()
+        run = await self._run(shell, "rotate", timeout=240)
+        after_state: Dict[str, Any] = {}
+        after = ""
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            after_state = await self.status(shell)
+            after = str(after_state.get("external_exit_ip") or "").strip()
+            if after and after != before:
+                break
+            await asyncio.sleep(3)
+        changed = bool(before and after and before != after)
+        outcome = {
+            "ok": bool(run.get("ok")) and bool(after),
+            "reason": reason, "mode": mode, "before": before, "after": after, "changed": changed,
+            "took_s": round(time.time() - started, 1),
+            "verified": bool(after) and bool(after_state.get("verified")),
+            "chain_intact": bool(after_state.get("ready")),
+            "note": "", "output": str(run.get("output") or "")[-400:],
+        }
+        if changed:
+            outcome["note"] = "a fresh exit answered from the same chain"
+        elif mode == "vpn":
+            outcome["note"] = ("this mode exits through a fixed WireGuard peer, so its address does not "
+                               "rotate; switch to vpn+tor for a rotatable exit")
+        else:
+            outcome["note"] = "the exit address did not change; the chain was left as it was"
+        await self._record_rotation(outcome)
+        return outcome
+
+    async def rotation_history(self) -> List[Dict[str, Any]]:
+        if self.store is None:
+            return []
+        try:
+            raw = await self.store.get_setting("bt_privacy_rotations")
+            rows = json.loads(raw) if raw else []
+            return rows if isinstance(rows, list) else []
+        except Exception:  # noqa: BLE001 - history is a convenience, never a gate
+            return []
+
+    async def _record_rotation(self, outcome: Dict[str, Any]) -> None:
+        if self.store is None:
+            return
+        try:
+            rows = await self.rotation_history()
+            rows.append({k: outcome.get(k) for k in ("at", "mode", "before", "after", "changed",
+                                                     "reason", "verified")} | {"at": int(time.time())})
+            await self.store.set_setting("bt_privacy_rotations", json.dumps(rows[-50:]))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("rotation history not saved: %s", type(exc).__name__)
+
     async def verify(self, shell: Any) -> Dict[str, Any]:
         """Run the leak probes inside the sandbox and return what they measured.
 

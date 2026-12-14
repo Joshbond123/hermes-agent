@@ -52,6 +52,7 @@ class Services:
     gpu: Any = None             # the Kaggle GPU that serves the local Qwen model
     colab: Any = None           # connected Google Colab accounts and their OAuth flows
     keepalive: Any = None       # the loop that keeps the free-tier host awake while runs work
+    dashboard: Any = None       # the measured status table (real probes, never config files)
     _prompt_cache: tuple = field(default=(0.0, ""))
     _memory_cache: tuple = field(default=(0.0, ()))
 
@@ -1095,6 +1096,63 @@ async def computer_privacy_verify(request: Request):
         return await power.privacy_verify()
     except Exception as exc:  # noqa: BLE001
         raise _err(502, "privacy_verify_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
+@router.get("/api/health/dashboard")
+async def health_dashboard(request: Request, refresh: bool = Query(False)):
+    """Every row is a measurement on the machine, not a configuration file read back."""
+    dash = getattr(svc(request), "dashboard", None)
+    if dash is None:
+        raise _err(503, "dashboard_unavailable", "the dashboard is not wired on this deployment")
+    try:
+        report = await dash.report(force=bool(refresh))
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "dashboard_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+    report["markdown"] = dash.as_markdown(report.get("rows") or [])
+    return report
+
+
+@router.get("/api/computer/warp")
+async def computer_warp(request: Request, probe: bool = Query(True)):
+    """Cloudflare WARP: measured, never assumed. Nothing green without Cloudflare confirming it."""
+    power = _power(request)
+    warp = getattr(power, "warp", None)
+    if warp is None:
+        return {"state": "unconfigured", "verified": False,
+                "reason": "this deployment has no WARP probe wired"}
+    shell = getattr(power, "_shell", None)
+    if shell is None or not probe:
+        return warp.summary()
+    try:
+        return await warp.probe(shell)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "warp_probe_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
+@router.post("/api/computer/privacy/rotate")
+async def computer_privacy_rotate(request: Request):
+    """Ask the chain for a new exit and report whether the public address actually changed."""
+    power = _power(request)
+    privacy = getattr(power, "privacy", None)
+    if privacy is None or not hasattr(privacy, "rotate"):
+        raise _err(503, "privacy_unavailable", "the privacy layer is not configured on this deployment")
+    await power.ensure_running()
+    shell = getattr(power, "_shell", None)
+    if shell is None:
+        raise _err(503, "computer_off", "the computer is not attached")
+    power.note_activity("privacy_rotate")
+    try:
+        return await privacy.rotate(shell, reason="requested by the owner")
+    except Exception as exc:  # noqa: BLE001
+        raise _err(502, "privacy_rotate_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+
+
+@router.get("/api/computer/privacy/rotations")
+async def computer_privacy_rotations(request: Request):
+    privacy = getattr(_power(request), "privacy", None)
+    if privacy is None or not hasattr(privacy, "rotation_history"):
+        return {"rotations": []}
+    return {"rotations": await privacy.rotation_history()}
 
 
 @router.get("/api/computer/policy")

@@ -419,3 +419,110 @@ def test_a_stale_ledger_entry_is_filtered_before_replay():
 
     ledger = asyncio.run(ToolsProvisioner()._read_ledger(_Shell()))
     assert ledger["apt"] == ["nmap", "tree"], ledger
+
+
+# --------------------------------------------------------------------------- install ledger truth
+@pytest.mark.asyncio
+async def test_only_installs_that_verify_are_recorded():
+    """Live, the ledger claimed ``pip: [nuclei, masscan]`` and neither could be imported."""
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class Shell:
+        def __init__(self):
+            self.written = ""
+
+        async def exec(self, command, timeout=60):
+            if command.startswith("cat "):
+                return {"exit_code": 0, "stdout": "{}"}
+            if "command -v" in command and "dpkg -s" in command:
+                return {"exit_code": 0, "stdout": "apt:nmap\n"}       # only nmap really landed
+            if "printf %s" in command:
+                self.written = command
+                return {"exit_code": 0, "stdout": ""}
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    prov = ToolsProvisioner()
+    await prov.record_command(shell, "sudo -n apt-get install -y nmap tree; pip install nuclei masscan")
+    import base64
+    payload = shell.written.split("printf %s '")[1].split("'")[0]
+    ledger = json.loads(base64.b64decode(payload))
+    assert ledger["apt"] == ["nmap"]
+    assert ledger["pip"] == [], "an unimportable package must never enter the ledger"
+
+
+@pytest.mark.asyncio
+async def test_a_downloaded_tool_is_recorded_with_its_url_and_replayed():
+    """nuclei came from a GitHub release, so an apt-only ledger could not put it back."""
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class Shell:
+        def __init__(self):
+            self.commands = []
+
+        async def exec(self, command, timeout=60):
+            self.commands.append(command)
+            if command.startswith("cat "):
+                return {"exit_code": 0, "stdout": "{}"}
+            if "printf %s" in command:
+                return {"exit_code": 0, "stdout": ""}
+            if "command -v nuclei" in command:
+                return {"exit_code": 0, "stdout": "rc=0"}
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    prov = ToolsProvisioner()
+    url = "https://github.com/projectdiscovery/nuclei/releases/download/v3.4.10/nuclei_3.4.10_linux_amd64.zip"
+    await prov.record_command(shell, f"curl -sSL -o /tmp/n.zip {url} && unzip -o /tmp/n.zip -d /tmp/x")
+    written = [c for c in shell.commands if "printf %s" in c]
+    assert written, "a verified downloaded binary must be recorded"
+    import base64
+    payload = written[0].split("printf %s '")[1].split("'")[0]
+    ledger = json.loads(base64.b64decode(payload))
+    assert ledger["bin"] == [{"name": "nuclei", "url": url}]
+
+
+def test_the_ledger_ignores_a_binary_row_without_an_https_url():
+    from blackthorn.computer_tools import _BINARY
+    assert _BINARY.match("nuclei") and _BINARY.match("subfinder")
+    assert not _BINARY.match("../etc/passwd")
+
+
+@pytest.mark.asyncio
+async def test_python_packages_that_are_invisible_are_repaired():
+    """The live sandbox user's interpreter had no packages directory on sys.path at all."""
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class Shell:
+        def __init__(self):
+            self.fixed = False
+
+        async def exec(self, command, timeout=60):
+            if "sysconfig" in command and "echo seen=" in command:
+                seen = "1" if self.fixed else "0"
+                return {"exit_code": 0, "stdout": f"lib=/usr/local/lib/python3.13/site-packages\n"
+                                                  f"dp=/usr/local/lib/python3.13/dist-packages\nseen={seen}\n"}
+            if ".pth" in command:
+                self.fixed = True
+                return {"exit_code": 0, "stdout": "pip 26.2.2 from site-packages"}
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    out = await ToolsProvisioner().repair_python(shell)
+    assert out["repaired"] is True and out["ok"] is True
+    assert shell.fixed, "the repair must write the .pth that puts site-packages on sys.path"
+
+    again = await ToolsProvisioner().repair_python(shell)
+    assert again["repaired"] is False and again["visible"] == 1, "a healthy interpreter is left alone"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_probe_is_not_reported_as_broken_python():
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class Shell:
+        async def exec(self, command, timeout=60):
+            return {"exit_code": 0, "stdout": ""}
+
+    out = await ToolsProvisioner().repair_python(Shell())
+    assert out["ok"] is True and out.get("unknown") is True
