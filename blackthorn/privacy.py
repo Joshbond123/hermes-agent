@@ -722,21 +722,30 @@ class PrivacyManager:
         before = str(before_state.get("external_exit_ip") or "").strip()
         mode = str(before_state.get("mode") or self.mode)
         started = time.time()
-        run = await self._run(shell, "rotate", timeout=240)
         after_state: Dict[str, Any] = {}
         after = ""
-        deadline = time.time() + 90
-        while time.time() < deadline:
-            after_state = await self.status(shell)
-            after = str(after_state.get("external_exit_ip") or "").strip()
+        attempts = 0
+        run: Dict[str, Any] = {}
+        # One NEWNYM does not always buy a different exit - Tor may hand back the same one, which is
+        # what the first live rotation measured (`newnym: true`, same address for 90 s). Ask again,
+        # up to three times, and only then report that the address did not change.
+        while attempts < 3 and time.time() - started < 180:
+            attempts += 1
+            run = await self._run(shell, "rotate", timeout=180)
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                after_state = await self.status(shell)
+                after = str(after_state.get("external_exit_ip") or "").strip()
+                if after and after != before:
+                    break
+                await asyncio.sleep(3)
             if after and after != before:
                 break
-            await asyncio.sleep(3)
         changed = bool(before and after and before != after)
         outcome = {
             "ok": bool(run.get("ok")) and bool(after),
             "reason": reason, "mode": mode, "before": before, "after": after, "changed": changed,
-            "took_s": round(time.time() - started, 1),
+            "took_s": round(time.time() - started, 1), "attempts": attempts,
             "verified": bool(after) and bool(after_state.get("verified")),
             "chain_intact": bool(after_state.get("ready")),
             "note": "", "output": str(run.get("output") or "")[-400:],
@@ -747,7 +756,8 @@ class PrivacyManager:
             outcome["note"] = ("this mode exits through a fixed WireGuard peer, so its address does not "
                                "rotate; switch to vpn+tor for a rotatable exit")
         else:
-            outcome["note"] = "the exit address did not change; the chain was left as it was"
+            outcome["note"] = (f"{attempts} new-circuit request(s) did not change the exit address; the "
+                               "chain was left as it was")
         await self._record_rotation(outcome)
         return outcome
 

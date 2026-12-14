@@ -214,3 +214,54 @@ async def test_a_rotated_session_key_is_healed_instead_of_failing_the_call():
     finally:
         mod.SandboxShell = real_shell
         await computer.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rotation_asks_again_when_the_first_newnym_keeps_the_same_exit():
+    """Measured live: `newnym: true` and the address stayed 185.220.100.254 for 90 s."""
+    from blackthorn.privacy import PrivacyManager
+
+    class Store:
+        async def get_setting(self, key):
+            return ""
+
+        async def set_setting(self, key, value):
+            pass
+
+    manager = PrivacyManager(store=Store())
+    seen = {"n": 0}
+
+    async def fake_status(shell):
+        seen["n"] += 1
+        # the same address through the whole first attempt, a new one during the second
+        ip = "1.1.1.1" if seen["n"] <= 20 else "2.2.2.2"
+        return {"external_exit_ip": ip, "mode": "vpn+tor", "verified": True, "ready": True}
+
+    manager.status = fake_status  # type: ignore[assignment]
+    calls = {"n": 0}
+
+    async def fake_run(shell, *args, timeout=300):
+        calls["n"] += 1
+        return {"ok": True, "output": '{"ok":true,"newnym":true}'}
+
+    manager._run = fake_run  # type: ignore[assignment]
+
+    import blackthorn.privacy as mod
+
+    async def no_sleep(*_a, **_k):
+        return None
+
+    clock = {"n": 0}
+
+    def fake_time():
+        clock["n"] += 1
+        return 1000.0 + clock["n"] * 3.0        # ~15 polls per 45 s attempt
+
+    real_sleep, real_time = mod.asyncio.sleep, mod.time.time
+    mod.asyncio.sleep, mod.time.time = no_sleep, fake_time
+    try:
+        out = await manager.rotate(object(), reason="test")
+    finally:
+        mod.asyncio.sleep, mod.time.time = real_sleep, real_time
+    assert calls["n"] >= 2, "a rotation that did not move must try again before reporting"
+    assert out["changed"] is True
