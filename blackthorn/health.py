@@ -32,8 +32,8 @@ echo "v6=$(curl -s -m 8 -6 -o /dev/null -w '%{http_code}' https://api.ipify.org 
 echo "tor_chain=$(curl -s -m 25 -x http://127.0.0.1:8118 https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
 echo "tor_direct=$(curl -s -m 25 --noproxy '*' https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
 echo "tor=$(curl -s -m 25 --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
-echo "nuclei=$(command -v nuclei >/dev/null 2>&1 && nuclei -version 2>/dev/null | head -1 | cut -c1-40 || echo missing)"
-echo "bins=$(command -v nmap masscan subfinder httpx ama ss 2>/dev/null | wc -l)"
+echo "nuclei=$(command -v nuclei >/dev/null 2>&1 && nuclei -version 2>&1 | head -1 | cut -c1-48 || echo missing)"
+echo "bins=$(for b in nmap masscan nuclei subfinder httpx amass nikto whatweb sqlmap; do command -v $b >/dev/null 2>&1 && printf '%s ' $b; done)"
 echo "ledger=$(head -c 300 /workspace/.blackthorn-tools/installed.json 2>/dev/null)"
 """
 
@@ -125,11 +125,14 @@ class HealthDashboard:
                 rows.append(self._row("tor circuit", "verified" if "IsTor" in (facts.get("tor") or "") else "failed",
                                       str(facts.get("tor") or "no answer")[:80],
                                       "check.torproject.org/api/ip through the SOCKS port"))
-                rows.append(self._row("nuclei", "verified" if (facts.get("nuclei") or "").lower().startswith("nuclei") else "failed",
+                rows.append(self._row("nuclei",
+                                      "verified" if "nuclei engine version" in (facts.get("nuclei") or "").lower() else "failed",
                                       facts.get("nuclei") or "not installed", "nuclei -version"))
-                rows.append(self._row("tool installation", "verified" if facts.get("bins") not in ("", "0") else "failed",
-                                      f"{facts.get('bins') or '0'} probed binaries present; ledger {str(facts.get('ledger') or '')[:120]}",
-                                      "command -v for nmap/masscan/subfinder/httpx/amass"))
+                present = [b for b in (facts.get("bins") or "").split() if b]
+                rows.append(self._row("tool installation", "verified" if len(present) >= 2 else "failed",
+                                      f"{len(present)}/9 present: {' '.join(present) or 'none'}; "
+                                      f"ledger {str(facts.get('ledger') or '')[:100]}",
+                                      "command -v for nmap/masscan/nuclei/subfinder/httpx/amass/nikto/whatweb/sqlmap"))
             else:
                 rows.append(self._row("computer execution", "unknown", "the computer is not attached",
                                       "no probe could run"))
