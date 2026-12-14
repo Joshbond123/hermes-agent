@@ -461,6 +461,20 @@ class PrivacyManager:
                                "(the tunnel is dead)")}
         return {"ok": True, "detail": f"carried a request; the world answers {answer[:60]}"}
 
+    async def _hop_state(self, shell: Any) -> Dict[str, Any]:
+        """What the last hop is right now: listening, how many exits verified, which one it will use."""
+        try:
+            res = await shell.exec(f"sudo -n bash {self.remote_dir}/privacy.sh hop", timeout=45)
+        except Exception:  # noqa: BLE001 - a status read must never fail because the hop is missing
+            return {}
+        if res.get("exit_code") != 0:
+            return {}
+        try:
+            out = json.loads(str(res.get("stdout") or "").strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001
+            return {}
+        return out if isinstance(out, dict) else {}
+
     async def _read_json(self, shell: Any, name: str) -> Dict[str, Any]:
         """Read one report file, as the agent user and then as root.
 
@@ -674,6 +688,24 @@ class PrivacyManager:
                 external, kind = hop_ip, "proxy"
         else:
             external, kind = uplink, ("vpn" if uplink else "unknown")
+        # The hop's own state is cheap to read and moves every minute (the pool fills, entries die),
+        # so it is read live instead of trusting a snapshot that may be an hour old. status.json's
+        # copy is only used when the live read is unavailable.
+        hop_live = await self._hop_state(shell)
+        if hop_live:
+            data["exit_hop"] = "up" if hop_live.get("up") else "down"
+            state = hop_live.get("state") or {}
+            current = state.get("current") or {}
+            pool = int(state.get("pool") or 0)
+            data["exit_hop_pool"] = pool
+            if hop_live.get("up") and pool > 0 and str(state.get("exit_layer") or "") == "proxy":
+                data["exit_hop_layer"] = "proxy"
+                data["exit_hop_ip"] = str(current.get("exit_ip") or data.get("exit_hop_ip") or "").strip()
+                if data["exit_hop_ip"]:
+                    external, kind = data["exit_hop_ip"], "proxy"
+            elif hop_live.get("up"):
+                data["exit_hop_layer"] = "none"
+                data["exit_hop_ip"] = ""
         data["mode"] = mode
         data["external_exit_ip"] = external
         data["external_exit_kind"] = kind

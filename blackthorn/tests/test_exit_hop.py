@@ -273,6 +273,32 @@ def test_the_hop_is_shipped_with_the_other_assets():
     assert '"exit_hop.py"' in source
 
 
+# --------------------------------------------------------------------------- the live hop read
+@pytest.mark.asyncio
+async def test_the_panel_reads_the_hop_live_and_reports_the_pool_it_finds():
+    class Shell:
+        def __init__(self, out):
+            self.out = out
+
+        async def exec(self, command, timeout=60):
+            assert "privacy.sh hop" in command
+            return {"exit_code": 0, "stdout": self.out}
+
+    manager = PrivacyManager()
+    good = json.dumps({"up": True, "state": {"exit_layer": "proxy", "pool": 8,
+                                             "current": {"exit_ip": "203.0.113.10"}}})
+    assert await manager._hop_state(Shell(good)) == json.loads(good)
+    assert await manager._hop_state(Shell("not json")) == {}
+    assert await manager._hop_state(Shell("")) == {}
+
+
+def test_the_hop_report_command_exists_and_needs_no_network():
+    source = (ASSET / "privacy.sh").read_text()
+    assert "hop)    hop_report ;;" in source
+    report = source.split("hop_report() {", 1)[1].split("\n}", 1)[0]
+    assert "curl" not in report, "the panel polls this; it must not generate traffic"
+
+
 # --------------------------------------------------------------------------- the proof and the panel
 def verify_data(**over):
     data = {"passed": True, "at": 1, "boot_id": "b", "profile_sha": "s", "mode": "vpn+tor",

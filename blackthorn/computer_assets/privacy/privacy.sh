@@ -384,6 +384,15 @@ stop_hop() {
 
 # The address the proxy hands back is the one services must see. Measured through the hop itself,
 # never inferred from a config file: a listening hop with a dead upstream is still a dead chain.
+# Cheap and offline: the hop's own state, which is what the panel polls. No curl, so a dashboard
+# refresh costs nothing and cannot make the machine look slow.
+hop_report() {
+  local up="false" state="{}"
+  hop_up && up="true"
+  [ -f "$(hop_script)" ] && state="$(python3 "$(hop_script)" status --state "$HOP_STATE" 2>/dev/null || echo "{}")"
+  printf '{"up":%s,"state":%s}\n' "$up" "$state"
+}
+
 hop_exit_ip() {
   hop_up || { echo ""; return 0; }
   # Two attempts: the first connection through a fresh proxy pays the Tor circuit plus the proxy
@@ -622,7 +631,16 @@ emit_status() {
     hop_pool="$(python3 "$(hop_script)" status --state "$HOP_STATE" 2>/dev/null \
       | sed -n 's/.*"pool": *\([0-9]*\).*/\1/p' | head -1)"
     hop_pool="${hop_pool:-0}"
-    [ "$hop_pool" -gt 0 ] && hop_layer="proxy"
+    if [ "$hop_pool" -gt 0 ]; then
+      hop_layer="proxy"
+      # The hop verified this address itself when it was admitted to the pool. If the live curl
+      # above timed out, that measured address is still the honest answer, and it is labelled by
+      # where it came from.
+      if [ -z "$hop_ip" ]; then
+        hop_ip="$(python3 "$(hop_script)" status --state "$HOP_STATE" 2>/dev/null \
+          | sed -n 's/.*"exit_ip": *"\([^"]*\)".*/\1/p' | head -1)"
+      fi
+    fi
   fi
   local tundns="down" fails=0 restarts=0
   resolver_ok && tundns="up"
@@ -1301,6 +1319,7 @@ paths() {
 case "${1:-apply}" in
   apply)  apply ;;
   status) emit_status ;;
+  hop)    hop_report ;;
   probe)  probe ;;
   verify) verify ;;
   rotate) rotate ;;
@@ -1309,7 +1328,7 @@ case "${1:-apply}" in
   off)    off ;;
   quarantine) quarantine ;;
   watch)  watch ;;
-  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|paths|mode <vpn|vpn+tor>|off|quarantine|watch" >&2; exit 2 ;;
+  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|paths|mode <vpn|vpn+tor>|hop|off|quarantine|watch" >&2; exit 2 ;;
 esac
 
 
