@@ -25,8 +25,10 @@ BROWSER_ASSET = Path(__file__).with_name("computer_assets") / "browse.py"
 STATE_DIR = ".blackthorn-tools"
 MARKER = "ready.json"
 CHUNK = 32_000
+# nuclei is required, not optional: the agent is expected to install *and use* it, and a machine
+# that lost it must be repaired on the next boot rather than left silently incomplete.
 REQUIRED_BINARIES = ("nmap", "sqlmap", "hydra", "gobuster", "ffuf", "john", "dirb", "tcpdump",
-                     "whois", "nc", "masscan", "dig", "rg", "jq")
+                     "whois", "nc", "masscan", "dig", "rg", "jq", "nuclei")
 # The browser lives beside the toolset so boot can warm it: cold, Camoufox costs a pip install
 # plus a ~200 MB bundle download, and paying that inside the first browse made a single page
 # visit take ten minutes.
