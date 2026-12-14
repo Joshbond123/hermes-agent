@@ -365,6 +365,15 @@ def test_probe_rejects_a_candidate_that_does_not_answer_the_echo(monkeypatch, tm
     assert exit_hop.probe("socks5", "192.0.2.1", 1080, ("127.0.0.1", 9050)) is None
 
 
+def test_the_hop_cannot_stall_the_machine():
+    """Every wait a hop adds is a wait the machine's own traffic pays."""
+    assert exit_hop.DIAL_TIMEOUT <= 8, "a dead proxy must be abandoned quickly"
+    assert exit_hop.ANSWER_TIMEOUT <= 10
+    assert exit_hop.ATTEMPTS <= 3
+    worst = exit_hop.ATTEMPTS * (exit_hop.DIAL_TIMEOUT + exit_hop.ANSWER_TIMEOUT)
+    assert worst <= 30, f"worst case before the Tor fallback is {worst}s"
+
+
 def test_status_never_calls_the_uplink_an_exit(tmp_path):
     pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
     pool.entries = []

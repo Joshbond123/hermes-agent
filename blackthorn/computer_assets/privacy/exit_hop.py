@@ -44,6 +44,11 @@ STATE_DEFAULT = "/workspace/privacy/exit_hop.json"
 # proxy that answers on port 80 but not 443 is not an exit: measured live, the first pool filled
 # with proxies that passed an :80 probe and silently dropped every :443 connection, so the hop
 # answered plain HTTP and nothing else.
+# Budgets. A hop must not make the machine look offline while it hunts for a working exit: free
+# proxies die constantly, and a client that waits 25 s for a dead proxy has already given up.
+DIAL_TIMEOUT = 6.0
+ANSWER_TIMEOUT = 8.0
+ATTEMPTS = 2
 ECHO_HOST, ECHO_PORT = "api.ipify.org", 443
 ECHO_PATH = "/"
 LISTS = {
@@ -107,7 +112,7 @@ def read_socks5_request(client: socket.socket) -> Tuple[str, int]:
     return host, port
 
 
-def dial_tor(tor: Tuple[str, int], host: str, port: int, timeout: float = 25.0) -> socket.socket:
+def dial_tor(tor: Tuple[str, int], host: str, port: int, timeout: float = DIAL_TIMEOUT) -> socket.socket:
     """Ask Tor to open a TCP stream to ``host:port`` (the proxy, never the final destination)."""
     sock = socket.create_connection(tor, timeout=timeout)
     sock.sendall(b"\x05\x01\x00")
@@ -536,7 +541,7 @@ def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
                 return
 
             answered = False
-            for _ in range(3):
+            for _ in range(ATTEMPTS):
                 entry = pool.current()
                 try:
                     upstream = open_upstream(entry, host, port)
@@ -548,7 +553,7 @@ def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
                     continue
                 try:
                     upstream.sendall(first)
-                    upstream.settimeout(15)
+                    upstream.settimeout(ANSWER_TIMEOUT)
                     head = upstream.recv(65536)
                     upstream.settimeout(None)
                 except OSError:
