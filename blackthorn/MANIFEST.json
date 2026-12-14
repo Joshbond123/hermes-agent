@@ -3,7 +3,7 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "b0e9e6e7de99d65cba65bf26ac54a88c65311c28e2562a610d0d5a06034e0a53",
+  "blackthorn/__init__.py": "a70a9551eb8dd42b606ebd5b544cbbab70cd91be88127a1fb7105691922fe257",
   "blackthorn/agent.py": "93e71ad1c4a6c3aba40a7f55094be38840c9aee451176bc37c850540dba1c482",
   "blackthorn/api.py": "ebc44f4098bd219800cd80f7d3dde09dfe0840fd8a6ef896995c8464e27a52b1",
   "blackthorn/app.py": "e43f508013fac3149e2c3557c1ff42df160f9bafabd7f1a4516d71f2c59fc176",
@@ -29,11 +29,11 @@
   "blackthorn/computer_assets/tools/bt-skills.py": "279034c53a7bb940a022ea408e0553b04d030cf58cc667dc0bc145ba38d75427",
   "blackthorn/computer_assets/tools/provision.sh": "c1cd58274be0b24a55ce08b84fbae576730426138796c982ef0c44bf632235d3",
   "blackthorn/computer_drive.py": "c320b488954076948df9fcf8a69f9cc6817a1b67a7b0843d218babb6436aaa2e",
-  "blackthorn/computer_tools.py": "cabc02cbe551b957ab7260dd2a27f924434a527c7fc6d4c784e737f88c504d0a",
+  "blackthorn/computer_tools.py": "47d4ffb5d72b3cf8f601cd77246b0bf41a2e795bdfd2018481acf1feb68840c8",
   "blackthorn/config.py": "a9f09000335ea6b09c976f433048fae6269bc3097610fa66a2a3f85e60dd2e72",
   "blackthorn/egress.py": "fbb5f8fb2870c04e92de0da3beeba375405cdac416bdc8cdcd25190d7081a771",
   "blackthorn/gpu_pool.py": "48e085b0d9fff813b76030ee414d0cbab0ecb4d21e6dbee97194da3dcdc08305",
-  "blackthorn/health.py": "3e0fe375ce4836c76f7b608686dd8b84243beec87dc229cd602be9c716334b57",
+  "blackthorn/health.py": "7401fc40487d82d015e0fedcbf543c663b7507ea48ead8e27d261a7400858af9",
   "blackthorn/kaggle_endpoint.py": "e10df93287cf9d3c18bb86149bd54141f1e7933f3bd97f310e953a332f201475",
   "blackthorn/kaggle_gpu.py": "877b9a62726dc2507f7a205a72b384aa7bd08608a486e3f48e9ef236013939be",
   "blackthorn/kaggle_kernels.py": "c8d3da99b8065590fe3341c044b364b66ef93f62e8a05e03aee29afd39548371",
@@ -91,5 +91,5 @@
   "blackthorn/warp.py": "5b253b9fbf6f4c5b54be1c4b61ef8d25721d3f543f4f2453a8270e9e36fe3e81",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.18.0"
+ "version": "5.18.1"
 }

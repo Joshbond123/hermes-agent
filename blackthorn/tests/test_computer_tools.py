@@ -526,3 +526,36 @@ async def test_an_unreadable_probe_is_not_reported_as_broken_python():
 
     out = await ToolsProvisioner().repair_python(Shell())
     assert out["ok"] is True and out.get("unknown") is True
+
+
+@pytest.mark.asyncio
+async def test_replay_drops_ledger_entries_this_machine_never_had():
+    """A ledger written by an older build listed "nuclei" and "masscan" as pip packages."""
+    from blackthorn.computer_tools import ToolsProvisioner
+
+    class Shell:
+        def __init__(self):
+            self.rewritten = ""
+
+        async def exec(self, command, timeout=60):
+            if command.startswith("cat "):
+                return {"exit_code": 0, "stdout": json.dumps({"apt": ["nmap", "figlet"],
+                                                              "pip": ["nuclei", "masscan"]})}
+            if "printf %s" in command:
+                self.rewritten = command
+                return {"exit_code": 0, "stdout": ""}
+            if "dpkg -s" in command:
+                return {"exit_code": 0, "stdout": ""}          # nothing reported missing
+            if "pip install" in command:
+                return {"exit_code": 1, "stdout": "", "stderr": "no such package"}
+            if "import" in command:
+                return {"exit_code": 0, "stdout": "apt:nmap\n"}  # only nmap verifies
+            return {"exit_code": 0, "stdout": ""}
+
+    shell = Shell()
+    await ToolsProvisioner().replay(shell)
+    assert shell.rewritten, "an unverified ledger entry must be removed, not replayed forever"
+    import base64
+    payload = shell.rewritten.split("printf %s '")[1].split("'")[0]
+    ledger = json.loads(base64.b64decode(payload))
+    assert ledger["pip"] == [] and "figlet" not in ledger["apt"]

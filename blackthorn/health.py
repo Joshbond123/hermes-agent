@@ -29,6 +29,8 @@ echo "https=$(curl -s -o /dev/null -m 20 -w '%{http_code}' -x http://127.0.0.1:8
 echo "exit_ip=$(curl -s -m 25 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null)"
 echo "direct_exit=$(curl -s -m 25 --noproxy '*' https://api.ipify.org 2>/dev/null)"
 echo "v6=$(curl -s -m 8 -6 -o /dev/null -w '%{http_code}' https://api.ipify.org 2>/dev/null)"
+echo "tor_chain=$(curl -s -m 25 -x http://127.0.0.1:8118 https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
+echo "tor_direct=$(curl -s -m 25 --noproxy '*' https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
 echo "tor=$(curl -s -m 25 --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip 2>/dev/null | head -c 80)"
 echo "nuclei=$(command -v nuclei >/dev/null 2>&1 && nuclei -version 2>/dev/null | head -1 | cut -c1-40 || echo missing)"
 echo "bins=$(command -v nmap masscan subfinder httpx ama ss 2>/dev/null | wc -l)"
@@ -92,7 +94,12 @@ class HealthDashboard:
                 # reported as unknown rather than guessed either way.
                 same = bool(exit_ip) and direct == exit_ip
                 no_route = bool(exit_ip) and not direct
-                differs = same or no_route
+                # Two different addresses are only *not* a leak when both requests went through
+                # Tor: that is the question check.torproject answers for each path separately.
+                chain_tor = '"IsTor":true' in (facts.get("tor_chain") or "")
+                direct_tor = '"IsTor":true' in (facts.get("tor_direct") or "")
+                both_tor = chain_tor and direct_tor
+                differs = same or no_route or both_tor
                 rows.append(self._row(
                     "final public IP", "verified" if exit_ip else "failed",
                     f"chain exit {exit_ip or 'none'}"
@@ -102,7 +109,10 @@ class HealthDashboard:
                     "privacy route", "verified" if exit_ip and differs else "failed",
                     ("an unproxied request left from the same chain address" if same else
                      "an unproxied request could not leave at all" if no_route else
-                     f"an unproxied request answered from {direct or 'nowhere'}; the chain exits at {exit_ip or 'nowhere'}"),
+                     f"both an unproxied request ({direct}) and the chain exit ({exit_ip}) are Tor exits, "
+                     "so the relay caught it as well" if both_tor else
+                     f"an unproxied request answered from {direct or 'nowhere'} and is NOT a Tor exit; "
+                     f"the chain exits at {exit_ip or 'nowhere'}"),
                     "two independent echoes compared"))
                 rows.append(self._row(
                     "dns leak protection", "verified" if facts.get("dns") == "ok" else "unknown",
@@ -137,6 +147,12 @@ class HealthDashboard:
             warp = getattr(power, "warp", None) if power is not None else None
             if warp is not None:
                 w = warp.summary()
+                shell = getattr(power, "_shell", None)
+                if w.get("state") in (None, "", "not measured") and shell is not None:
+                    try:
+                        w = await warp.probe(shell)
+                    except Exception:  # noqa: BLE001 - a failed probe is reported, never fatal
+                        pass
                 rows.append(self._row("cloudflare warp", str(w.get("state") or "unknown"),
                                       str(w.get("reason") or "")[:200],
                                       "measured: Tor UDP ASSOCIATE + a direct UDP probe"))

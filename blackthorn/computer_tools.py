@@ -383,6 +383,18 @@ class ToolsProvisioner:
                     "env PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_INPUT=1 python3 -m pip install -q "
                     "--disable-pip-version-check " + specs, timeout=INSTALL_TIMEOUT_S)
                 done["pip"] = len(ledger["pip"]) if res.get("exit_code") == 0 else 0
+            # A ledger written by an older build can contain names that were never installed (its
+            # pip list carried "nuclei" and "masscan", neither of which is a Python package). Verify
+            # what the replay just did and rewrite the file, so the lie does not survive forever.
+            verified = await self.verify_names(shell, ledger["apt"], ledger["pip"])
+            cleaned = {"apt": verified["apt"], "pip": verified["pip"], "bin": ledger.get("bin") or []}
+            if cleaned != ledger:
+                dropped = ([n for n in ledger["apt"] if n not in cleaned["apt"]]
+                           + [n for n in ledger["pip"] if n not in cleaned["pip"]])
+                if dropped:
+                    log.info("install ledger: dropped %s (not installed on this machine)",
+                             ", ".join(dropped))
+                await self._write_ledger(shell, cleaned)
             for row in ledger.get("bin") or []:
                 name, url = str(row.get("name")), str(row.get("url"))
                 if await self._binary_works(shell, name):
