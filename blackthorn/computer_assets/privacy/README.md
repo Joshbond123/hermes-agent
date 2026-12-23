@@ -177,6 +177,17 @@ re-applied on the next attach. Nothing is written to the host.
 
 ## The agent runtime's own connections
 
+**Tor's entry guards are tested, not trusted.** Tor replaces a guard it cannot reach, but it keeps one
+that accepts the connection and then builds no circuits. `tor_guard.py` asks each guard in use for a
+one-hop circuit every minute and excludes one that builds none, for twelve hours, as long as another
+guard answers. With one such guard in use a new connection took a median of 7.6 s and a third failed;
+without it 0.4 s. `sudo python3 /workspace/privacy/tor_guard.py check` shows the current state.
+
+**The proxy hop steps aside when it is slow.** An exit proxy is admitted only if it answers within
+2.5 s through the live chain. When every exit has just failed, traffic ends at the Tor exit until one
+of them answers in time again, and `exit_layer` in the status says so. A proxy of your own in
+`BLACKTHORN_EXIT_PROXIES` is always tried first.
+
 The platform's runtime starts before this layer exists and opens its own TLS connections to its
 controller without using the proxy. The firewall sends those to a local relay (`tunnel_proxy.py`,
 port 25346), which carries each one through the tunnel's SOCKS port unchanged; nothing is

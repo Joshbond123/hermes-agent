@@ -291,6 +291,61 @@ def test_a_slow_exit_is_overtaken_instead_of_waited_for(tmp_path, monkeypatch):
     stuck.close()
 
 
+def test_after_every_exit_failed_the_next_request_does_not_pay_for_them_again(tmp_path, monkeypatch):
+    """Measured live: each request waited four seconds for two dead exits and left through Tor anyway."""
+    monkeypatch.setattr(exit_hop, "HEDGE_AFTER", 0.3)
+    tor, site = FakeTor(), FakeUpstream(handshakes=0)
+    stuck = [socket.socket() for _ in range(2)]
+    for one in stuck:
+        one.bind(("127.0.0.1", 0)); one.listen(8)
+    port, pool = start_hop(tmp_path, tor.addr, [
+        {"kind": "socks5", "host": "127.0.0.1", "port": one.getsockname()[1], "exit_ip": f"198.51.100.{i}"}
+        for i, one in enumerate(stuck)])
+    ask = b"GET / HTTP/1.0\r\n\r\n"
+
+    def fetch():
+        client = socket.create_connection(("127.0.0.1", port), timeout=10)
+        client.sendall(b"\x05\x01\x00"); exit_hop.recvn(client, 2)
+        client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + site.port.to_bytes(2, "big"))
+        read_socks5_reply(client); client.sendall(ask)
+        data = client.recv(4096); client.close()
+        return data
+
+    assert fetch() == b"echo:" + ask and pool.resting
+    assert exit_hop.status(exit_hop.Pool(pool.path))["exit_layer"] == "tor", "the report says where traffic leaves"
+    dialed = len(tor.seen)
+    assert fetch() == b"echo:" + ask
+    assert tor.seen[dialed:] == [("127.0.0.1", site.port)], "straight to the tor exit"
+    # upkeep brings the pool back only after its rest, and only for an exit that answers in time
+    monkeypatch.setattr(exit_hop, "tor_alive", lambda tor: True)
+    monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: {"exit_ip": "9.9.9.9", "latency_ms": 900})
+    pool._last_sweep = pool.updated = pool._checked_exits = time.time(); pool.need_refresh = False
+    monkeypatch.setattr(exit_hop, "sweep_due", lambda pool: False)
+    pool._checked_current = 0; exit_hop.refresher_tick(pool, tor.addr)
+    assert pool.resting
+    pool._rested_at -= exit_hop.REST_MAX_S; pool._checked_current = 0; exit_hop.refresher_tick(pool, tor.addr)
+    assert not pool.resting and pool.choices(1)
+    for one in stuck:
+        one.close()
+
+
+def test_an_exit_is_admitted_by_the_measure_it_is_used_by(monkeypatch):
+    """The test allowed eight seconds a step and the race two, so the pool filled with certain losers."""
+    monkeypatch.setattr(exit_hop, "_last_client", 0.0)
+    answers = iter([{"exit_ip": "1.1.1.1", "latency_ms": 4000}, {"exit_ip": "1.1.1.1", "latency_ms": 1200}])
+    monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: next(answers))
+    assert exit_hop.admit("socks5", "a", 1, ("x", 1))["latency_ms"] == 1200, "the first exchange pays for the circuit"
+    monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: {"exit_ip": "1.1.1.1", "latency_ms": 4000})
+    assert exit_hop.admit("socks5", "a", 1, ("x", 1)) is None
+
+
+def test_a_pinned_exit_never_rests(tmp_path):
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1", "pinned": True}]
+    pool.rest()
+    assert not pool.resting and pool.choices(2)
+
+
 def test_only_bytes_that_are_safe_to_repeat_are_sent_to_a_second_exit():
     """A form that was posted twice because the first exit answered slowly is worse than a slow form."""
     hello = b"\x16\x03\x01\x00\x04abcd"

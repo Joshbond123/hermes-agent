@@ -113,6 +113,22 @@ as_root() {
   if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi
 }
 
+# ---------------------------------------------------------------------------- tor's entry guards
+# Tor stays with a guard whose connection is up even when it builds no circuit at all; tor_guard.py
+# finds such a guard and excludes it (measured: median 7.6 s per connection with it, 0.4 s without).
+guard_script() { echo "$(dirname "$SCRIPT")/tor_guard.py"; }
+dead_guards() {
+  local list; list="$(python3 "$(guard_script)" excluded --state "$STATE_DIR/tor_guards.json" 2>/dev/null)"
+  [ -n "$list" ] && printf ',%s' "$list"; return 0
+}
+tend_guards() {
+  [ -f "$(guard_script)" ] || return 0
+  local out; out="$(timeout 60 python3 "$(guard_script)" check --control "$TOR_CONTROL_PORT" \
+    --cookie "$STATE_DIR/tor-cookie" --state "$STATE_DIR/tor_guards.json" 2>/dev/null)"
+  case "$out" in *'"excluded_now": []'*|"") ;; *) log "tor guard that builds no circuits excluded: $out" ;; esac
+  return 0
+}
+
 # ---------------------------------------------------------------------------- config files
 write_configs() {
   local key="${BT_PROTON_PRIVATE_KEY:-}" addr="${BT_PROTON_ADDRESS:-10.2.0.2/32}"
@@ -161,7 +177,11 @@ NewCircuitPeriod 60
 AutomapHostsOnResolve 1
 VirtualAddrNetworkIPv4 10.192.0.0/10
 ClientUseIPv6 0
-ExcludeNodes ${BT_EXCLUDE_NODES:-\{us\}}
+ExcludeNodes ${BT_EXCLUDE_NODES:-\{us\}}$(dead_guards)
+# A circuit that is not built in 8 s is replaced. The learned timeout reached 60 s after one bad spell.
+LearnCircuitBuildTimeout 0
+CircuitBuildTimeout 8
+CircuitStreamTimeout 10
 User openhands
 Log notice file $STATE_DIR/tor.log
 DataDirectory $STATE_DIR/tor-data
@@ -289,6 +309,7 @@ start_wp() {
 }
 
 start_tor() {
+  local i
   if tor_running && grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null; then
     return 0
   fi
@@ -299,8 +320,10 @@ start_tor() {
   # start ("Couldn't open file for 'Log notice file'", found live on 1.63.1).
   chown openhands:openhands "$STATE_DIR/tor.log" "$STATE_DIR/tor.out" 2>/dev/null || true
   setsid tor -f "$TORRC" >> "$STATE_DIR/tor.out" 2>&1 < /dev/null 9>&- &
-  for _ in $(seq 1 90); do
-    grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null && return 0
+  for i in $(seq 1 90); do
+    grep -q "Bootstrapped 100%" "$STATE_DIR/tor.log" 2>/dev/null && { tend_guards; return 0; }
+    # A bad guard can also be what holds the start up.
+    case "$i" in 25|60) tend_guards ;; esac
     sleep 1
   done
   log "tor did not finish bootstrapping"
@@ -1267,6 +1290,9 @@ watch() {
     fi
     # While the tunnel is down on purpose there is nothing true to report about it.
     layer_busy || emit_watch
+    # Every second round: half a second of work when all is well.
+    turn=$(( (${turn:-0} + 1) % 2 ))
+    [ "$turn" = 1 ] && ! layer_busy && ! quarantined && tor_running && tend_guards
     sleep 30
   done
 }
@@ -1289,6 +1315,7 @@ repair() {
     start_wp || true
   fi
   if [ "$MODE" = "vpn+tor" ]; then
+    tend_guards
     if ! carries "--socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT" 20; then
       log "repair: tor did not carry a request; asking it for new circuits"
       tor_newnym >/dev/null 2>&1 || true

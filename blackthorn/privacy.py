@@ -218,7 +218,7 @@ class PrivacyManager:
         asking the control plane.
         """
         names = ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
-                 "exit_hop.py", "identity_mask.c", "README.md")
+                 "exit_hop.py", "tor_guard.py", "identity_mask.c", "README.md")
         # The machine is asked once for everything it has. One question per file, on every policy
         # check, was ten round trips before each network tool could run.
         remote = await self._remote_digests(shell, names + ("profile.env",))
