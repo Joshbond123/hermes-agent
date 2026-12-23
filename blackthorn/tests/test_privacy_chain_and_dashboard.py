@@ -351,4 +351,61 @@ async def test_the_exec_prefix_does_not_export_a_proxy_that_is_not_listening():
     # it is still valid shell that runs the rest of the command
     res = subprocess.run(["bash", "-c", prefix + "echo BODY_RAN"], capture_output=True, text=True)
     assert res.returncode == 0 and "BODY_RAN" in res.stdout
+    # A command that worked says nothing: the notice used to be the last line of every output, and a
+    # file transfer that read that line as a byte count failed on it.
+    assert "[blackthorn]" not in res.stderr + res.stdout
+    res = subprocess.run(["bash", "-c", prefix + "echo BODY_RAN; exit 7"], capture_output=True, text=True)
+    assert res.returncode == 7 and res.stdout == "BODY_RAN\n"
     assert "[blackthorn] the privacy chain is down" in res.stderr
+
+
+async def test_a_command_in_the_closed_gate_is_told_that_the_gate_is_closed():
+    """An empty namespace has no loopback, so the ordinary prefix always blamed the chain."""
+    import subprocess
+    from blackthorn.privacy import PrivacyManager
+
+    prefix = PrivacyManager.offline_prefix("system DNS does not resolve $(touch /tmp/pwned) 'x'")
+    good = subprocess.run(["bash", "-c", prefix + "echo 42"], capture_output=True, text=True)
+    assert (good.returncode, good.stdout, good.stderr) == (0, "42\n", "")
+    bad = subprocess.run(["bash", "-c", prefix + "exit 6"], capture_output=True, text=True)
+    assert bad.returncode == 6 and "without a network" in bad.stderr
+    assert "system DNS does not resolve" in bad.stderr and "chain is down" not in bad.stderr
+
+
+class _LinkShell:
+    """A machine whose chain is broken until ``privacy.sh repair`` runs."""
+
+    def __init__(self, detail="system DNS does not resolve", repairable=True):
+        self.detail, self.repairable, self.up, self.commands = detail, repairable, False, []
+
+    async def exec(self, cmd, timeout=30):
+        self.commands.append(cmd)
+        if "privacy.sh repair" in cmd:
+            self.up = self.repairable
+        if "privacy.sh probe" in cmd or "privacy.sh repair" in cmd:
+            return {"exit_code": 0 if self.up else 1, "stdout": "ok" if self.up else self.detail, "output": self.detail}
+        if "api.ipify.org" in cmd:
+            return {"exit_code": 0, "stdout": "203.0.113.5" if self.up else ""}
+        return {"exit_code": 0, "stdout": ""}
+
+
+async def test_one_slow_answer_is_repaired_before_the_gate_closes():
+    """Measured live: one failed lookup closed the gate, and the re-apply it started broke the next."""
+    from blackthorn.privacy import PrivacyManager
+
+    layer = PrivacyManager(mode="vpn+tor")
+    shell = _LinkShell()
+    result = await layer.check(shell)
+    assert result["ok"] and result["repaired"], result
+    assert not [c for c in shell.commands if "privacy.sh apply" in c or "privacy.sh verify" in c]
+    # a repair that does not help is still a closed gate
+    assert not (await layer.check(_LinkShell(repairable=False)))["ok"]
+
+
+async def test_a_missing_kernel_rule_is_never_repaired_quietly():
+    from blackthorn.privacy import PrivacyManager
+
+    for detail in ("kill switch absent from the kernel", "status is from another boot", "quarantined by the control plane"):
+        shell = _LinkShell(detail)
+        assert not (await PrivacyManager(mode="vpn+tor").check(shell))["ok"]
+        assert not [c for c in shell.commands if "repair" in c], detail

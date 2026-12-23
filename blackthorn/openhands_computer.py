@@ -56,6 +56,8 @@ START_TIMEOUT_S = float(os.environ.get("OPENHANDS_START_TIMEOUT_SECONDS") or 600
 # Three hours of genuine inactivity, per the requirement. Overridable for accelerated tests.
 IDLE_STOP_S = int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60 * 60))
 MAX_UPLOAD_CHUNK = 32_000
+# A liveness answer this fresh is not asked for again before the next command.
+PRIVACY_PROBE_REUSE_S = float(os.environ.get("BLACKTHORN_PRIVACY_PROBE_REUSE_SECONDS") or 15)
 # Only /workspace survives a pause/resume, so packages the agent installs must land there.
 # PIP_USER + PYTHONUSERBASE puts them in /workspace/.local, which Python adds to sys.path itself.
 PERSIST_PREFIX = ("export PIP_USER=1 PYTHONUSERBASE=/workspace/.local "
@@ -998,6 +1000,11 @@ class OpenHandsComputer:
         return {**self._privacy_state, "ok": ok, "ready": self._privacy_ready,
                 "error": None if ok else self._privacy_reason}
 
+    async def _privacy_check(self) -> Dict[str, Any]:
+        """The layer's own check (probe, then one repair), or the bare probe of an older manager."""
+        check = getattr(self.privacy, "check", None) or self.privacy.probe
+        return await check(self._shell)
+
     async def privacy_probe(self) -> Dict[str, Any]:
         """Is the privacy layer still up on an attached machine? Cheap enough to poll often."""
         if self.privacy is None or self._shell is None:
@@ -1007,15 +1014,17 @@ class OpenHandsComputer:
     async def privacy_watchdog(self) -> Dict[str, Any]:
         """Continuous enforcement: probe often, re-verify when the proof expires, recover if it can.
 
-        A failing probe closes the gate immediately (``BLOCKED``), so the next tool call is refused
-        even before the re-apply finishes. A successful recovery reopens it. Nothing here reports
-        "verified" without a fresh passing probe.
+        A probe that fails is given one targeted repair first (``PrivacyManager.check``); the kernel
+        rule holds meanwhile, so nothing can leave the wrong way. When the repair does not help, or
+        the kernel rule itself is missing, the gate closes (``BLOCKED``), so the next tool call is
+        refused even before the re-apply finishes. A successful recovery reopens it. Nothing here
+        reports "verified" without a fresh passing probe.
         """
         if not self._privacy_required:
             return {"ok": True, "reason": "privacy not required by configuration"}
         if self.privacy is None or self._shell is None:
             return {"ok": False, "reason": "not attached"}
-        probe = await self.privacy.probe(self._shell)
+        probe = await self._privacy_check()
         if not probe.get("ok"):
             log.warning("privacy probe failed (%s); closing the gate and re-applying", probe.get("detail"))
             self._privacy_ready = False
@@ -1112,10 +1121,15 @@ class OpenHandsComputer:
                 # call when that did not pass at once.
                 await self.ensure_running()
             # A cached "ready" is not a live proof. Probe the sockets and the kernel rule before
-            # any network-facing call; a dead tunnel closes the external gate.
-            if self._state == "ON" and self._shell is not None and self._privacy_ready and self.privacy is not None:
+            # any network-facing call; a dead tunnel closes the external gate. A file read or write
+            # has no use for the answer, and one measured seconds ago is still an answer: asking
+            # again before every single call added seconds to each of them.
+            if (self._state == "ON" and self._shell is not None and self._privacy_ready
+                    and self.privacy is not None
+                    and (path in EXTERNAL_PATHS or path == "/computer/exec")
+                    and time.time() - self._privacy_checked_at >= PRIVACY_PROBE_REUSE_S):
                 try:
-                    probe = await self.privacy.probe(self._shell)
+                    probe = await self._privacy_check()
                 except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
                     probe = {"ok": False, "detail": type(exc).__name__}
                 if not probe.get("ok"):
@@ -1124,6 +1138,8 @@ class OpenHandsComputer:
                     self._privacy_checked_at = time.time()
                     self._error = self._privacy_reason
                     log.warning("privacy probe closed external access: %s", self._privacy_reason)
+                else:
+                    self._privacy_checked_at = time.time()
             if path in EXTERNAL_PATHS and not self._privacy_ready:
                 # One recovery attempt, then refuse only this external operation. The computer
                 # itself stays attached for local files and commands.
@@ -1177,10 +1193,12 @@ class OpenHandsComputer:
             cwd = str(payload.get("cwd") or ".").strip() or "."
             command = str(payload.get("command") or "")
             secs = float(payload.get("timeout_seconds") or 60)
-            prefix = PrivacyManager.env_prefix() if self.privacy is not None else ""
+            isolated = not self._privacy_ready and await self._netns_available()
+            prefix = ("" if self.privacy is None else PrivacyManager.offline_prefix(self._privacy_reason)
+                      if isolated else PrivacyManager.env_prefix())
             wrapped = (f"cd {shlex_quote(cwd)} 2>/dev/null || cd {self.workspace}; {prefix}"
                        f"{PERSIST_PREFIX}{command}")
-            if not self._privacy_ready and await self._netns_available():
+            if isolated:
                 # No interfaces in the new namespace: local files, compilers and scripts still
                 # run, while an accidental curl/git/pip cannot leave the machine.
                 wrapped = ("sudo -n unshare -n -- setpriv --reuid=10001 --regid=10001 --init-groups "
@@ -1193,7 +1211,8 @@ class OpenHandsComputer:
                     await self.tools.record_command(shell, command)
                 except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail a command
                     log.warning("install ledger update failed: %s", type(exc).__name__)
-            return {"ok": code == 0, "output": str(res.get("output") or ""), "exit_code": code}
+            return {"ok": code == 0, "output": str(res.get("output") or ""), "exit_code": code,
+                    "stdout": str(res.get("stdout") or "")}
         if path == "/computer/read_file":
             target = self._abs(str(payload.get("path") or ""))
             res = await shell.exec(f"base64 -w0 -- {shlex_quote(target)} 2>/dev/null; echo; echo __RC=$?", timeout=120)
@@ -1508,7 +1527,7 @@ class OpenHandsComputer:
         # The liveness probe is cheap (sockets and the kernel rule, no network). Run it even inside
         # the cached window so a killed tunnel closes the reported gate before any caller can use it.
         try:
-            live = await self.privacy.probe(self._shell)
+            live = await self._privacy_check()
         except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
             live = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:120]}"}
         if not live.get("ok"):

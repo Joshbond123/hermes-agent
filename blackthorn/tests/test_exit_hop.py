@@ -251,10 +251,62 @@ def test_a_proxy_that_accepts_then_goes_silent_is_skipped(tmp_path):
         {"kind": "socks5", "host": "127.0.0.1", "port": silent.port, "exit_ip": "198.51.100.9"},
         {"kind": "socks5", "host": "127.0.0.1", "port": live.port, "exit_ip": "203.0.113.9"},
     ])
-    assert client_round_trip(port) == b"echo:hello"
-    # the silent exit was dialed once and then dropped; the pool keeps the one that answers
+    ask = b"GET / HTTP/1.0\r\n\r\n"
+    assert client_round_trip(port, payload=ask) == b"echo:" + ask
+    # the silent exit was dialed once and moved to the back; the one that answers is used next
     assert ("127.0.0.1", silent.port) in tor.seen, tor.seen
-    assert pool.entries and pool.entries[0]["port"] == live.port, pool.entries
+    assert pool.entries and pool.current()["port"] == live.port, pool.entries
+
+
+def test_an_exit_is_forgotten_after_its_second_failure_not_its_first(monkeypatch, tmp_path):
+    """One slow answer is normal for a free proxy. Forgetting it at once emptied the pool every minute."""
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"}, {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
+    slow = pool.entries[0]
+    pool.strike(slow)
+    assert [e["host"] for e in pool.entries] == ["b", "a"] and pool.current()["host"] == "b"
+    pool.strike(slow)
+    assert len(pool.entries) == 2, "thirty connections that fail together are one failure"
+    slow["struck_at"] = 0
+    pool.strike(slow)
+    assert [e["host"] for e in pool.entries] == ["b"]
+
+
+def test_a_slow_exit_is_overtaken_instead_of_waited_for(tmp_path, monkeypatch):
+    """Measured live: three of sixteen requests took eleven seconds because one exit was waited for."""
+    monkeypatch.setattr(exit_hop, "HEDGE_AFTER", 0.3)
+    tor = FakeTor()
+    stuck = socket.socket()
+    stuck.bind(("127.0.0.1", 0)); stuck.listen(8)          # accepts, and never says a word
+    live = FakeUpstream(handshakes=1)
+    port, pool = start_hop(tmp_path, tor.addr, [
+        {"kind": "socks5", "host": "127.0.0.1", "port": stuck.getsockname()[1], "exit_ip": "198.51.100.9"},
+        {"kind": "socks5", "host": "127.0.0.1", "port": live.port, "exit_ip": "203.0.113.9"},
+    ])
+    ask = b"GET / HTTP/1.0\r\n\r\n"
+    began = time.time()
+    assert client_round_trip(port, payload=ask) == b"echo:" + ask
+    assert time.time() - began < 2.5
+    assert pool.current()["port"] == live.port
+    stuck.close()
+
+
+def test_only_bytes_that_are_safe_to_repeat_are_sent_to_a_second_exit():
+    """A form that was posted twice because the first exit answered slowly is worse than a slow form."""
+    hello = b"\x16\x03\x01\x00\x04abcd"
+    assert exit_hop.replayable(b"GET / HTTP/1.1\r\n\r\n") and exit_hop.replayable(hello)
+    assert not exit_hop.replayable(b"POST /pay HTTP/1.1\r\n\r\n")
+    assert not exit_hop.replayable(b"hello")
+    assert not exit_hop.replayable(hello + b"\x17\x03\x03early data"), "early data is a request"
+
+
+def test_a_refill_keeps_the_exit_in_use(tmp_path):
+    """A sweep used to replace the pool, so the address the world sees changed every two minutes."""
+    pool = exit_hop.Pool(str(tmp_path / "exit_hop.json"))
+    pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"}, {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
+    pool.index = 1
+    pool.merge([{"host": "c", "port": 3, "exit_ip": "3.3.3.3"}])
+    assert pool.current()["host"] == "b" and {e["host"] for e in pool.entries} == {"a", "b", "c"}
 
 
 def test_when_every_verified_proxy_fails_the_hop_still_answers(tmp_path):
@@ -298,6 +350,10 @@ def test_the_exit_in_use_is_revalidated_and_dropped_when_it_dies(monkeypatch, tm
     pool.entries = [{"host": "a", "port": 1, "exit_ip": "1.1.1.1"},
                     {"host": "b", "port": 2, "exit_ip": "2.2.2.2"}]
     monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: None)
+    # when Tor is what stopped answering, no exit is to blame and none is dropped
+    monkeypatch.setattr(exit_hop, "tor_alive", lambda tor: False)
+    assert exit_hop.validate_current(pool, ("127.0.0.1", 9050))["exit_ip"] == "1.1.1.1"
+    monkeypatch.setattr(exit_hop, "tor_alive", lambda tor: True)
     assert exit_hop.validate_current(pool, ("127.0.0.1", 9050))["exit_ip"] == "2.2.2.2"
     assert [e["exit_ip"] for e in pool.entries] == ["2.2.2.2"]
     monkeypatch.setattr(exit_hop, "probe", lambda *a, **k: {"exit_ip": "2.2.2.2"})

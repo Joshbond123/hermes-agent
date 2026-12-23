@@ -179,7 +179,8 @@ class _ComputerTarget:
                         "/computer/exec", {"command": f"base64 -d {shlex.quote(staging)} > {shlex.quote(path)} "
                                                       f"&& rm -f {shlex.quote(staging)} && stat -c %s {shlex.quote(path)}",
                                            "timeout_seconds": 120, "cwd": "."}, timeout=180.0, idempotent=True)
-                    size = str(check.get("output") or "").strip().splitlines()[-1:] or [""]
+                    # stdout only: "output" carries stderr too, and a warning after the number is not the number
+                    size = str(check.get("stdout", check.get("output")) or "").strip().splitlines()[-1:] or [""]
                     if check.get("exit_code") == 0 and size[0] == str(len(data)):
                         return
                     last = f"decoded size {size[0] or '?'} != {len(data)}"

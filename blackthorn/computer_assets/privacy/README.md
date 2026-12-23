@@ -89,7 +89,7 @@ application reads it and transmits it, which is why the browser is treated as th
 | `/etc/hosts` | the pod name and deployment (`runtime-...`) | deployment lines removed; only loopback and the rotated name remain | local processes only |
 | process environment | `OH_*`, `OPENHANDS_*`, `RUNTIME_*`, `KUBERNETES_*`, `AI_AGENT` | unset by `env.scrub` before every agent command | local processes; a command that forwards its environment |
 | `/etc/machine-id` | image-wide constant, identical on every sandbox built from that image | 32 random hex, new each boot | local processes; the classic cross-session correlator |
-| MAC | assigned by the runtime when the sandbox starts | left alone: changing it stopped egress for 60 s and did not recover (measured), so `BT_MAC_RANDOMIZE=1` is opt-in only | local processes and the local L2 segment; never sent to a website |
+| MAC | assigned by the runtime when the sandbox starts | a random locally administered address, set once per machine and then kept; it is put back if the WireGuard tunnel stops answering, and `BT_MAC_RANDOMIZE=0` turns it off | local processes and the local L2 segment; never sent to a website |
 | clock / locale | already UTC, `C.UTF-8` | enforced UTC, `C.UTF-8`, exported to children | JS in a browser, HTTP headers |
 | IPv6 | disabled at sysctl | enforced disabled, plus no route | nobody: no v6 egress exists |
 | DMI serial, board serial, product UUID | empty strings in this runtime | unchanged (nothing to mask) | local only |

@@ -111,11 +111,14 @@ def test_firewall_redirects_only_regular_users_traffic_and_only_to_public_addres
 
 
 def test_lifecycle_starts_the_relay_before_the_rules_and_moves_open_connections_after():
-    apply = PRIVACY_SH[PRIVACY_SH.index("\napply() {"):PRIVACY_SH.index("\nwatch() {")]
+    apply = PRIVACY_SH[PRIVACY_SH.index("\napply() {"):PRIVACY_SH.index("\nheal() {")]
     assert apply.index("start_tunnel_proxy ||") < apply.index("apply_kill ||") < apply.index("reroute_runtime_tls")
     assert PRIVACY_SH.count("TUNNEL_PROXY_PORT=25346") == 1
+    heal = PRIVACY_SH[PRIVACY_SH.index("\nheal() {"):PRIVACY_SH.index("\nwatch() {")]
+    assert "start_tunnel_proxy || true" in heal
+    assert "start_tor_relay || true" in heal, "nothing restarted the relay every unproxied program uses"
     watch = PRIVACY_SH[PRIVACY_SH.index("\nwatch() {"):]
-    assert "proxy_running || start_tunnel_proxy || true" in watch
+    assert "layer_lock 0" in watch and "heal" in watch, "the watchdog must not fight an apply or a leak test"
     assert '"tunnel_proxy":"%s"' in PRIVACY_SH, "the status reports whether the relay is up"
 
 

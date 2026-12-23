@@ -17,7 +17,7 @@
 # so pause/resume (or a replacement sandbox restored from checkpoint) keeps binaries, keys and
 # configs; `apply` re-creates processes and rules on every boot.
 #
-# Commands: apply | status | verify | rotate | mode <vpn|vpn+tor> | off | watch
+# Commands: apply | status | verify | probe | repair | rotate | mode <vpn|vpn+tor> | off | watch
 set -uo pipefail
 exec </dev/null          # the caller's stdin is a pipe that must never be inherited by a daemon
 
@@ -55,6 +55,52 @@ mkdir -p "$STATE_DIR" "$BIN" "$STATE_DIR/tor-data"
 # (the agent server records the commands it runs).
 if [ -f "$STATE_DIR/profile.env" ]; then set -a; . "$STATE_DIR/profile.env"; set +a; fi
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "$STATE_DIR/privacy.log"; }
+
+# ---- one hand on the layer at a time -------------------------------------------------------
+# apply, repair and the watchdog all start and stop the same processes, and verify stops the tunnel
+# for a moment to test the kill switch. Without a lock they answered each other's work: a leak test
+# stopped the tunnel, the watchdog and the control plane saw a dead tunnel and re-applied, the apply
+# was followed by a leak test, and that stopped the tunnel again (measured live: fourteen tunnel
+# restarts in 65 minutes, every one of them ours).
+LAYER_LOCK="$STATE_DIR/apply.lock"
+layer_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  exec 9>"$LAYER_LOCK"
+  if [ "${1:-0}" = "0" ]; then flock -n 9 && return 0; else flock -w "$1" 9 && return 0; fi
+  exec 9>&-
+  return 1
+}
+layer_unlock() { exec 9>&-; return 0; }
+
+# While the marker is fresh the tunnel is down on purpose. A probe waits instead of raising an alarm.
+BUSY="$STATE_DIR/.replacing"
+busy_on() { date +%s > "$BUSY" 2>/dev/null; return 0; }
+busy_off() { rm -f "$BUSY"; return 0; }
+layer_busy() {
+  local at now
+  at="$(cat "$BUSY" 2>/dev/null)"; now="$(date +%s)"
+  [ -n "$at" ] && [ $((now - at)) -lt 240 ]
+}
+wait_not_busy() {
+  local i=0
+  while layer_busy && [ "$i" -lt "${1:-40}" ]; do sleep 2; i=$((i + 1)); done
+  ! layer_busy
+}
+
+# Set by the control plane when it refuses the machine; cleared by the next apply. Marked with the
+# boot, because a resumed machine starts without any of this.
+QUARANTINE="$STATE_DIR/quarantined"
+quarantined() { [ "$(cat "$QUARANTINE" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; }
+
+# A daemon outlives the script that started it. The fingerprint of the code it runs is recorded, so
+# an updated script replaces it instead of waiting for the next reboot.
+code_mark() { sha256sum "$2" 2>/dev/null | cut -c1-16 > "$STATE_DIR/$1.code"; return 0; }
+code_current() { [ "$(cat "$STATE_DIR/$1.code" 2>/dev/null)" = "$(sha256sum "$2" 2>/dev/null | cut -c1-16)" ]; }
+port_gone() {
+  local i=0
+  while port_up "$1" && [ "$i" -lt 10 ]; do sleep 0.3; i=$((i + 1)); done
+  ! port_up "$1"
+}
 
 need_root() {
   if [ "$(id -u)" != "0" ]; then
@@ -268,20 +314,25 @@ ensure_privoxy_user() {
   id privoxy >/dev/null 2>&1
 }
 
+privoxy_front() { sed -n 's/^forward-socks5t .*127\.0\.0\.1:\([0-9]*\) .*/\1/p' /etc/privoxy/config 2>/dev/null | head -1; }
+
 start_privoxy() {
-  port_up "$PRIVOXY_PORT" && return 0
+  # Upstream is the exit hop when it is up, Tor otherwise: the hop is the same SOCKS5 protocol in
+  # front of the same Tor, so the only difference is that the connection keeps going past the exit.
+  local upstream="$TOR_SOCKS_PORT"
+  hop_up && upstream="$HOP_PORT"
+  # Serving, and in front of the right thing: leave it alone, a restart drops every open download.
+  # In front of the wrong thing (it started before the hop did) it would end at a Tor exit for ever.
+  port_up "$PRIVOXY_PORT" && [ "$(privoxy_front)" = "$upstream" ] && return 0
   as_root pkill -x privoxy >/dev/null 2>&1
+  port_gone "$PRIVOXY_PORT" || as_root pkill -9 -x privoxy >/dev/null 2>&1
   sleep 0.3
   # dpkg -i does not always run the postinst that creates this user, and without it privoxy exits
   # with "User 'privoxy' not found". Create it ourselves, and start as root only if that fails.
   local as_user=""
   if ensure_privoxy_user; then as_user="--user privoxy"; else log "no privoxy user; starting as root"; fi
   as_root mkdir -p /etc/privoxy
-  # Upstream is the exit hop when it is up, Tor otherwise: the hop is the same SOCKS5 protocol in
-  # front of the same Tor, so the only difference is that the connection keeps going past the exit.
-  local upstream="$TOR_SOCKS_PORT"
-  hop_up && upstream="$HOP_PORT"
-  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$PRIVOXY_PORT" "$upstream" \
+  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\nmax-client-connections 512\n' "$PRIVOXY_PORT" "$upstream" \
     | as_root tee /etc/privoxy/config >/dev/null
   # The daemon drops privileges before it opens the config, so root-only perms are a fatal error.
   as_root chmod 755 /etc/privoxy
@@ -305,7 +356,13 @@ stop_privoxy() {
 proxy_running() { port_up "$TUNNEL_PROXY_PORT"; }
 
 start_tunnel_proxy() {
-  proxy_running && return 0
+  local code; code="$(dirname "$SCRIPT")/tunnel_proxy.py"
+  if proxy_running; then
+    code_current tunnel_proxy "$code" && return 0
+    pkill -f "tunnel_proxy.py serve --listen 127.0.0.1:$TUNNEL_PROXY_PORT" >/dev/null 2>&1
+    port_gone "$TUNNEL_PROXY_PORT"
+  fi
+  code_mark tunnel_proxy "$code"
   setsid python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" serve --listen "127.0.0.1:$TUNNEL_PROXY_PORT" \
     --socks "127.0.0.1:$WP_SOCKS_PORT" >> "$STATE_DIR/tunnel_proxy.log" 2>&1 < /dev/null 9>&- &
   local i=0
@@ -324,11 +381,18 @@ start_tunnel_proxy() {
 tor_relay_running() { port_up "$TOR_RELAY_PORT"; }
 
 start_tor_relay() {
-  tor_relay_running && return 0
   # A program that ignores the proxy environment is still sent to the same front, so it cannot end
   # at a different exit than a proxied program.
-  local socks="$TOR_SOCKS_PORT"
+  local socks="$TOR_SOCKS_PORT" code
   hop_up && socks="$HOP_PORT"
+  code="$(dirname "$SCRIPT")/tunnel_proxy.py"
+  if tor_relay_running; then
+    [ "$(cat "$STATE_DIR/tor_relay.front" 2>/dev/null)" = "$socks" ] && code_current tor_relay "$code" && return 0
+    stop_tor_relay
+    port_gone "$TOR_RELAY_PORT"
+  fi
+  code_mark tor_relay "$code"
+  echo "$socks" > "$STATE_DIR/tor_relay.front"
   setsid python3 "$(dirname "$SCRIPT")/tunnel_proxy.py" serve --listen "127.0.0.1:$TOR_RELAY_PORT" \
     --socks "127.0.0.1:$socks" >> "$STATE_DIR/tor_relay.log" 2>&1 < /dev/null 9>&- &
   local i=0
@@ -354,12 +418,18 @@ hop_up() { port_up "$HOP_PORT"; }
 hop_script() { echo "$(dirname "$SCRIPT")/exit_hop.py"; }
 
 start_hop() {
-  hop_up && return 0
+  if hop_up; then
+    code_current exit_hop "$(hop_script)" && return 0
+    log "the exit hop runs an older version of its script; restarting it"
+    stop_hop
+    port_gone "$HOP_PORT"
+  fi
   [ -f "$(hop_script)" ] || { log "exit hop script is missing; the chain will end at the Tor exit"; return 1; }
   # One tourniquet for a slow list: the hop starts serving immediately and fills its pool in the
   # background, so a dead proxy list can never hold up the machine's internet.
   # BT_EXIT_PROXIES (from profile.env) names exits the owner pays for or hosts; the hop prefers them
   # over anything it finds in a public list.
+  code_mark exit_hop "$(hop_script)"
   setsid env BT_EXIT_PROXIES="${BT_EXIT_PROXIES:-}" \
     python3 "$(hop_script)" serve --listen "127.0.0.1:$HOP_PORT" \
     --tor "127.0.0.1:$TOR_SOCKS_PORT" --state "$HOP_STATE" \
@@ -488,7 +558,26 @@ drop_kill() { as_root nft delete table inet blackthorn >/dev/null 2>&1; return 0
 # ---------------------------------------------------------------------------- dns
 dns_on() {
   [ -f "$STATE_DIR/resolv.conf.bak" ] || as_root cp /etc/resolv.conf "$STATE_DIR/resolv.conf.bak" 2>/dev/null
-  printf 'nameserver 127.0.0.1\noptions edns0 single-request-reopen\n' | as_root tee /etc/resolv.conf >/dev/null
+  # Three tries: a lookup rides a Tor circuit, and one slow circuit must not read as "no such host".
+  printf 'nameserver 127.0.0.1\noptions edns0 single-request-reopen timeout:5 attempts:3\n' | as_root tee /etc/resolv.conf >/dev/null
+}
+
+# Every lookup goes to the local resolver, and only there.
+dns_is_local() {
+  grep -qE '^nameserver' /etc/resolv.conf 2>/dev/null \
+    && ! grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | grep -vq '127\.0\.0\.1'
+}
+
+# Does a name resolve? Two names, because one dead zone is not a dead resolver.
+dns_answers() {
+  local i=0
+  while [ "$i" -lt "${1:-3}" ]; do
+    getent ahostsv4 example.com >/dev/null 2>&1 && return 0
+    getent ahostsv4 cloudflare.com >/dev/null 2>&1 && return 0
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
 }
 
 dns_off() { [ -f "$STATE_DIR/resolv.conf.bak" ] && as_root cp "$STATE_DIR/resolv.conf.bak" /etc/resolv.conf; }
@@ -694,7 +783,7 @@ emit_status() {
 
 # Ask Tor for a new circuit (SIGNAL NEWNYM over the control port). Old circuits drain, new
 # connections pick a different exit, so two requests do not share an exit node by accident.
-rotate() {
+tor_newnym() {
   local cookie="$STATE_DIR/tor-cookie"
   [ -f "$cookie" ] || { echo '{"ok":false,"error":"tor control port is not configured"}'; return 1; }
   python3 - "$cookie" "$TOR_CONTROL_PORT" <<'PYEOF'
@@ -710,6 +799,10 @@ if not auth.startswith("250"):
 f.write("SIGNAL NEWNYM\r\n"); f.flush()
 print('{"ok":true,"newnym":%s}' % ("true" if f.readline().startswith("250") else "false"))
 PYEOF
+}
+
+rotate() {
+  tor_newnym || return 1
   # NEWNYM dirties circuits but does not close the streams that are already open, and privoxy keeps
   # its upstream connection to Tor alive - measured live: three NEWNYM requests in a row and the
   # public address stayed 185.220.100.254 for 145 s. Restarting privoxy forces fresh streams, which
@@ -742,9 +835,67 @@ wait_layer() {
 }
 
 # ---------------------------------------------------------------------------- leak tests
+# The kill switch is a kernel rule. It is proven once for the rule set, profile and boot it belongs to;
+# proving it again every ten minutes proved nothing new and took the tunnel down each time.
+failover_key() {
+  printf '%s|%s|%s' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$(profile_sha)" \
+    "$(as_root nft -s list table inet blackthorn 2>/dev/null | hash_text)" | hash_text
+}
+
+# With the tunnel carrying nothing, can anything leave? The tunnel process is suspended, not killed:
+# to the kernel rule both are the same (nothing goes through), while the connections inside survive,
+# so Tor does not lose its guards and spend the next minutes finding new ones. The target is an
+# address, not a name: a name needs the resolver, which needs the tunnel, and a lookup that fails is
+# not evidence that the packet would have been dropped.
+failover_test() {
+  local out held="held" suspended=false
+  busy_on
+  pkill -STOP -x wireproxy >/dev/null 2>&1
+  sleep 0.5
+  ps -C wireproxy -o stat= 2>/dev/null | grep -q '^T' && suspended=true
+  if [ "$suspended" = false ]; then
+    pkill -CONT -x wireproxy >/dev/null 2>&1
+    pkill -x wireproxy >/dev/null 2>&1
+    sleep 2
+  fi
+  out="$(curl -q --noproxy '*' -s --connect-timeout 5 --max-time 6 https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)"
+  [ -z "$out" ] || held="LEAKED"
+  pkill -CONT -x wireproxy >/dev/null 2>&1
+  local i=0
+  while [ "$i" -lt 3 ] && ! tunnel_ok; do i=$((i + 1)); sleep 1; done
+  tunnel_ok || start_wp >/dev/null 2>&1 || held="tunnel did not restart"
+  busy_off
+  printf '%s' "$held"
+}
+
+# A leak is a fact and is reported at once. Everything else that can fail here is an answer that did
+# not arrive in time, over a path of four networks, and one of those is not a verdict: the
+# measurement is taken again before the machine is refused.
 verify() {
+  local tries=0 rc=1
+  layer_lock 240 || log "verify: the layer is still being changed; measuring anyway"
+  while [ "$tries" -lt 3 ]; do
+    tries=$((tries + 1))
+    verify_once; rc=$?
+    [ "$rc" = 0 ] && break
+    grep -q '"leak":true' "$STATE_DIR/verify.json.tmp" 2>/dev/null && break
+    log "verify: attempt $tries did not pass ($(sed -n 's/.*"failed":"\([^"]*\)".*/\1/p' "$STATE_DIR/verify.json.tmp" 2>/dev/null | head -1))"
+    [ "$tries" -lt 3 ] && sleep 5
+  done
+  chmod 644 "$STATE_DIR/verify.json.tmp"; chown openhands:openhands "$STATE_DIR/verify.json.tmp" 2>/dev/null || true
+  mv -f "$STATE_DIR/verify.json.tmp" "$STATE_DIR/verify.json"
+  # status.json was written by the apply, possibly before Tor had a circuit. It said "ok": false for
+  # the rest of the boot and outvoted every verification that passed after it.
+  emit_status >/dev/null 2>&1 || true
+  layer_unlock
+  cat "$STATE_DIR/verify.json"
+  return "$rc"
+}
+
+verify_once() {
   local direct vpn tor tor_check tor_ok=false dns_ip dns_ok=false v6 failover="skipped" failover_out
-  local ks=false passed=true boot webrtc="not_applicable" ice="" now i=0 vpn_after="" dns_after=""
+  local ks=false passed=true boot webrtc="not_applicable" ice="" now i=0 vpn_after=""
+  local leak=false failed=""
   boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
   now="$(date +%s)"
   wait_layer || true
@@ -790,7 +941,9 @@ verify() {
     elif command -v runuser >/dev/null 2>&1; then
       as_agent=(runuser -u openhands --)
     fi
-    if [ "${#as_agent[@]}" -gt 0 ]; then
+    local try=0
+    while [ "${#as_agent[@]}" -gt 0 ] && [ "$try" -lt 3 ]; do
+      try=$((try + 1))
       local bypass_out
       bypass_out="$("${as_agent[@]}" curl -q --noproxy '*' -s --connect-timeout 6 --max-time 30 \
         https://check.torproject.org/api/ip 2>/dev/null || true)"
@@ -801,12 +954,19 @@ verify() {
         # A program that ignores the proxy env is redirected into the relay, which now dials the
         # same exit hop. Same address as the proxied path means one chain, not a second path.
         bypass="chain"
+      elif [ -n "$bypass_ip" ] && grep -qF "\"exit_ip\": \"$bypass_ip\"" "$HOP_STATE" 2>/dev/null; then
+        # The hop moved to another of its verified exits between the two measurements. It is still
+        # the hop's exit; only an address the hop does not know is a second path.
+        bypass="chain"
       elif [ -n "$bypass_out" ]; then
         bypass="leaked"
+        # An unknown address is measured again; the tunnel's own address never needs a second look.
+        [ "$bypass_ip" = "$(exit_ip_via_tunnel)" ] || { sleep 2; continue; }
       else
         bypass="blocked"
       fi
-    fi
+      break
+    done
   fi
   while [ "$i" -lt 8 ]; do
     vpn="$(exit_ip_via_tunnel)"
@@ -849,19 +1009,14 @@ verify() {
   v6="$(curl -q -6 --noproxy '*' -s --max-time 8 https://api64.ipify.org 2>/dev/null || true)"
   kill_active && ks=true
   if [ "$KILL" = "1" ] && [ "$ks" = true ]; then
-    # Failover: with the tunnel process gone the kill switch must keep holding the door shut.
-    pkill -x wireproxy >/dev/null 2>&1
-    sleep 2
-    failover_out="$(curl -q --noproxy '*' -s --max-time 6 https://api.ipify.org 2>/dev/null || true)"
-    failover="$([ -z "$failover_out" ] && echo held || echo LEAKED)"
-    # Only the tunnel process is restarted. Tor keeps running and reconnects its circuits through
-    # the new wireproxy; restarting it here would make the following probes race its bootstrap.
-    # The verdict must describe the tunnel that exists *after* the failover test, not the one that
-    # was killed: measure again, and fail if it does not carry traffic.
-    if ! start_wp >/dev/null 2>&1; then
-      failover="tunnel did not restart"
+    # Failover: with the tunnel carrying nothing the kill switch must keep holding the door shut.
+    local key; key="$(failover_key)"
+    if [ "$(cut -d' ' -f1 "$STATE_DIR/failover.held" 2>/dev/null)" = "$key" ]; then
+      failover="held"
     else
-      wait_layer || true
+      failover="$(failover_test)"
+      [ "$failover" = held ] && echo "$key $now" > "$STATE_DIR/failover.held"
+      # The verdict must describe the tunnel that exists *after* the test: measure again.
       i=0
       while [ "$i" -lt 8 ]; do
         vpn_after="$(exit_ip_via_tunnel)"
@@ -870,27 +1025,9 @@ verify() {
         i=$((i + 1))
       done
       [ -n "$vpn_after" ] || failover="tunnel did not carry traffic after restart"
-      # Tor has to build a fresh circuit after its transport was killed and replaced, and the
-      # lookups ride that circuit: measured live, 24 s was not always enough and the verdict said
-      # "dns did not recover" while the chain was healthy. 60 s is the honest budget for it.
-      i=0
-      while [ "$i" -lt 20 ]; do
-        dns_after="$(getent ahostsv4 resolver.dnscrypt.info 2>/dev/null | awk '{print $1; exit}')"
-        [ -n "$dns_after" ] && break
-        sleep 3
-        i=$((i + 1))
-      done
-      if [ -n "$dns_after" ]; then
-        dns_ip="$dns_after"
-        case "$dns_ip" in
-          ""|10.*|127.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|fe80:*|fc*|fd*|::1) dns_ok=false ;;
-          *) dns_ok=true ;;
-        esac
-      else
-        failover="dns did not recover after restart"
-      fi
+      [ -n "$vpn_after" ] && vpn="$vpn_after"
+      dns_answers 6 || failover="dns did not recover after restart"
     fi
-    [ -n "$vpn_after" ] && vpn="$vpn_after"
   fi
   # WebRTC: only a browser can read a candidate, so the probe runs only when one is installed.
   # A candidate that names a private or loopback address is a leak; an empty list is a pass; a
@@ -911,33 +1048,43 @@ verify() {
       webrtc="candidate_without_local_address"
     fi
   fi
-  # The verdict is computed here, once, so the control plane and a human read the same answer.
-  [ -z "$direct" ] || passed=false
-  [ -n "$vpn" ] || passed=false
+  # The verdict is computed here, once, so the control plane and a human read the same answer. Each
+  # failure is named, and a leak (something left by the wrong way) is told apart from an answer that
+  # did not come.
+  fail() { passed=false; failed="${failed:+$failed, }$1"; [ "${2:-}" = leak ] && leak=true; return 0; }
+  [ -z "$direct" ] || fail "direct egress reached the internet" leak
+  [ -n "$vpn" ] || fail "the tunnel did not answer"
   # The owner's rule, enforced where the measurement is made: whatever the last hop is, it must not
   # be the Proton uplink. An exit that equals the uplink is a failure, not a configuration choice.
   if [ -n "$tor" ] && [ "$tor" = "$vpn" ]; then
-    passed=false
+    fail "the exit is the Proton uplink" leak
     log "the measured exit $tor is the Proton uplink: refusing to report this as private"
   fi
-  [ "$ks" = true ] || passed=false
-  [ "$dns_ok" = true ] || passed=false
-  [ -z "$v6" ] || passed=false
-  [ "$failover" = held ] || passed=false
+  [ "$ks" = true ] || fail "the kill switch is not in the kernel" leak
+  if [ "$dns_ok" != true ]; then
+    if [ -n "$dns_ip" ]; then fail "lookups are answered by a private resolver ($dns_ip)" leak; else fail "dns did not answer"; fi
+  fi
+  [ -z "$v6" ] || fail "IPv6 egress reached the internet" leak
+  case "$failover" in
+    held) ;;
+    LEAKED) fail "the kill switch did not hold with the tunnel down" leak ;;
+    *) fail "kill switch test: $failover" ;;
+  esac
   if [ "$MODE" = "vpn+tor" ]; then
     # Either a confirmed Tor exit or a measured proxy exit in front of Tor satisfies the last hop.
-    [ -n "$tor" ] || passed=false
-    { [ "$tor_ok" = true ] || [ "$exit_kind" = "proxy" ]; } || passed=false
+    [ -n "$tor" ] || fail "tor did not answer"
+    { [ "$tor_ok" = true ] || [ "$exit_kind" = "proxy" ]; } || fail "the exit was not confirmed"
     # A bypass that turns out blocked is acceptable (nothing left); one that leaves by anything
     # other than Tor is not, and neither is a probe that could not be run at all.
     case "$bypass" in
       tor|chain|blocked) ;;
-      *) passed=false ;;
+      leaked) fail "unproxied traffic left by $bypass_ip" leak ;;
+      *) fail "the unproxied path was not measured" ;;
     esac
   fi
-  case "$webrtc" in LEAK*|not_verified*) passed=false ;; esac
+  case "$webrtc" in LEAK*) fail "webrtc exposes a local address" leak ;; not_verified*) fail "webrtc was not verified" ;; esac
   cat > "$STATE_DIR/verify.json.tmp" <<EOF
-{"passed":$passed,"at":$now,"boot_id":"$boot","profile_sha":"$(profile_sha)","mode":"$MODE",
+{"passed":$passed,"leak":$leak,"failed":"$failed","at":$now,"boot_id":"$boot","profile_sha":"$(profile_sha)","mode":"$MODE",
  "direct_egress":"$([ -z "$direct" ] && echo blocked || echo "$direct")",
  "vpn_exit_ip":"$vpn","tor_exit_ip":"$tor","tor_confirmed":$tor_ok,"exit_kind":"$exit_kind","exit_hop_ip":"$([ "$exit_kind" = proxy ] && echo "$hop_ip" || echo "")","hop_measured_ip":"$hop_ip","tor_layer_exit_ip":"$tor_layer_ip","proxy_bypass":"$bypass","proxy_bypass_exit_ip":"$bypass_ip",
  "dns_resolver_ip":"$dns_ip","dns_tunneled":$dns_ok,
@@ -946,25 +1093,33 @@ verify() {
  "webrtc":"$webrtc",
  "note":"a dns_resolver_ip that is public and not the sandbox address means lookups ride the tunnel"}
 EOF
-  chmod 644 "$STATE_DIR/verify.json.tmp"; chown openhands:openhands "$STATE_DIR/verify.json.tmp" 2>/dev/null || true
-  mv -f "$STATE_DIR/verify.json.tmp" "$STATE_DIR/verify.json"
-  cat "$STATE_DIR/verify.json"
   [ "$passed" = true ]
 }
 
 # ---------------------------------------------------------------------------- lifecycle
 apply() {
   need_root
-  # One apply at a time: a boot and a manual mode switch must not fight over the same ports.
-  exec 9>"$STATE_DIR/apply.lock"
-  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  # One apply at a time: a boot and a manual mode switch must not fight over the same ports. A caller
+  # that waited for an identical apply uses its result; one that waited for a leak test goes on.
+  local asked last_at last_as this_as
+  asked="$(date +%s)"
+  this_as="$MODE-$KILL-$(cat "$STATE_DIR/profile.env" 2>/dev/null | hash_text)"
+  if ! layer_lock 300; then
     log "another apply is already running; skipping"
     emit_status
     return 0
   fi
+  read -r last_at last_as < "$STATE_DIR/applied.last" 2>/dev/null || { last_at=0; last_as=""; }
+  if [ "${last_at:-0}" -gt "$asked" ] && [ "$last_as" = "$this_as" ] && ! quarantined; then
+    layer_unlock
+    emit_status
+    return 0
+  fi
+  busy_on
+  rm -f "$QUARANTINE"
   local old_id=""
   [ -f "$STATE_DIR/profile.id" ] && old_id="$(cat "$STATE_DIR/profile.id" 2>/dev/null || true)"
-  write_configs || { emit_status; return 2; }
+  write_configs || { busy_off; emit_status; return 2; }
   # A changed endpoint, key, address or mode must replace the running tunnel. start_wp leaves a
   # healthy tunnel alone, which would keep the old profile alive while the files claim the new one.
   if [ -n "$old_id" ] && [ "$old_id" != "$(cat "$STATE_DIR/profile.id" 2>/dev/null || true)" ]; then
@@ -994,11 +1149,10 @@ apply() {
     # The hop must exist before privoxy and the relay read their upstream, otherwise they would be
     # configured against Tor and the first apply after a boot would end at a Tor exit.
     start_hop || log "no proxy exit hop; the chain ends at the Tor exit"
-    # Both are restarted rather than reused: their upstream is written at start-up, so a privoxy
-    # that was serving before the hop existed would keep dialing Tor and quietly end the chain at a
-    # Tor exit (measured live: 8118 answered with a Tor exit while 8120 answered with the proxy).
-    stop_privoxy >/dev/null 2>&1 || true
-    stop_tor_relay >/dev/null 2>&1 || true
+    # Their upstream is written at start-up, so one that was serving before the hop existed would
+    # keep dialing Tor and quietly end the chain at a Tor exit (measured live: 8118 answered with a
+    # Tor exit while 8120 answered with the proxy). Both compare their upstream with the one they
+    # should have and restart only when it differs.
     start_privoxy || log "privoxy did not start"
     start_tor_relay || log "tor relay did not start; unproxied traffic would not exit through Tor"
   else
@@ -1025,8 +1179,11 @@ apply() {
     bash "$(dirname "$SCRIPT")/policy.sh" apply >/dev/null 2>&1 || log "policy apply incomplete"
     bash "$(dirname "$SCRIPT")/policy.sh" verify >/dev/null 2>&1 || { policy_ok=0; log "security policy did not verify"; }
   fi
+  busy_off
   emit_status
+  echo "$(date +%s) $this_as" > "$STATE_DIR/applied.last"
   start_watch
+  layer_unlock
   [ "$policy_ok" = "1" ] || return 1
   return 0
 }
@@ -1062,37 +1219,102 @@ start_watch() {
   return 0
 }
 
+# One pass over every process and rule of the layer: what is missing is started, what is running and
+# right is left alone. The caller holds the lock.
+heal() {
+  # A live PID is not a live tunnel: WireGuard can stop completing handshakes while the
+  # process keeps its socket. Ask the tunnel to carry a request before deciding it is healthy.
+  if ! wp_running || ! port_up "$WP_SOCKS_PORT"; then
+    start_wp || true
+  elif ! tunnel_ok; then
+    tunnel_fail_bump >/dev/null
+    if tunnel_restart_due; then
+      tunnel_restart_mark
+      log "watchdog replacing the tunnel: $TUNNEL_FAIL_N consecutive checks failed"
+      start_wp || true
+    fi
+  else
+    tunnel_fail_reset
+  fi
+  # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
+  # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
+  tor_running || start_tor || true
+  start_tunnel_proxy || true
+  if [ "$MODE" = "vpn+tor" ]; then
+    # Tor first (the hop dials it), then the hop, then the two fronts that dial it. These are one
+    # chain: repairing only the first two would leave the last hop missing and the exit would
+    # silently fall back to a Tor exit. The relay carries everything that ignores the proxy, and
+    # nothing used to restart it.
+    code_current exit_hop "$(hop_script)" && hop_up || start_hop || true
+    start_privoxy || true
+    start_tor_relay || true
+  fi
+  if [ "$KILL" = "1" ]; then
+    kill_active || { apply_kill || true; dns_on; }
+    # Something rewrote resolv.conf (a package's postinst, a DHCP hook). A quarantined machine has
+    # it removed on purpose.
+    dns_is_local || quarantined || dns_on
+  fi
+}
+
 watch() {
   while true; do
-    # A live PID is not a live tunnel: WireGuard can stop completing handshakes while the
-    # process keeps its socket. Ask the tunnel to carry a request before deciding it is healthy.
-    if ! wp_running || ! port_up "$WP_SOCKS_PORT"; then
-      start_wp || true
-    elif ! tunnel_ok; then
-      tunnel_fail_bump >/dev/null
-      if tunnel_restart_due; then
-        tunnel_restart_mark
-        log "watchdog replacing the tunnel: $TUNNEL_FAIL_N consecutive checks failed"
-        start_wp || true
-      fi
-    else
-      tunnel_fail_reset
+    # The mode can change under a running watchdog; the one it was started with is not the truth.
+    [ -f "$STATE_DIR/mode" ] && MODE="$(cat "$STATE_DIR/mode")"
+    if layer_lock 0; then
+      heal
+      layer_unlock
     fi
-    # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
-    # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
-    tor_running || start_tor || true
-    proxy_running || start_tunnel_proxy || true
-    if [ "$MODE" = "vpn+tor" ]; then
-      # Tor first (the hop dials it), then the hop, then the proxy that fronts it. These three are
-      # one chain: repairing only the first two would leave the last hop missing and the exit would
-      # silently fall back to a Tor exit.
-      hop_up || start_hop || true
-      port_up "$PRIVOXY_PORT" || start_privoxy || true
-    fi
-    if [ "$KILL" = "1" ] && ! kill_active; then apply_kill || true; dns_on; fi
-    emit_watch
+    # While the tunnel is down on purpose there is nothing true to report about it.
+    layer_busy || emit_watch
     sleep 30
   done
+}
+
+# Does this local proxy carry a request to the outside? $1 = curl's proxy arguments, $2 = seconds.
+carries() { curl -q -s -m "${2:-15}" $1 https://api.ipify.org 2>/dev/null | grep -Eq '^[0-9a-fA-F.:]{7,45}$'; }
+
+# Find the link that is broken and restart that one. The control plane's only answer to a slow request
+# was a full apply and a full leak test, minutes during which the machine had no network at all.
+repair() {
+  need_root
+  if quarantined; then echo "quarantined by the control plane"; return 1; fi
+  layer_lock 90 || { echo "the layer is being changed"; return 1; }
+  busy_on
+  heal
+  if ! tunnel_ok && ! tunnel_ok; then
+    log "repair: the tunnel carries nothing; replacing it"
+    tunnel_restart_mark
+    pkill -x wireproxy >/dev/null 2>&1; sleep 0.5
+    start_wp || true
+  fi
+  if [ "$MODE" = "vpn+tor" ]; then
+    if ! carries "--socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT" 20; then
+      log "repair: tor did not carry a request; asking it for new circuits"
+      tor_newnym >/dev/null 2>&1 || true
+      sleep 2
+      if ! carries "--socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT" 30; then
+        log "repair: restarting tor"
+        pkill -x tor >/dev/null 2>&1; sleep 1; pkill -9 -x tor >/dev/null 2>&1
+        : > "$STATE_DIR/tor.log"
+        start_tor || true
+      fi
+    fi
+    if ! carries "--socks5-hostname 127.0.0.1:$HOP_PORT" 25; then
+      log "repair: restarting the exit hop"
+      stop_hop; port_gone "$HOP_PORT"
+      start_hop || true
+    fi
+    if ! carries "-x http://127.0.0.1:$PRIVOXY_PORT" 25; then
+      log "repair: restarting privoxy"
+      stop_privoxy >/dev/null 2>&1
+      start_privoxy || true
+    fi
+  fi
+  busy_off
+  start_watch
+  layer_unlock
+  probe
 }
 
 # The watchdog's own leak report, rewritten every cycle: what the machine measured, not what a
@@ -1108,8 +1330,7 @@ emit_watch() {
   # kernel redirect plus a loopback resolv.conf), so a dead resolver means no answer, never a leak
   # to the host's resolver. Whether a lookup answered this second is reported separately: Tor's
   # resolver is intermittently slow on this exit, and that is an availability fact, not a leak.
-  if [ -n "$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null)" ] \
-     && ! grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | grep -vq '127\.0\.0\.1' \
+  if dns_is_local \
      && as_root nft list chain inet blackthorn dnsnat 2>/dev/null | grep -q "redirect to :$TOR_DNS_PORT"; then
     dns="true"
   fi
@@ -1190,6 +1411,8 @@ quarantine() {
     log "no WireGuard endpoint; installing local-only quarantine"
     apply_local_only || { log "local-only quarantine failed"; return 1; }
   fi
+  cat /proc/sys/kernel/random/boot_id > "$QUARANTINE" 2>/dev/null
+  chmod 644 "$QUARANTINE" 2>/dev/null
   log "quarantined: output is default-deny and no resolver is configured"
   printf '{"quarantined":true,"at":%s,"boot_id":"%s"}\n' \
     "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
@@ -1279,9 +1502,13 @@ probe() {
   boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
   status_boot="$(sed -n 's/.*"boot_id": *"\([^"]*\)".*/\1/p' "$STATUS" 2>/dev/null)"
   [ "$boot" = "$status_boot" ] || { echo "status is from another boot"; ok=1; }
+  quarantined && { echo "quarantined by the control plane"; ok=1; }
+  # The tunnel may be down for a moment on purpose (an apply, the kill-switch test). Wait it out:
+  # an alarm raised by our own maintenance starts more maintenance.
+  wait_not_busy 40 || true
   port_up "$TOR_SOCKS_PORT" || { echo "tor socket closed"; ok=1; }
   port_up "$WP_SOCKS_PORT" || { echo "wireproxy socket closed"; ok=1; }
-  if [ "$ok" = 0 ] && ! tunnel_ok; then
+  if [ "$ok" = 0 ] && ! tunnel_ok && ! tunnel_ok; then
     # A running tunnel gets the sustained-failure policy (see "restart policy"); only a tunnel that
     # is not running, or that failed TUNNEL_FAIL_N checks in a row, is replaced here.
     local n
@@ -1298,7 +1525,7 @@ probe() {
   fi
   # DNS must answer through the layer. A closed DNSPort silently breaks every installer, and the
   # kill switch means there is no host resolver to fall back to.
-  getent ahostsv4 example.com >/dev/null 2>&1 || { echo "system DNS does not resolve"; ok=1; }
+  dns_answers 2 || { echo "system DNS does not resolve"; ok=1; }
   tor_running || { echo "tor is not running"; ok=1; }
   kill_active || { echo "kill switch absent"; ok=1; }
   [ "$ok" = 0 ] && echo "healthy"
@@ -1324,6 +1551,7 @@ case "${1:-apply}" in
   status) emit_status ;;
   hop)    hop_report ;;
   probe)  probe ;;
+  repair) repair ;;
   verify) verify ;;
   rotate) rotate ;;
   paths)  paths ;;
@@ -1331,7 +1559,7 @@ case "${1:-apply}" in
   off)    off ;;
   quarantine) quarantine ;;
   watch)  watch ;;
-  *) echo "usage: privacy.sh apply|status|probe|verify|rotate|paths|mode <vpn|vpn+tor>|hop|off|quarantine|watch" >&2; exit 2 ;;
+  *) echo "usage: privacy.sh apply|status|probe|repair|verify|rotate|paths|mode <vpn|vpn+tor>|hop|off|quarantine|watch" >&2; exit 2 ;;
 esac
 
 

@@ -143,7 +143,7 @@ start_client() {
   pgrep -f "kpclientd -c $cfg" >/dev/null 2>&1 && { echo '{"ok":true,"already":"running"}'; return 0; }
   : > "$STATE_DIR/kpclientd.log"
   ( export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p "$XDG_RUNTIME_DIR/katzenpost"
-    setsid "$bin" -c "$cfg" >> "$STATE_DIR/kpclientd.log" 2>&1 < /dev/null & )
+    setsid "$bin" -c "$cfg" >> "$STATE_DIR/kpclientd.log" 2>&1 < /dev/null 9>&- & )
   sleep 12
   if gateway_seen; then
     echo "{\"ok\":true,\"gateway\":\"$(sed -n 's/.*Connected to gateway \([^ ]*\).*/\1/p' "$STATE_DIR/kpclientd.log" | head -1)\",\"via\":\"tor socks 127.0.0.1:9050\"}"

@@ -82,6 +82,12 @@ class PrivacyManager:
                  verify_ttl: int = 1800):
         # One apply/verify at a time; a fresh passing result is reused by later callers.
         self._lock = asyncio.Lock()
+        # One liveness check (and one repair) at a time; callers that waited reuse its answer.
+        self._check_lock = asyncio.Lock()
+        self._last_check: Dict[str, Any] = {}
+        self._last_check_at = 0.0
+        # Set when the running daemons are older than the scripts that were just uploaded.
+        self._scripts_changed = False
         self._applied_at = 0.0
         self._applied: Dict[str, Any] = {}
         self.store = store
@@ -211,8 +217,12 @@ class PrivacyManager:
         ``check.sh`` rides along so the machine can prove its own state from a terminal without
         asking the control plane.
         """
-        for name in ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
-                     "exit_hop.py", "identity_mask.c", "README.md"):
+        names = ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
+                 "exit_hop.py", "identity_mask.c", "README.md")
+        # The machine is asked once for everything it has. One question per file, on every policy
+        # check, was ten round trips before each network tool could run.
+        remote = await self._remote_digests(shell, names + ("profile.env",))
+        for name in names:
             script = (ASSET_DIR / name).read_text()
             if not script.strip():
                 raise PrivacyError("empty_asset", f"the packaged privacy asset {name} is empty")
@@ -221,22 +231,36 @@ class PrivacyManager:
             # The digest cache lives in this process, but the file lives on a sandbox that may have
             # rebooted, been replaced, or been truncated by a previous failed upload. Check the
             # remote digest before trusting the cache.
-            if self._script_sha.get(name) == digest:
-                try:
-                    res = await shell.exec(f"sha256sum {path} 2>/dev/null | cut -d' ' -f1", timeout=30)
-                    if str(res.get("stdout") or "").strip() == digest:
-                        continue
-                except Exception:  # noqa: BLE001 - an unreadable file is uploaded again
-                    pass
+            if remote.get(name) == digest:
+                self._script_sha[name] = digest
+                continue
             mode = 0o644 if name.endswith((".md", ".c")) else 0o755
             await self._put(shell, path, script, mode=mode)
             self._script_sha[name] = digest
+            if name in ("privacy.sh", "exit_hop.py", "tunnel_proxy.py"):
+                self._scripts_changed = True
         profile = dict(self.profile)
         profile["BT_MODE"] = self.mode
         profile["BT_KILL_SWITCH"] = "1" if self.kill_switch else "0"
         body = "# sandbox config; 0600 so no secret is ever on a command line\n" + "".join(
             f"export {k}={json.dumps(v)}\n" for k, v in profile.items())
-        await self._put(shell, f"{self.remote_dir}/profile.env", body, mode=0o600)
+        if remote.get("profile.env") != hashlib.sha256(body.encode()).hexdigest():
+            await self._put(shell, f"{self.remote_dir}/profile.env", body, mode=0o600)
+
+    async def _remote_digests(self, shell: Any, names: Any) -> Dict[str, str]:
+        """``{file name: sha256}`` of what the machine has now; an unreadable file is simply absent."""
+        paths = " ".join(f"{self.remote_dir}/{name}" for name in names)
+        try:
+            # The profile belongs to root after an apply, so the question is asked as root.
+            res = await shell.exec(f"sudo -n sha256sum {paths} 2>/dev/null", timeout=30)
+        except Exception:  # noqa: BLE001 - nothing known means everything is uploaded
+            return {}
+        out: Dict[str, str] = {}
+        for line in str(res.get("stdout") or "").splitlines():
+            digest, _, path = line.strip().partition(" ")
+            if len(digest) == 64 and path.strip():
+                out[os.path.basename(path.strip().lstrip("*"))] = digest
+        return out
 
     async def _run(self, shell: Any, *args: str, timeout: float = 300) -> Dict[str, Any]:
         cmd = f"sudo -n bash {self.remote_dir}/privacy.sh " + " ".join(args)
@@ -313,7 +337,8 @@ class PrivacyManager:
             persisted = str(reported.get("mode") or "")
         except Exception:  # noqa: BLE001 - an unreadable report just means "apply and see"
             persisted = ""
-        res = await self._run(shell, "apply", timeout=420)
+        res = await self._run(shell, "apply", timeout=720)
+        self._scripts_changed = False
         if persisted in MODES and persisted != self.mode:
             switched = await self._run(shell, "mode", self.mode, timeout=420)
             if switched.get("ok"):
@@ -335,7 +360,7 @@ class PrivacyManager:
                      "report_error": type(exc).__name__}
         state["apply"] = {"ok": res["ok"], "exit_code": res["exit_code"]}
         state["verify"] = {k: verification.get(k) for k in
-                           ("ok", "passed", "direct_egress", "vpn_exit_ip", "tor_exit_ip", "tor_confirmed",
+                           ("ok", "passed", "leak", "failed", "direct_egress", "vpn_exit_ip", "tor_exit_ip", "tor_confirmed",
                             "dns_resolver_ip", "dns_tunneled", "ipv6_egress", "kill_switch",
                             "kill_switch_failover", "webrtc", "error")}
         state["verified"] = bool(verification.get("ok"))
@@ -350,7 +375,8 @@ class PrivacyManager:
                                   "the layer must be re-applied")
             elif not verification.get("ok"):
                 state["error"] = ("the layer applied but the leak probe did not pass on this boot; "
-                                  "the computer stays blocked")
+                                  "the computer stays blocked"
+                                  + (f" ({str(verification.get('error'))[:200]})" if verification.get("error") else ""))
             else:
                 state["error"] = "the layer is applied but not yet verified"
         self._applied = state
@@ -391,8 +417,10 @@ class PrivacyManager:
             return {"ok": False, "reason": f"privacy status unreadable: {type(exc).__name__}", "state": {}}
         # A status file records the last apply; it cannot prove the tunnel is still carrying
         # traffic. Probe before trusting it, so a killed or hung tunnel closes the gate now
-        # instead of waiting for the next watchdog tick.
-        probe = await self.probe(shell)
+        # instead of waiting for the next watchdog tick. One slow answer is repaired and measured
+        # again first (see ``check``): a full recovery takes minutes, and the machine has no network
+        # for all of them.
+        probe = await self.check(shell)
         if not probe.get("ok"):
             state["ready"] = False
             state["error"] = f"privacy probe failed: {probe.get('detail') or 'no detail'}"
@@ -405,6 +433,11 @@ class PrivacyManager:
             except Exception as exc:  # noqa: BLE001 - an unreadable policy is a closed gate
                 policy_state = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
             if policy_state.get("ok"):
+                if self._scripts_changed:
+                    # A deploy brought newer scripts. The daemons still run the old ones, and a
+                    # healthy layer is never re-applied, so they would for the rest of the boot.
+                    self._scripts_changed = False
+                    await self.repair(shell)
                 return {"ok": True, "reason": "verified", "state": state}
             state["ready"] = False
             reason = "security policy drift: " + str(policy_state.get("drift") or policy_state.get("error") or "verify failed")
@@ -435,6 +468,46 @@ class PrivacyManager:
             return {"ok": True, "reason": "recovered and verified", "state": state}
         return {"ok": False, "reason": state.get("error") or reason, "state": state}
 
+    # What a probe can find that must close the gate at once. Everything else it reports is an answer
+    # that did not come: the kernel still drops whatever does not go through the tunnel, so waiting
+    # for a repair leaks nothing, while closing the gate takes the machine's network away.
+    HARD_FAILURES = ("kill switch absent", "another boot", "quarantined")
+
+    async def check(self, shell: Any) -> Dict[str, Any]:
+        """Is the chain usable, after giving it one chance to be repaired?
+
+        The probe crosses four networks and ends at a free public proxy. A single slow answer used to
+        close the gate: the next command then ran in a namespace without a network, the layer was
+        re-applied, and the agent reported "the sandbox has no internet" over a chain that answered
+        the very next request.
+        """
+        asked = time.monotonic()
+        async with self._check_lock:
+            if self._last_check.get("ok") and self._last_check_at > asked:
+                return dict(self._last_check)          # measured while this caller was waiting
+            result = await self.probe(shell)
+            if not result.get("ok"):
+                detail = str(result.get("detail") or "")
+                if not any(hard in detail for hard in self.HARD_FAILURES):
+                    log.info("privacy probe: %s; repairing the broken link", detail[:160] or "no detail")
+                    fixed = await self.repair(shell)
+                    if fixed.get("ok"):
+                        log.info("privacy chain repaired without closing the gate")
+                        result = {**fixed, "repaired": True}
+            self._last_check, self._last_check_at = result, time.monotonic()
+            return dict(result)
+
+    async def repair(self, shell: Any) -> Dict[str, Any]:
+        """Restart the one link that is broken; never a re-apply, never a leak test."""
+        try:
+            res = await self._run(shell, "repair", timeout=420)
+        except Exception as exc:  # noqa: BLE001 - a repair that cannot run changes nothing
+            return {"ok": False, "detail": f"repair could not run: {type(exc).__name__}"}
+        if not res.get("ok"):
+            lines = [x for x in str(res.get("output") or "").splitlines() if x.strip() and not x.startswith("[")]
+            return {"ok": False, "detail": (lines[-1] if lines else "repair did not restore the chain")[:200]}
+        return await self._carries(shell)
+
     async def probe(self, shell: Any) -> Dict[str, Any]:
         """Is the chain *carrying traffic* right now? Sockets alone are not the answer.
 
@@ -446,14 +519,27 @@ class PrivacyManager:
         the probe now also asks the chain to carry one small request.
         """
         try:
-            res = await shell.exec(f"sudo -n bash {self.remote_dir}/privacy.sh probe", timeout=90)
+            res = await shell.exec(f"sudo -n bash {self.remote_dir}/privacy.sh probe", timeout=180)
         except Exception as exc:  # noqa: BLE001 - a watchdog must not die on one failed exec
             return {"ok": False, "detail": type(exc).__name__}
         if res.get("exit_code") != 0:
             return {"ok": False, "detail": str(res.get("stdout") or "").strip()[:200] or "probe failed"}
+        return await self._carries(shell)
+
+    async def _carries(self, shell: Any) -> Dict[str, Any]:
+        """Send one small request the way the agent's own commands do, with more than one chance.
+
+        The proxy is the one ``proxy.env`` names (8118 in vpn+tor, the tunnel's own in vpn), because
+        that is what a command uses. Two hosts and three tries: a slow circuit is not a dead tunnel.
+        """
+        cmd = (
+            f"px=$(sed -n 's/^export HTTP_PROXY=//p' {self.remote_dir}/proxy.env 2>/dev/null | head -1); "
+            "px=${px:-http://127.0.0.1:8118}; "
+            "for t in 12 20 25; do for u in https://api.ipify.org https://icanhazip.com; do "
+            "a=$(curl -q -s -m $t -x \"$px\" $u 2>/dev/null | tr -d '[:space:]' | head -c 60); "
+            "case \"$a\" in *[0-9].*[0-9]*|*:*:*) echo \"$a\"; exit 0;; esac; done; done; exit 1")
         try:
-            carried = await shell.exec(
-                "curl -s -m 12 -x http://127.0.0.1:8118 https://api.ipify.org 2>/dev/null", timeout=45)
+            carried = await shell.exec(cmd, timeout=130)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "detail": f"the tunnel test could not run: {type(exc).__name__}"}
         answer = str(carried.get("stdout") or "").strip()
@@ -894,16 +980,16 @@ class PrivacyManager:
         """
         if not self.configured:
             return {"ok": False, "error": "no Proton WireGuard profile configured"}
-        res = await self._run(shell, "verify", timeout=420)
+        res = await self._run(shell, "verify", timeout=900)
         data = await self._read_json(shell, "verify.json")
         if not data:
             return {"ok": False, "error": (res.get("error") or res.get("output") or "verify produced no result")[:300]}
         data["ok"] = data.get("passed") is True
         if not data["ok"]:
-            data["error"] = "the leak probe did not pass: " + ", ".join(
+            data["error"] = "the leak probe did not pass: " + (str(data.get("failed") or "") or ", ".join(
                 f"{k}={v}" for k, v in data.items()
                 if k in ("direct_egress", "vpn_exit_ip", "dns_resolver_ip", "ipv6_egress",
-                         "kill_switch_failover", "webrtc") and v not in (None, "", "blocked", True, "held"))
+                         "kill_switch_failover", "webrtc") and v not in (None, "", "blocked", True, "held")))
         # Network isolation is necessary but not sufficient: a leaked /proc hostname or a removed
         # syscall shim is also a failed gate, even though it does not change the exit IP.
         try:
@@ -1007,13 +1093,35 @@ class PrivacyManager:
         ``2>/dev/null`` that hid the message made that look like a dead sandbox. The file is only
         sourced after a readability test, inside the branch that already proved the proxy is up.
         """
-        return ("if (exec 3<>/dev/tcp/127.0.0.1/8118) 2>/dev/null; then "
+        # The port is the one proxy.env names (vpn mode has no 8118), and a proxy that is being
+        # restarted gets three seconds. The explanation is printed only when the command fails: it
+        # used to be appended to the output of every command, and a file transfer that read the
+        # command's last line as a number broke on it.
+        return ("_bt_wait() { [ -r /workspace/privacy/proxy.env ] || return 1; "
+                "_bt_p=$(sed -n 's|^export HTTP_PROXY=http://127.0.0.1:||p' /workspace/privacy/proxy.env | head -1); "
+                "for _bt_i in 1 2 3 4 5 6; do "
+                "(exec 3<>\"/dev/tcp/127.0.0.1/${_bt_p:-8118}\") 2>/dev/null && return 0; sleep 0.5; done; return 1; }; "
+                "if (exec 3<>/dev/tcp/127.0.0.1/8118) 2>/dev/null || _bt_wait; then "
                 "[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
-                "else echo '[blackthorn] the privacy chain is down: 127.0.0.1:8118 is not listening, so no "
-                "proxy was exported. It is repaired automatically; a command that needs the internet will "
-                "fail until it is up, and the fault is the chain, not the machine.' >&2; fi; "
+                "else trap '[ $? -eq 0 ] || echo \"[blackthorn] the privacy chain is down: its local proxy is not "
+                "listening, so no proxy was exported. If this command needed the internet, that is why it "
+                "failed; the chain is repaired automatically, so try again in a minute.\" >&2' EXIT; fi; "
                 # The uname shim is exported here rather than in proxy.env: it belongs to the identity
                 # policy, not the network path, and a machine without a compiler simply has no file.
                 "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; "
                 # Generic HOSTNAME and user agent for every child process (identity.sh writes it).
+                "[ -r /workspace/privacy/env.scrub ] && . /workspace/privacy/env.scrub; ")
+
+    @staticmethod
+    def offline_prefix(reason: str = "") -> str:
+        """The prefix for a command that runs while the gate is closed, in a namespace with no network.
+
+        The ordinary prefix tests a loopback port, and an empty namespace has no loopback: it blamed
+        the chain for being down when it was the gate that was closed.
+        """
+        why = re.sub(r"[^A-Za-z0-9 .,:;()/_-]", "", str(reason or "not verified"))[:160]
+        return ("trap '[ $? -eq 0 ] || echo \"[blackthorn] this command ran without a network: external "
+                f"access is closed while the privacy layer is re-verified ({why}). Local work is not "
+                "affected; retry in a minute.\" >&2' EXIT; "
+                "[ -r /workspace/privacy/identity.env ] && . /workspace/privacy/identity.env; "
                 "[ -r /workspace/privacy/env.scrub ] && . /workspace/privacy/env.scrub; ")

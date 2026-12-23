@@ -178,16 +178,18 @@ async def test_the_privacy_layer_ships_its_check_script_too():
 
     class Shell:
         def __init__(self):
-            self.commands = []
+            self.commands, self.shipped = [], False
 
         async def exec(self, cmd, timeout=30):
             self.commands.append(cmd)
-            if cmd.startswith("sha256sum /workspace/privacy/") and ".btput-" not in cmd:
+            if "sha256sum /workspace/privacy/" in cmd and ".btput-" not in cmd:
                 import hashlib
                 from pathlib import Path
-                name = cmd.split("/workspace/privacy/", 1)[1].split()[0]
-                asset = Path(__file__).resolve().parents[1] / "computer_assets" / "privacy" / name
-                return {"exit_code": 0, "stdout": hashlib.sha256(asset.read_bytes()).hexdigest() + "\n"}
+                assets = Path(__file__).resolve().parents[1] / "computer_assets" / "privacy"
+                paths = [x for x in cmd.split() if x.startswith("/workspace/privacy/")]
+                return {"exit_code": 0, "stdout": "".join(
+                    f"{hashlib.sha256((assets / x.rsplit('/', 1)[1]).read_bytes()).hexdigest()}  {x}\n"
+                    for x in paths if (assets / x.rsplit("/", 1)[1]).exists() and self.shipped)}
             return {"exit_code": 0, "stdout": ""}
 
     shell = Shell()
@@ -201,8 +203,10 @@ async def test_the_privacy_layer_ships_its_check_script_too():
     assert "chmod 755" in written and "chmod 644" in written
 
     shell.commands.clear()
+    shell.shipped = True
     await layer._ship(shell)
     again = " ".join(shell.commands)
+    assert len([c for c in shell.commands if "sha256sum" in c and ".btput-" not in c]) == 1, "one question, not one per file"
     assert "privacy.sh.btput-" not in again and "identity.sh.btput-" not in again, "an unchanged script is not uploaded twice"
 
 

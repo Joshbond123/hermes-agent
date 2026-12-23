@@ -18,8 +18,8 @@ BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
 # from "replacement machine". PID 1's start time can: a new container means a new identity.
 RUNTIME_ID="$BOOT_ID-$(stat -c %Y /proc/1 2>/dev/null || echo 0)"
 HOSTNAME_PREFIX="${BT_HOSTNAME_PREFIX:-sandbox}"
-# Measured on 2026-11-30: setting a new link address on eth0 stops egress for at least 60 s and
-# does not recover (gVisor keeps its own ARP/neighbour state). Off by default, opt-in per boot.
+# On by default: once per machine, then kept. A change that stops the tunnel is reverted. (On
+# 2026-11-30 one runtime lost egress after a change; the revert below is what covers that case.)
 MAC_RANDOMIZE="${BT_MAC_RANDOMIZE:-1}"
 
 as_root() {
@@ -110,13 +110,32 @@ set_mac_random() {
 }
 
 # The tunnel must still work after the interface is touched; otherwise the old address goes back.
+# The interface carries exactly one thing: WireGuard packets. So the question is whether the *tunnel*
+# answers, asked of wireproxy directly with an IP literal. It used to be asked through the whole
+# chain (Tor, then a free public proxy), and one slow proxy was read as "the new address broke the
+# machine": the address was reverted, the gate failed on it, and the computer was cut off from the
+# internet while the tunnel itself was fine (measured live, six quarantines out of six).
+TUNNEL_SOCKS_PORT=25344
 tunnel_ok() {
   local i
-  for i in 1 2 3; do
-    ( set -a; . "$STATE_DIR/proxy.env" 2>/dev/null; set +a
-      curl -fsS -m 12 -o /dev/null https://api.ipify.org 2>/dev/null ) && return 0
+  for i in 1 2 3 4 5; do
+    curl -q -fsS -m 8 --socks5 "127.0.0.1:$TUNNEL_SOCKS_PORT" -o /dev/null \
+      https://1.1.1.1/cdn-cgi/trace 2>/dev/null && return 0
     sleep 2
   done
+  return 1
+}
+
+# Is the address on the interface one this layer installed on this machine? The record from the
+# previous apply says so: same machine, same address, and a state that names a randomized address.
+# "kept: randomized for this boot" counts as well as "02:..": accepting only the second one made
+# every third apply throw a good address away and gamble the tunnel on a new one.
+mac_is_ours() {
+  local previous="$1" live="$2"
+  case "$live" in 02:00:00:00:00:01|"") return 1 ;; 02:*) ;; *) return 1 ;; esac
+  [ "$(json_get "$previous" runtime_id)" = "$RUNTIME_ID" ] || return 1
+  [ "$(json_get "$previous" mac)" = "$live" ] || return 1
+  case "$(json_get "$previous" mac_state)" in 02:*|"kept: randomized"*) return 0 ;; esac
   return 1
 }
 
@@ -151,7 +170,7 @@ apply() {
       # Keep a randomized address that this boot already installed; otherwise install a fresh
       # locally-administered random address and prove the tunnel still answers. The gVisor default
       # 02:00:00:00:00:01 is deliberately not accepted as "already random".
-      if [ -n "$old_mac" ] && [ "$old_mac" = "$live_mac" ] && case "$(json_get "$previous" mac_state)" in 02:*) true ;; *) false ;; esac; then
+      if mac_is_ours "$previous" "$live_mac"; then
         MAC_APPLIED="$live_mac"
         mac_state="kept: randomized for this boot"
       elif [ -f "$STATE_DIR/proxy.env" ]; then
@@ -162,6 +181,9 @@ apply() {
             if tunnel_ok; then
               mac_state="$MAC_APPLIED"
             else
+              # The address that was live a moment ago is the one that worked, not whatever an
+              # earlier report happened to record.
+              old_mac="${live_mac:-$old_mac}"
               [ -n "$old_mac" ] && as_root ip link set dev eth0 address "$old_mac" 2>/dev/null
               MAC_APPLIED=""
               mac_state="reverted: the tunnel stopped answering"

@@ -25,6 +25,9 @@ import sys
 SO_ORIGINAL_DST = 80
 SOCKS_VERSION = 5
 TLS_PORT = 443
+# A tunnel that never answers must not hold the program's connection open for ever.
+CONNECT_TIMEOUT = 45.0
+HALF_CLOSED_IDLE = 120.0
 
 
 def is_private(ip: str) -> bool:
@@ -66,7 +69,7 @@ async def socks5_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWri
     elif head[3] == 4:
         await reader.readexactly(18)
     elif head[3] == 3:
-        await reader.readexactly(1 + (await reader.readexactly(1))[0] + 2)
+        await reader.readexactly((await reader.readexactly(1))[0] + 2)
     else:
         raise ConnectionError(f"tunnel proxy sent an unknown address type {head[3]}")
 
@@ -128,10 +131,15 @@ async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     if (ip, port) == listen:
         writer.close()  # the layer's own liveness check; nothing to carry
         return
+    upstream_writer = None
     try:
-        upstream_reader, upstream_writer = await asyncio.open_connection(*socks)
-        await socks5_connect(upstream_reader, upstream_writer, ip, port)
+        upstream_reader, upstream_writer = await asyncio.wait_for(
+            asyncio.open_connection(*socks), CONNECT_TIMEOUT)
+        await asyncio.wait_for(socks5_connect(upstream_reader, upstream_writer, ip, port),
+                               CONNECT_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - reported, the client sees a closed connection
+        if upstream_writer is not None:
+            upstream_writer.close()
         print(f"{ip}:{port} not carried: {type(exc).__name__}: {str(exc)[:120]}", file=sys.stderr,
               flush=True)
         writer.close()
@@ -147,15 +155,25 @@ async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                 await target.drain()
         except Exception:  # noqa: BLE001 - a closed side ends the transfer
             pass
-        finally:
-            try:
-                target.close()
-            except Exception:  # noqa: BLE001
-                pass
+        # The end of one direction is passed on as exactly that. Closing the whole connection here cut
+        # off answers to clients that finish sending before they finish reading.
+        try:
+            if target.can_write_eof():
+                target.write_eof()
+        except Exception:  # noqa: BLE001 - already gone
+            pass
 
     print(f"carried {ip}:{port}", file=sys.stderr, flush=True)
-    await asyncio.gather(pump(reader, upstream_writer), pump(upstream_reader, writer),
-                         return_exceptions=True)
+    sending = asyncio.ensure_future(pump(reader, upstream_writer))
+    await pump(upstream_reader, writer)
+    # The answer is complete. A client that keeps its side open after that has nothing left to say.
+    await asyncio.wait({sending}, timeout=HALF_CLOSED_IDLE)
+    sending.cancel()
+    for side in (writer, upstream_writer):
+        try:
+            side.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _split(value: str) -> tuple:

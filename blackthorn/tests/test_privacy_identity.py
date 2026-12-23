@@ -38,7 +38,8 @@ def test_agent_commands_load_the_identity_env():
     assert "identity.env" in prefix
     # Both files are optional: a machine without a compiler or without a Proton profile must not
     # have every command fail because a file is missing.
-    assert prefix.startswith("[ -r /workspace/privacy/proxy.env ]")
+    for name in ("proxy.env", "identity.env", "env.scrub"):
+        assert f"[ -r /workspace/privacy/{name} ] &&" in prefix, name
 
 
 def test_policy_applies_and_measures_the_shim():
