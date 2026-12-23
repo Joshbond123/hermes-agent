@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Session, VersionInfo } from '../types'
 import { groupLabel } from '../util'
-import { ChevronIcon, CloseIcon, DotsIcon, PlusIcon, SettingsIcon } from './Icons'
+import { ChevronIcon, CloseIcon, ComposeIcon, DotsIcon, SearchIcon, SettingsIcon } from './Icons'
 import { Menu } from './Menu'
 
 export interface SidebarProps {
@@ -85,10 +85,12 @@ export function Sidebar(props: SidebarProps) {
     <>
       <aside id="sidebar" className={`sidebar${open ? ' open' : ''}${narrow ? ' narrow' : ''}`} data-testid="sidebar" data-open={open} aria-label="Conversations" aria-hidden={!open} inert={!open}>
         <div className="sidebar-top">
-          <button type="button" className="btn new-chat" onClick={props.onNew} data-testid="new-chat"><PlusIcon /> New chat</button>
+          <span className="brand">Blackthorn</span>
           {narrow && <button type="button" className="icon-btn" onClick={props.onClose} aria-label="Close sidebar" data-testid="sidebar-close"><CloseIcon /></button>}
         </div>
-        <div className="search">
+        <button type="button" className="nav-row" onClick={props.onNew} data-testid="new-chat"><ComposeIcon /> New chat</button>
+        <div className="nav-row search">
+          <SearchIcon />
           <input type="search" placeholder="Search chats" value={props.query} onChange={(e) => props.onQuery(e.target.value)} aria-label="Search chats" data-testid="search" />
         </div>
         <nav className="sessions" aria-label="Chat history">

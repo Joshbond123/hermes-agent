@@ -35,6 +35,7 @@ from pathlib import Path
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -69,7 +70,7 @@ GENERIC_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 # Paths that read or write only local state. They stay available when privacy is not verified.
 LOCAL_PATHS = frozenset({
     "/computer/exec", "/computer/read_file", "/computer/write_file", "/computer/list_files",
-    "/computer/info", "/computer/read_sample",
+    "/computer/info", "/computer/read_sample", "/computer/files",
 })
 # Paths that inherently leave the sandbox. They require a live privacy proof.
 EXTERNAL_PATHS = frozenset({"/computer/fetch_url", "/computer/checkpoint"})
@@ -1296,6 +1297,18 @@ class OpenHandsComputer:
                     "disk_total_gb": _gb(disk[1]) if len(disk) > 1 else None,
                     "disk_free_gb": _gb(disk[3]) if len(disk) > 3 else None,
                     "workspace": self.workspace, "boot": fields.get("KERNEL_BOOT", "")}
+        if path == "/computer/files":
+            # The user's own view of the workspace (blackthorn/workspace_files.py). Local disk only.
+            from . import workspace_files
+            request = {k: v for k, v in payload.items() if k != "timeout_seconds"}
+            if request.get("op") == "discard":
+                target = str(request.get("path") or "")
+                if re.fullmatch(r"/tmp/btzip\.[0-9a-f]{32}\.zip", target):
+                    await shell.exec(f"rm -f {target}", timeout=20)
+                return {"ok": True}
+            res = await shell.exec(workspace_files.command(root=self.workspace, **request),
+                                   timeout=float(payload.get("timeout_seconds") or 60))
+            return workspace_files.parse(res.get("stdout"))
         if path == "/computer/read_sample":
             sample = str(payload.get("sample_id") or payload.get("path") or "").strip()
             if not sample or "/" in sample or ".." in sample:
@@ -1314,6 +1327,34 @@ class OpenHandsComputer:
                 return {"ok": False, "error": "no checkpoint drive configured"}
             return await self.checkpoint.save(shell)
         raise OpenHandsError("unsupported", f"This computer does not implement {path}")
+
+    async def stream_file(self, path: str) -> Any:
+        """(size, chunks) of one file, straight from the sandbox's download endpoint.
+
+        That endpoint reads as root, so the caller must have had the path resolved and approved by
+        ``workspace_files`` first; nothing here checks it again.
+        """
+        shell = self._shell
+        if shell is None:
+            raise OpenHandsError("computer_off", "The computer is not attached")
+        request = shell.http.build_request("GET", f"{shell.url}/api/file/download", params={"path": path},
+                                           headers={**shell._headers(), "Accept": "*/*", "Accept-Encoding": "identity"},
+                                           timeout=httpx.Timeout(120.0, connect=20.0))
+        resp = await shell.http.send(request, stream=True)
+        if resp.status_code != 200:
+            await resp.aclose()
+            raise OpenHandsError("file_unavailable", f"the sandbox answered HTTP {resp.status_code} for this file")
+        length = resp.headers.get("content-length")
+        self.note_activity("download")
+
+        async def chunks() -> Any:
+            try:
+                async for chunk in resp.aiter_bytes(64 * 1024):
+                    yield chunk
+            finally:
+                await resp.aclose()
+
+        return (int(length) if length and length.isdigit() else None), chunks()
 
     def _abs(self, path: str) -> str:
         path = (path or "").strip()

@@ -103,7 +103,11 @@ def _is_unavailable_model(detail: str) -> bool:
     return (("model" in text and any(w in text for w in ("not found", "does not exist", "unknown model",
                                                          "no such model", "not available", "unsupported model",
                                                          "decommissioned", "has been retired")))
-            or "model_not_found" in text)
+            or "model_not_found" in text
+            # NVIDIA names the function behind the model, never the word "model": "Function '8c55…':
+            # Not found for account '…'". Read as a dead connection it was retried for five minutes,
+            # and the run then failed although another model could have answered at once.
+            or "not found for account" in text)
 
 
 def _is_overflow(message: str) -> bool:

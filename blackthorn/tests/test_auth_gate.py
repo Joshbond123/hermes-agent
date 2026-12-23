@@ -14,6 +14,8 @@ def test_login_reset_revokes_and_csrf(monkeypatch, tmp_path):
     with TestClient(create_app(Settings(store='sqlite', sqlite_path=str(tmp_path / 'auth.sqlite')))) as client:
         assert client.get('/api/chat/sessions').status_code == 401
         assert client.get('/api/version').status_code == 401
+        for route in ('', '/stat', '/preview', '/download'):
+            assert client.get('/api/computer/files' + route, params={'path': 'a.txt'}).status_code == 401
         assert client.get('/api/auth/status').json()['authenticated'] is False
         assert client.post('/api/auth/login', json={'password': 'first-password-123456789'}, headers={'Origin':'https://evil.example'}).status_code == 403
         assert client.post('/api/auth/login', json={'password': 'first-password-123456789'}, headers={'Origin':'http://testserver'}).status_code == 200

@@ -433,7 +433,7 @@ async def test_computer_button_panel_state_and_no_secrets(pages, ui_stack):
     body = (await panel.inner_text()).upper()
     assert "IDLE" in body and "PAUSES AFTER" in body and "PRIVACY" in body
     assert "3H 0M" in body                                                     # the real threshold, not a guess
-    assert "VPN + TOR ACTIVE" in body
+    assert "VPN + TOR VERIFIED" in body
     assert await page.get_by_test_id("privacy-vpn-ip").inner_text() == "198.51.100.7"
     assert await page.get_by_test_id("privacy-tor-ip").inner_text() == "203.0.113.9"
     async with httpx.AsyncClient() as c:

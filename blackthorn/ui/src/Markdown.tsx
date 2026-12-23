@@ -1,7 +1,17 @@
 import { Lexer, type Token, type Tokens } from 'marked'
 import { memo, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
 import { highlightCode, languageLabel } from './highlight'
-import { copyText, decodeEntities, safeHref } from './util'
+import { useFiles } from './files'
+import { copyText, decodeEntities, safeHref, workspacePath } from './util'
+
+/** A link the model wrote to a file of its own computer: it opens in the files panel. */
+function WorkspaceLink({ path, children }: { path: string; children: ReactNode }) {
+  const files = useFiles()
+  return <button type="button" className="file-link" title={path} data-testid="file-link" onClick={() => files.show({ kind: path.endsWith('/') ? 'folder' : 'file', path: path.replace(/\/+$/, '') })}>{children}</button>
+}
+
+/** Each word is its own element, so a word fades in once when it arrives and is left alone after. */
+const words = (line: string) => line.split(/(?<=\s)(?=\S)/).map((w, i) => <span className="w" key={i}>{w}</span>)
 
 // ---------------------------------------------------------------------------------------------------- inline
 function inline(tokens: Token[] | undefined, key: string, reveal = false): ReactNode[] {
@@ -15,7 +25,7 @@ function inline(tokens: Token[] | undefined, key: string, reveal = false): React
         // A line appears once when it arrives; later token updates preserve earlier DOM
         // nodes and do not restart their fade. Non-streaming Markdown stays unchanged.
         if (reveal) return tt.text.split('\n').map((line, n) => (
-          <span className="stream-line" key={`${k}.line${n}`}>{n ? '\n' : ''}{decodeEntities(line)}</span>
+          <span className="stream-line" key={`${k}.line${n}`}>{n ? '\n' : ''}{words(decodeEntities(line))}</span>
         ))
         return decodeEntities(tt.text)
       }
@@ -35,11 +45,15 @@ function inline(tokens: Token[] | undefined, key: string, reveal = false): React
         const lt = t as Tokens.Link
         const href = safeHref(lt.href)
         const body = inline(lt.tokens, k, reveal)
+        const path = workspacePath(lt.href)
+        if (path) return <WorkspaceLink key={k} path={path}>{body}</WorkspaceLink>
         return href ? <a key={k} href={href} target="_blank" rel="noopener noreferrer">{body}</a> : <span key={k}>{body}</span>
       }
       case 'image': {
         const it = t as Tokens.Image
         const href = safeHref(it.href)
+        const path = workspacePath(it.href)
+        if (path) return <WorkspaceLink key={k} path={path}>{it.text || path}</WorkspaceLink>
         return href ? <a key={k} href={href} target="_blank" rel="noopener noreferrer">{it.text || href}</a> : <span key={k}>{it.text}</span>
       }
       case 'html':

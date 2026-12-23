@@ -3,11 +3,13 @@ import { api, ApiError } from './api'
 import { Chat } from './components/Chat'
 import { Composer, type AttachedFile } from './components/Composer'
 import { Confirm } from './components/Dialog'
+import { FilesPanel } from './components/FilesPanel'
 import { Header } from './components/Header'
 import { Sidebar } from './components/Sidebar'
 import { SettingsDialog } from './components/Settings'
 import { Toasts, type Toast } from './components/Toasts'
 import { useComputer } from './computer'
+import { FilesProvider, useFilesState } from './files'
 import { useModels } from './models'
 import { useColab } from './colab'
 import { useKaggle } from './kaggle'
@@ -65,6 +67,8 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' ? 7000 : 3500)
   }, [])
   const computer = useComputer(computerOpen, notify)
+  const files = useFilesState(notify)
+  const [draft, setDraft] = useState<{ text: string; n: number }>()
   const models = useModels(state.chat.sessionId, state.chat.run !== null)
   const [modelOpen, setModelOpen] = useState(false)
   const kaggle = useKaggle()
@@ -309,6 +313,10 @@ export default function App() {
   }, [narrow, drawer])
 
   const chat = state.chat
+  // The open folder is read again each time a step of the agent ends, because the step may have changed it.
+  const latest = chat.messages[chat.messages.length - 1]
+  const filesStamp = `${chat.sessionId}|${latest?.parts.filter((p) => p.type === 'tool' && p.status !== 'running').length ?? 0}|${chat.run !== null}`
+  const fresh = !chat.loading && !chat.loadError && chat.messages.length === 0
   // The computer starts by itself when a task needs it, so there is nothing to "turn on" here.
   // The banner only speaks when the computer genuinely cannot work (a real error), not while it boots.
   const banner = useMemo(() => {
@@ -364,13 +372,14 @@ export default function App() {
   }, [computer.status, computer.error, computer.privacy])
 
   return (
-    <div className={`app${sidebarOpen && !narrow ? ' with-sidebar' : ''}`} data-testid="app">
+    <FilesProvider value={files}>
+    <div className={`app${sidebarOpen && !narrow ? ' with-sidebar' : ''}${files.view ? ' with-files' : ''}`} data-testid="app">
       <Sidebar open={sidebarOpen} narrow={narrow} onClose={() => setDrawer(false)} sessions={state.sessions} archived={state.archived}
         loaded={state.sessionsLoaded} error={state.sessionsError} currentId={chat.sessionId} query={query} onQuery={setQuery}
         onSelect={(id) => void openSession(id)} onNew={() => goNew()} onRename={onRename} onPin={onPin} onArchive={onArchive}
         onDelete={setDeleting} onLoadArchived={() => void loadArchived()} onRetry={() => void loadSessions(query.trim())}
         onSettings={() => setSettingsOpen(true)} version={version} />
-      <div className="main">
+      <div className={`main${fresh ? ' is-fresh' : ''}`}>
         <Header title={chat.title} sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar} onNew={() => goNew()}
           computer={computer} computerOpen={computerOpen} onToggleComputer={() => setComputerOpen((v) => !v)}
           onCloseComputer={() => setComputerOpen(false)}
@@ -378,15 +387,18 @@ export default function App() {
           onChooseModel={onChooseModel} onCloseModels={() => setModelOpen(false)}
           kaggle={kaggle} colab={colab} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
           onCloseGpu={() => setGpuOpen(false)} />
-        <Chat chat={chat} onRegenerate={() => void regenerate()} onRetryLoad={() => chat.sessionId && void openSession(chat.sessionId, false)} />
+        <Chat chat={chat} onRegenerate={() => void regenerate()} onRetryLoad={() => chat.sessionId && void openSession(chat.sessionId, false)}
+          onSuggest={(text) => setDraft({ text, n: Date.now() })} />
         <Composer busy={chat.run !== null} stopping={chat.run?.stopping ?? false} onSend={send} onStop={() => void stop()}
-          onError={(t) => notify('error', t)} focusKey={chat.sessionId ?? 'new'} banner={banner} />
+          onError={(t) => notify('error', t)} focusKey={chat.sessionId ?? 'new'} banner={banner} draft={draft} />
       </div>
+      {files.view && <FilesPanel refresh={filesStamp} narrow={narrow} />}
       {settingsOpen && <SettingsDialog theme={theme} onTheme={setTheme} onClose={() => setSettingsOpen(false)} onPromptSaved={() => notify('info', 'System prompt saved.')} />}
       {deleting && <Confirm title="Delete this chat?" danger confirmLabel="Delete" busy={deleteBusy}
         message={`“${deleting.title}” and all of its messages will be permanently deleted. This cannot be undone.`}
         onCancel={() => setDeleting(null)} onConfirm={() => void confirmDelete()} />}
       <Toasts toasts={toasts} onDismiss={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
     </div>
+    </FilesProvider>
   )
 }

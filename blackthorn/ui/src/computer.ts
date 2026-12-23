@@ -184,7 +184,7 @@ export function summarize(c: ComputerView): { label: string; tone: Tone; detail:
       return { label: 'Computer on · network blocked', tone: 'warn',
                detail: s.privacy_reason || 'External network access is blocked until privacy is verified; local operations remain available', idle }
     }
-    return { label: 'Computer on · idle', tone: 'warn', detail: 'It pauses by itself after three hours without work', idle }
+    return { label: 'Computer on · idle', tone: 'ok', detail: 'It pauses by itself after three hours without work', idle }
   }
   return { label: LABEL.OFF, tone: 'off', detail: 'Off — a new task starts it again', idle }
 }

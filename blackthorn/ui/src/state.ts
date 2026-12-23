@@ -98,7 +98,7 @@ export function applyToMessage(msg: Message, ev: ServerEvent): Message {
     case 'tool.end': {
       const parts: Part[] = msg.parts.map((p) =>
         p.type === 'tool' && p.id === ev.id
-          ? { ...p, status: ev.status, summary: ev.summary, duration_ms: ev.duration_ms, error: ev.error ?? undefined, output: ev.output ?? undefined, sources: ev.sources ?? undefined, answer: ev.answer ?? undefined, exit_code: ev.exit_code ?? undefined }
+          ? { ...p, status: ev.status, summary: ev.summary, duration_ms: ev.duration_ms, error: ev.error ?? undefined, output: ev.output ?? undefined, sources: ev.sources ?? undefined, answer: ev.answer ?? undefined, files: ev.files ?? undefined, exit_code: ev.exit_code ?? undefined }
           : p,
       )
       return { ...msg, parts }
@@ -122,7 +122,7 @@ export function applyToMessage(msg: Message, ev: ServerEvent): Message {
       const answers = texts.filter((p) => p.role !== 'update')
       const content = (answers.length ? answers : texts).map((p) => p.text).join('\n\n')
       return { ...msg, parts, content, status: ev.status, thinkingSince: null, id: ev.message_id || msg.id,
-        meta: { ...(msg.meta ?? {}), duration_ms: ev.duration_ms, first_token_ms: ev.first_token_ms, steps: ev.steps, tool_calls: ev.tool_calls, usage: ev.usage, error: msg.error } }
+        meta: { ...(msg.meta ?? {}), ...(ev.model ? { model: ev.model } : {}), duration_ms: ev.duration_ms, first_token_ms: ev.first_token_ms, steps: ev.steps, tool_calls: ev.tool_calls, usage: ev.usage, error: msg.error } }
     }
     default:
       return msg

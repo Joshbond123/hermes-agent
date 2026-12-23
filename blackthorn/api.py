@@ -956,6 +956,73 @@ async def computer_status(request: Request, refresh: bool = False):
     return out
 
 
+async def _files(request: Request, start: bool = False):
+    """The workspace, when the computer is on. A paused one is started only when that was asked for."""
+    from .workspace_files import WorkspaceFiles
+    power = _power(request)
+    if not start and str((await power.status()).get("state") or "OFF") == "OFF":
+        raise _err(409, "computer_off", "The computer is paused. Start it to open its files.")
+    return WorkspaceFiles(power)
+
+
+def _files_err(exc: Exception) -> HTTPException:
+    from .workspace_files import FileError
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, FileError):
+        return _err(exc.status, exc.code, exc.message)
+    return _computer_err(exc, "files_unavailable")
+
+
+@router.get("/api/computer/files")
+async def computer_files(request: Request, path: str = "", hidden: bool = False, start: bool = False):
+    """One folder of the workspace."""
+    try:
+        return await (await _files(request, start)).list(path, hidden)
+    except Exception as exc:  # noqa: BLE001
+        raise _files_err(exc) from exc
+
+
+@router.get("/api/computer/files/stat")
+async def computer_file_stat(request: Request, path: str, start: bool = False):
+    """Is this file still there? Asked before a download, so a failure is a message and not a page of JSON."""
+    from .workspace_files import public, why
+    try:
+        (item,) = await (await _files(request, start)).stat([path])
+        if item["error"]:
+            raise why(item["error"])
+        return public(item)
+    except Exception as exc:  # noqa: BLE001
+        raise _files_err(exc) from exc
+
+
+@router.get("/api/computer/files/preview")
+async def computer_file_preview(request: Request, path: str, start: bool = False):
+    """What a file is, and its first 256 KB when it is text."""
+    try:
+        return await (await _files(request, start)).preview(path)
+    except Exception as exc:  # noqa: BLE001
+        raise _files_err(exc) from exc
+
+
+@router.get("/api/computer/files/download")
+async def computer_file_download(request: Request, path: str, inline: bool = False):
+    """A file as it is, or a folder as a zip archive, streamed from the computer."""
+    from .workspace_files import content_type, disposition
+    try:
+        name, size, chunks = await (await _files(request)).open(path)
+    except Exception as exc:  # noqa: BLE001
+        raise _files_err(exc) from exc
+    kind = content_type(name, True) if inline else ""
+    headers = {"Content-Disposition": disposition(name, bool(kind)), "X-Accel-Buffering": "no"}
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    if kind == "image/svg+xml":
+        # An SVG opened by itself is a document that can carry scripts.
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+    return StreamingResponse(chunks, media_type=kind or content_type(name, False), headers=headers)
+
+
 @router.post("/api/computer/start")
 async def computer_start(request: Request):
     power = _power(request)

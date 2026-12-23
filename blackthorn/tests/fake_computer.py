@@ -162,6 +162,7 @@ class FakeOpenHandsComputer:
 
     async def privacy_status(self) -> Dict[str, Any]:
         return {"configured": True, "applied": self._state == "ON", "mode": "vpn+tor",
+                "verified": self._state == "ON", "ready": self._state == "ON",
                 "kill_switch": True, "wireproxy": "up", "tor": "up", "privoxy": "up",
                 "exit_ip": "198.51.100.7", "tor_exit_ip": "203.0.113.9", "dns": "127.0.0.1:5353",
                 "endpoint": "198.51.100.1:51820"}

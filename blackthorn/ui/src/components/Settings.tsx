@@ -171,7 +171,7 @@ function GroqKeys() {
           </li>
         ))}
       </ul>
-      {phase === 'ready' && info && info.keys.length === 0 && <li className="muted small" data-testid="groq-key-empty">No GroqCloud keys yet.</li>}
+      {phase === 'ready' && info && info.keys.length === 0 && <p className="muted small" data-testid="groq-key-empty">No GroqCloud keys yet.</p>}
       <form className="key-add" onSubmit={(e) => { e.preventDefault(); void add() }}>
         <label className="field">GroqCloud API key
           <input type="password" autoComplete="off" spellCheck={false} value={value} data-testid="groq-key-input"

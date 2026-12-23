@@ -2,6 +2,12 @@ export type Status = 'streaming' | 'stop' | 'length' | 'cancelled' | 'error' | '
 
 export interface TextPart { type: 'text'; text: string; role?: 'answer' | 'update' }
 export interface Source { title: string; url: string; domain: string; snippet?: string }
+/** A file or folder of the computer's workspace that the agent handed to the user. */
+export interface SharedFile { path: string; name: string; size: number; dir: boolean; mtime: number }
+export interface FileEntry { path: string; name: string; dir: boolean; size: number; mtime: number; hidden: boolean; locked: boolean; items?: number }
+export interface FileListing { path: string; name: string; entries: FileEntry[]; total: number; truncated: boolean }
+export interface FilePreview extends SharedFile { kind: 'text' | 'image' | 'pdf' | 'binary'; text: string | null; truncated: boolean }
+
 export interface ToolPart {
   type: 'tool'
   id: string
@@ -17,6 +23,7 @@ export interface ToolPart {
   sources?: Source[]
   /** short human summary of what a web search found (not just URLs) */
   answer?: string
+  files?: SharedFile[]
   error?: string
   exit_code?: number
   /** epoch ms when the run started this tool (live elapsed display) */
@@ -193,13 +200,13 @@ export type ServerEvent =
   | (Base & { type: 'text.delta'; text: string })
   | (Base & { type: 'tool.start'; id: string; name: string; summary: string; step?: number })
   | (Base & { type: 'tool.progress'; id: string; name: string; elapsed_s: number; step?: number })
-  | (Base & { type: 'tool.end'; id: string; name: string; status: 'ok' | 'error'; summary: string; duration_ms: number; error?: string | null; output?: string | null; sources?: Source[] | null; answer?: string | null; exit_code?: number | null; truncated?: boolean })
+  | (Base & { type: 'tool.end'; id: string; name: string; status: 'ok' | 'error'; summary: string; duration_ms: number; error?: string | null; output?: string | null; sources?: Source[] | null; answer?: string | null; files?: SharedFile[] | null; exit_code?: number | null; truncated?: boolean })
   | (Base & { type: 'notice'; level: 'info' | 'warn' | 'error'; text: string })
   | (Base & { type: 'internal.compaction'; stage: string; count?: number })
   | (Base & { type: 'internal.context'; window: number; budget: number })
   | (Base & { type: 'text.role'; role: 'answer' | 'update' })
   | (Base & ({ type: 'error' } & RunError))
-  | (Base & { type: 'run.end'; status: Status; finish_reason?: string | null; duration_ms: number; first_token_ms?: number | null; message_id: string; session_id: string; steps: number; tool_calls: number; usage?: { prompt: number; completion: number }; saved?: boolean })
+  | (Base & { type: 'run.end'; status: Status; model?: string; finish_reason?: string | null; duration_ms: number; first_token_ms?: number | null; message_id: string; session_id: string; steps: number; tool_calls: number; usage?: { prompt: number; completion: number }; saved?: boolean })
 
 /** One Inferway API key as the server shows it: a public id and a masked label, never the key. */
 export type InferwayKey = { id: string; label: string; source: 'settings' | 'environment' }

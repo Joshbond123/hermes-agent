@@ -1,5 +1,6 @@
 import { idleText, summarize, type ComputerView } from '../computer'
 import type { PrivacyStatus } from '../types'
+import { MonitorIcon } from './Icons'
 import { Popover } from './Menu'
 
 const STATE_TEXT: Record<string, string> = {
@@ -21,6 +22,7 @@ export function ComputerButton({ computer, open, onToggle }: { computer: Compute
       title={sum.detail}
       data-testid="computer-button"
     >
+      <MonitorIcon className="cs-icon" />
       <span className="cs-dot" aria-hidden />
       <span className="cs-label">{sum.label}</span>
       {sum.idle && <span className="cs-hours" data-testid="computer-idle">{sum.idle}</span>}

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { ColabAccount, ColabView } from '../colab'
 import type { KaggleView } from '../kaggle'
+import { ChipIcon } from './Icons'
 import { Popover } from './Menu'
 
 /** Header chip for the self-hosted model: green only when the endpoint actually answered. */
@@ -23,6 +24,7 @@ export function KaggleButton({ kaggle, open, onToggle }: { kaggle: KaggleView; o
       title={health?.error || power?.stop_reason || kaggle.status?.url || 'The Kaggle GPU that serves Qwen'}
       data-testid="gpu-button"
     >
+      <ChipIcon className="cs-icon" />
       <span className="cs-dot" aria-hidden />
       <span className="cs-label">{label}</span>
       {health?.ok && health.latency_ms ? <span className="cs-hours">{health.latency_ms} ms</span> : null}

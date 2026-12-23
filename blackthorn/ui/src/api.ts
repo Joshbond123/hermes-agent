@@ -1,5 +1,5 @@
 import type { ModelCatalogue } from './models'
-import type { ComputerStatus, ComputerUsage, Message, PrivacyStatus, Session, VersionInfo } from './types'
+import type { ComputerStatus, ComputerUsage, FileListing, FilePreview, Message, PrivacyStatus, Session, SharedFile, VersionInfo } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -75,6 +75,14 @@ export const api = {
     verify: () => request<PrivacyStatus & { ok?: boolean }>('/api/computer/privacy/verify', { method: 'POST', timeoutMs: 420000 }),
     setMode: (mode: 'vpn' | 'vpn+tor') =>
       request<PrivacyStatus>('/api/computer/privacy/mode', { method: 'POST', ...json({ mode }), timeoutMs: 420000 }),
+  },
+  files: {
+    list: (path: string, opts: { hidden?: boolean; start?: boolean } = {}) =>
+      request<FileListing>(`/api/computer/files?path=${encodeURIComponent(path)}${opts.hidden ? '&hidden=1' : ''}${opts.start ? '&start=1' : ''}`, { timeoutMs: opts.start ? 300000 : 60000 }),
+    stat: (path: string, start = false) =>
+      request<SharedFile>(`/api/computer/files/stat?path=${encodeURIComponent(path)}${start ? '&start=1' : ''}`, { timeoutMs: start ? 300000 : 60000 }),
+    preview: (path: string) => request<FilePreview>(`/api/computer/files/preview?path=${encodeURIComponent(path)}`, { timeoutMs: 60000 }),
+    url: (path: string, inline = false) => `/api/computer/files/download?path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`,
   },
   models: {
     list: (sessionId?: string | null) =>

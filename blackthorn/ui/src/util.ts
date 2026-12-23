@@ -58,9 +58,33 @@ export function formatElapsed(totalSeconds: number): string {
 }
 
 export function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`
   if (n < 1024 ** 2) return `${(n / 1024).toFixed(0)} KB`
   if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(0)} MB`
   return `${(n / 1024 ** 3).toFixed(2)} GB`
+}
+
+export function timeAgo(epochSeconds: number, now = Date.now()): string {
+  const s = Math.max(0, now / 1000 - epochSeconds)
+  if (s < 60) return 'just now'
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`
+  const d = new Date(epochSeconds * 1000)
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: 'numeric' }) })
+}
+
+/** The workspace path a link in an answer points to, or null. Models write `sandbox:/workspace/…` or the bare path. */
+export function workspacePath(href: string | null | undefined): string | null {
+  const m = /^(?:sandbox:|file:\/\/)?\/workspace\/(.+)$/.exec((href ?? '').trim())
+  if (!m) return null
+  try { return decodeURIComponent(m[1]) } catch { return m[1] }
+}
+
+/** What a file is, in the two or three words a person would use. */
+export function fileKind(name: string, dir = false): string {
+  if (dir) return 'Folder'
+  const ext = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toUpperCase()
+  return ext ?? 'File'
 }
 
 export function groupLabel(updatedAt: number | undefined, now = Date.now()): string {

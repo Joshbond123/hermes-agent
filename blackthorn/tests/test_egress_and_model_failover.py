@@ -108,6 +108,29 @@ async def test_a_withdrawn_model_is_its_own_code(monkeypatch):
     assert error is not None and error.code == "model_unavailable", error
 
 
+NVIDIA_GONE = "Function '8c5526a6-0000-0000-0000-000000000000': Not found for account 'an-account'"
+
+
+async def test_nvidias_wording_for_a_withdrawn_model_is_recognised(monkeypatch):
+    def handler(request):
+        return httpx.Response(404, json={"status": 404, "title": "Not Found", "detail": NVIDIA_GONE})
+
+    _, error, _ = await _drain(_route(), handler, monkeypatch)
+    assert error is not None and error.code == "model_unavailable" and not error.retryable, error
+
+
+async def test_a_model_nvidia_withdrew_moves_the_run_to_the_next_model_at_once(stack):
+    from .fakes import finish, say
+
+    stack.backend.queue({"http_error": 404, "message": NVIDIA_GONE},
+                        [*say("Answered on the fallback model."), finish("stop")])
+    out = await stack.stream({"message": "say something"})
+    assert out.end["status"] == "stop", (out.end, out.of("error"))
+    assert not out.of("internal.checkpoint"), "a withdrawn model is not a dropped connection"
+    assert out.end["model"] and out.end["model"] != out.of("run.start")[0]["model"], "the label names the model that answered"
+    assert "Answered on the fallback model" in out.text
+
+
 def test_a_provider_http_answer_is_not_resumed_at_run_level():
     """The pause ladder is for dropped connections, never for a provider's own status code."""
     from blackthorn.agent import AgentRun

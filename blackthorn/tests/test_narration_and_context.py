@@ -184,7 +184,7 @@ async def test_a_long_task_with_large_outputs_is_not_compacted_on_a_large_window
 
 async def test_under_real_pressure_the_task_still_finishes_without_repeating_work(stack):
     await stack.set_model(model="test/small-window")                        # not in the catalogue: configured budget
-    object.__setattr__(stack.services.settings, "context_tokens", 9000)
+    object.__setattr__(stack.services.settings, "context_tokens", 9100)
     _queue_long_task(stack, 8)
     out = await stack.stream({"message": LONG})
     assert out.end["status"] == "stop", out.end

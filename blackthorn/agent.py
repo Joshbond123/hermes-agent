@@ -324,7 +324,7 @@ class AgentRun:
             r"(malware|analyzer).{0,120}(submit|upload|report|lookup)", context, re.I))
         if specific_remote:
             allowed = {"malware_analyzer_submit", "malware_analyzer_report", "sample_triage",
-                       "list_files", "read_file", "write_file", "web_search", "todo_list",
+                       "list_files", "read_file", "write_file", "share_file", "web_search", "todo_list",
                        "skill_search", "skill_load", "skill_read", "tool_search", "cyber_run",
                        "cyber_preflight", "lab_open", "lab_status", "lab_detonate", "lab_exec",
                        "lab_os", "lab_close", "lab_file"}
@@ -347,7 +347,7 @@ class AgentRun:
             # a tool: when the words "skill"/"catalog"/"malware" were absent it never saw the
             # discovery tools at all. Disclosure stays on-demand (search -> load -> run), so
             # the schemas are small while the capability itself is always reachable.
-            core = {"run_command", "list_files", "read_file", "write_file", "job_status",
+            core = {"run_command", "list_files", "read_file", "write_file", "share_file", "job_status",
                     "web_search", "todo_list", "skill_search", "skill_load", "skill_read",
                     "tool_search", "cyber_run", "cyber_preflight", "sample_triage",
                     "lab_open", "lab_status", "lab_detonate", "lab_exec", "lab_os", "lab_close",
@@ -1067,7 +1067,7 @@ class AgentRun:
                 self.run.emit("notice", level="error", text="This response could not be saved to history: " + str(exc)[:160])
             self.timings_ms["final_save"] += int((time.monotonic() - final_started) * 1000)
             self._activity("run_finished")
-            self.run.emit("run.end", status=status, finish_reason=self.finish_reason, duration_ms=self._elapsed_ms(),
+            self.run.emit("run.end", status=status, model=self.model, finish_reason=self.finish_reason, duration_ms=self._elapsed_ms(),
                           first_token_ms=self.first_token_ms, message_id=self.run.assistant_uid, session_id=self.run.session_id,
                           steps=self.steps, tool_calls=self.tool_calls_total, usage=dict(self.usage), saved=saved,
                           timings_ms=dict(self.timings_ms))
@@ -1088,7 +1088,8 @@ class AgentRun:
         if step <= 1 and len(text) < 48:
             keys = ("run", "file", "search", "code", "install", "browse", "skill", "computer",
                     "write", "read", "exec", "git", "http", "scan", "tool", "ls", "mkdir", "pip", "npm",
-                    "remember", "previous", "history", "earlier", "task", "continue", "recall")
+                    "remember", "previous", "history", "earlier", "task", "continue", "recall",
+                    "folder", "workspace", "download", "send", "report", "csv", "pdf", "chart")
             if not any(k in text for k in keys):
                 return None
         return self._active_schemas
@@ -1950,13 +1951,15 @@ class AgentRun:
                     part["output"] = ui_out
                 if result.data.get("sources"):
                     part["sources"] = result.data["sources"][:6]
+                if result.data.get("files"):
+                    part["files"] = result.data["files"]
                 if result.data.get("answer"):
                     part["answer"] = str(result.data["answer"])[:500]
                 if result.data.get("exit_code") is not None:
                     part["exit_code"] = result.data["exit_code"]
                 self.run.emit("tool.end", id=call_id, name=name, status=part["status"], summary=part["summary"],
                               duration_ms=duration, error=part.get("error"), output=ui_out or None,
-                              sources=part.get("sources"), answer=part.get("answer"),
+                              sources=part.get("sources"), answer=part.get("answer"), files=part.get("files"),
                               exit_code=part.get("exit_code"), truncated=result.truncated)
                 contents[call_id] = result.content
                 self._maybe_flush()

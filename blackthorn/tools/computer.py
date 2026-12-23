@@ -262,6 +262,32 @@ async def write_file(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                       summary=f"{data.get('bytes', len(content.encode()))} bytes written", data={"bytes": data.get("bytes")})
 
 
+async def share_file(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Put workspace files in front of the user: each becomes a card in the chat with a download button."""
+    from ..workspace_files import FileError, MAX_SHARED, WorkspaceFiles, public, why
+    paths = [str(p).strip() for p in args["paths"] if str(p).strip()][:MAX_SHARED]
+    if not paths:
+        return ToolResult.failure("paths is empty", hint="Pass the workspace path of each finished file.")
+    try:
+        found = await WorkspaceFiles(ctx.computer).stat(paths)
+    except FileError as exc:
+        return ToolResult.failure(exc.message, hint="Save the file under /workspace and share that path.",
+                                  data={"kind": exc.code})
+    good = [public(f) for f in found if not f["error"]]
+    bad = [f"{f['path']}: {why(f['error']).message}" for f in found if f["error"]]
+    empty = [f["name"] for f in good if not f["dir"] and not f["size"]]
+    if not good:
+        return ToolResult.failure("; ".join(bad), hint="Check the path with list_files, then share the file that exists.",
+                                  data={"kind": "file_missing"})
+    names = ", ".join(f["name"] for f in good)
+    lines = [f"Shared with the user as a download: {names}. They can open it from the chat; do not repeat its contents."]
+    if empty:
+        lines.append(f"Warning: {', '.join(empty)} is empty (0 bytes). Fix it and share it again.")
+    if bad:
+        lines.append("Not shared: " + "; ".join(bad))
+    return ToolResult(ok=True, content="\n".join(lines), summary=names, data={"files": good})
+
+
 async def fetch_url(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     url = args["url"].strip()
     if not re.match(r"^https?://", url, re.I):
@@ -302,6 +328,8 @@ SCHEMAS = {
     "write_file": {"type": "object", "properties": {
         "path": {"type": "string", "minLength": 1, "maxLength": 300},
         "content": {"type": "string", "maxLength": 120000}}, "required": ["path", "content"]},
+    "share_file": {"type": "object", "properties": {
+        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10}}, "required": ["paths"]},
     "fetch_url": {"type": "object", "properties": {
         "url": {"type": "string", "minLength": 8, "maxLength": 2000}, "offset": {"type": "integer", "minimum": 0, "default": 0},
         "max_chars": {"type": "integer", "minimum": 200, "maximum": 6000}}, "required": ["url"]},
@@ -321,6 +349,8 @@ def specs() -> list[ToolSpec]:
                  timeout=45.0, describe=lambda a: str(a.get("path") or "")),
         ToolSpec("write_file", "Write a remote text file.", SCHEMAS["write_file"], write_file,
                  timeout=60.0, kind="write", describe=lambda a: f"{a.get('path', '')} ({len(str(a.get('content') or ''))} characters)"),
+        ToolSpec("share_file", "Give the user finished files or folders from /workspace as downloads in the chat.",
+                 SCHEMAS["share_file"], share_file, timeout=60.0, describe=lambda a: ", ".join(str(p) for p in a.get("paths") or [])),
         ToolSpec("fetch_url", "Open a web page as text (offset to page).", SCHEMAS["fetch_url"], fetch_url,
                  timeout=75.0, kind="net", describe=lambda a: str(a.get("url") or "")),
         ToolSpec("computer_info", "Remote computer platform and workspace.", SCHEMAS["computer_info"], computer_info,
