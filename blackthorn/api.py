@@ -26,7 +26,7 @@ from .route import (GROQ_KEYS_SETTING, GROQ_MODEL, GROQ_MODEL_ID, GROQ_REASONING
                     set_groq_reasoning_effort, set_stored_provider_keys)
 from .runs import Run, RunManager
 from .store import ChatStore, NotFound
-from .tools import TaskBoard, ToolError, ToolRegistry
+from .tools import TaskBoard, ToolError, ToolRegistry, redact
 
 log = logging.getLogger("blackthorn.api")
 router = APIRouter()
@@ -523,6 +523,34 @@ async def cancel_run(run_id: str, request: Request):
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             pass
     return {"ok": True, "cancelled": cancelled, "status": run.status, "done": run.done}
+
+
+# --------------------------------------------------------------------------- faults on the user's own screen
+class ClientErrorBody(BaseModel):
+    where: str = Field(default="", max_length=80)
+    message: str = Field(default="", max_length=500)
+    stack: str = Field(default="", max_length=3000)
+
+
+_CLIENT_ERRORS: List[float] = []      # when the last reports were written, so a loop cannot fill the log
+
+
+@router.post("/api/client-error")
+async def client_error(request: Request, body: ClientErrorBody):
+    """One log line for an error in the page. A fault that only one browser or one chat meets leaves no
+    other trace on the server, and the person who sees it cannot copy a stack trace from a phone."""
+    now = time.monotonic()
+    _CLIENT_ERRORS[:] = [t for t in _CLIENT_ERRORS if now - t < 60.0]
+    if len(_CLIENT_ERRORS) >= 20:
+        return {"ok": True, "logged": False}
+    _CLIENT_ERRORS.append(now)
+
+    def line(text: str, limit: int) -> str:
+        return " | ".join(str(redact(text)).split("\n"))[:limit].replace("\r", " ")
+
+    log.warning("page error in %s: %s; browser=%s; at=%s", line(body.where, 80), line(body.message, 500),
+                line(request.headers.get("user-agent", ""), 200), line(body.stack, 2400))
+    return {"ok": True, "logged": True}
 
 
 # --------------------------------------------------------------------------- system prompt

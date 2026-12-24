@@ -1,5 +1,6 @@
 /** Server-sent-event plumbing: a pure incremental parser, a reader, and a run driver that resumes dropped streams. */
 import { ApiError, request } from './api'
+import { event } from './clean'
 import type { ServerEvent } from './types'
 
 /** Split a text buffer into complete SSE events; returns the unconsumed tail. Pure and chunk-boundary safe. */
@@ -15,7 +16,8 @@ export function parseSse(buffer: string): { events: ServerEvent[]; rest: string 
     }
     if (!data.length) continue // comment / retry / heartbeat
     try {
-      events.push(JSON.parse(data.join('\n')) as ServerEvent)
+      const ev = event(JSON.parse(data.join('\n')))
+      if (ev) events.push(ev)
     } catch {
       /* ignore a malformed block rather than killing the stream */
     }

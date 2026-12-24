@@ -98,3 +98,12 @@ export function groupLabel(updatedAt: number | undefined, now = Date.now()): str
 }
 
 export const uid = (prefix: string) => `${prefix}${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`
+
+/** A saved preference, or null. Storage throws when the browser blocks it for this site, and is null in some in-app browsers. */
+export function stored(key: string): string | null {
+  try { return window.localStorage.getItem(key) } catch { return null }
+}
+/** Save a preference (null removes it). A preference that cannot be saved lasts until the page closes. */
+export function store(key: string, value: string | null): void {
+  try { if (value === null) window.localStorage.removeItem(key); else window.localStorage.setItem(key, value) } catch { /* storage is blocked or full */ }
+}

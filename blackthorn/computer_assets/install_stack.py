@@ -139,7 +139,7 @@ def camoufox(reg: dict) -> None:
             return
     steps = []
     steps.append(run(f"python3 -m venv {VENV}", 300))
-    steps.append(run(f"{VENV}/bin/pip install -q --upgrade pip && {VENV}/bin/pip install -q 'camoufox[geoip]' playwright httpx", 1200))
+    steps.append(run(f"{VENV}/bin/pip install -q --upgrade pip && {VENV}/bin/pip install -q 'camoufox[geoip]==0.5.9' playwright httpx", 1200))
     steps.append(run(f"{VENV}/bin/python -m camoufox fetch", 1500))
     ok = all(s["rc"] == 0 for s in steps)
     probe = run(f"{VENV}/bin/python -c \"import camoufox; print('camoufox', getattr(camoufox,'__version__','ok'))\"", 60)

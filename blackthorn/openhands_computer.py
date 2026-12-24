@@ -59,6 +59,10 @@ IDLE_STOP_S = int(float(os.environ.get("BLACKTHORN_IDLE_STOP_SECONDS") or 3 * 60
 MAX_UPLOAD_CHUNK = 32_000
 # A liveness answer this fresh is not asked for again before the next command.
 PRIVACY_PROBE_REUSE_S = float(os.environ.get("BLACKTHORN_PRIVACY_PROBE_REUSE_SECONDS") or 15)
+# A command that arrives while the privacy gate is closed waits this long for it to open again, and a
+# repair that did not work is not tried again before every command.
+PRIVACY_REOPEN_WAIT_S = float(os.environ.get("BLACKTHORN_PRIVACY_REOPEN_WAIT_SECONDS") or 45)
+PRIVACY_REOPEN_EVERY_S = 60.0
 # Only /workspace survives a pause/resume, so packages the agent installs must land there.
 # PIP_USER + PYTHONUSERBASE puts them in /workspace/.local, which Python adds to sys.path itself.
 PERSIST_PREFIX = ("export PIP_USER=1 PYTHONUSERBASE=/workspace/.local "
@@ -822,6 +826,38 @@ class OpenHandsComputer:
                 log.warning("privacy quarantine failed: %s", type(exc).__name__)
         return self._privacy_ready
 
+    _reopen_task: Optional[asyncio.Task] = None
+    _reopen_started_at = 0.0
+    _reopen_ended_at = 0.0
+
+    async def _reopen_gate(self, wait: float = PRIVACY_REOPEN_WAIT_S) -> bool:
+        """Repair a closed gate because a command is waiting, and give the repair its first ``wait`` seconds.
+
+        Only network tools used to do this. A shell command ran in a namespace without a network, so
+        every name failed to resolve, and nothing repaired the gate until somebody looked at the
+        computer panel: one failed probe could leave an agent offline for the rest of its task. The
+        repair is shared by every waiting command and goes on after the wait is over; a command that
+        arrives later than that does not wait, so local work goes on during a long repair.
+        """
+        task = self._reopen_task
+        if task is None or task.done():
+            if time.time() - self._reopen_ended_at < PRIVACY_REOPEN_EVERY_S:
+                return self._privacy_ready
+            self._reopen_started_at = time.time()
+            log.info("a command found the privacy gate closed (%s); re-verifying", self._privacy_reason)
+
+            async def _repair() -> None:
+                try:
+                    await self._ensure_privacy_gate()
+                finally:
+                    self._reopen_ended_at = time.time()
+
+            task = self._reopen_task = asyncio.create_task(_repair())
+            # Nobody may be waiting any more when it ends; an unread failure is only noise in the log.
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await asyncio.wait({task}, timeout=max(0.0, self._reopen_started_at + wait - time.time()))
+        return self._privacy_ready
+
     async def ensure_running(self, *, timeout: float = START_TIMEOUT_S) -> Dict[str, Any]:
         """Attach to the sandbox and make its local filesystem/shell available.
 
@@ -924,7 +960,7 @@ class OpenHandsComputer:
             # One warm-up at a time: a second daemon on the same cache directory was how a
             # download collided with itself ("Directory not empty") and left the machine wedged.
             cmd = ("if pgrep -f 'browse[.]py --warm' >/dev/null; then echo already_running; else "
-                   "nohup bash -c 'env -u LD_PRELOAD timeout 900 python3 "
+                   f"nohup bash -c '{PERSIST_PREFIX}env -u LD_PRELOAD timeout 900 python3 "
                    "/workspace/.blackthorn/bin/browse.py --warm > /tmp/bt_warm.out 2>&1' "
                    ">/dev/null 2>&1 & echo started; fi")
             await self._shell.exec(cmd, timeout=30)
@@ -1141,7 +1177,14 @@ class OpenHandsComputer:
                     log.warning("privacy probe closed external access: %s", self._privacy_reason)
                 else:
                     self._privacy_checked_at = time.time()
-            if path in EXTERNAL_PATHS and not self._privacy_ready:
+            # ``network`` marks a command that is pointless, or harmful, without one: a browser started
+            # in an empty namespace stays there for as long as it lives, and every page it is asked for
+            # fails as an unknown host long after the computer's own network is back.
+            needs_network = path in EXTERNAL_PATHS or bool(payload.get("network"))
+            if (path == "/computer/exec" and not needs_network and not self._privacy_ready
+                    and self._privacy_required and self._shell is not None and self._state == "ON"):
+                await self._reopen_gate()
+            if needs_network and not self._privacy_ready:
                 # One recovery attempt, then refuse only this external operation. The computer
                 # itself stays attached for local files and commands.
                 if self._shell is not None:
@@ -1572,8 +1615,10 @@ class OpenHandsComputer:
         except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
             live = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:120]}"}
         if not live.get("ok"):
-            self._privacy_ready = False
+            was_open, self._privacy_ready = self._privacy_ready, False
             self._privacy_reason = str(live.get("detail") or "privacy probe failed").strip().splitlines()[0][:300]
+            if was_open:
+                log.warning("privacy probe closed external access: %s", self._privacy_reason)
             self._privacy_checked_at = time.time()
             self._state = "ON" if self._shell is not None else "BLOCKED"
             self._error = self._privacy_reason

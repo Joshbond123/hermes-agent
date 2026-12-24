@@ -33,9 +33,11 @@ solved a challenge it did not solve.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import socket
 import sys
@@ -456,9 +458,52 @@ SOCKS_BOOTSTRAP_WAIT_S = 15.0
 BROWSER_ENV_DROP = ("LD_PRELOAD", "LD_AUDIT")
 BROWSER_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                      "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+# On a machine with the privacy layer these exist from the first apply on. There, "no proxy answers" means
+# the layer is starting or being repaired: the browser waits for it and never goes out without it.
+LAYER_FILES = ("/workspace/privacy/proxy.env", "/workspace/privacy/status.json")
+LAYER_WAIT_S = 45.0
+# Where the agent's own installs live; only /workspace survives a restart of the computer.
+PERSISTENT_PYTHON = "/workspace/.local"
+# The version the agent is known to work with. From 0.5.10 on the name only wraps a renamed package that
+# keeps its browser somewhere else: an unpinned install fetched 2.5 GB and then reported a failed download.
+CAMOUFOX_PACKAGE = "camoufox==0.5.9"
+CAMOUFOX_RENAMED_FROM = (0, 5, 10)
 DNS_MARKERS = ("unknown_host", "unknown host", "err_name_not_resolved", "name not resolved",
                "name or service not known", "nodename nor servname",
                "ns_error_unknown_proxy_host", "ns_error_proxy_connection_refused")
+
+
+class PrivacyLayerDown(RuntimeError):
+    """The privacy layer belongs on this machine and none of its proxies carries a request."""
+
+
+class NoSuchHost(RuntimeError):
+    """The name does not exist, which is an answer about the address, not a network failure."""
+
+
+def _layer_expected() -> bool:
+    return any(os.path.exists(path) for path in LAYER_FILES)
+
+
+def _name_is_unknown(host: str) -> bool:
+    """Does the machine's resolver say, twice, that there is no such name?
+
+    A proxy that cannot find a host just closes the connection, so the browser reports a network
+    reset for a mistyped address. The resolver knows the difference; anything short of a clear "no
+    such name" (a timeout, a server failure) is not taken as one.
+    """
+    if not _layer_expected() or not host or host.endswith(".onion") or re.fullmatch(r"[0-9.]+|.*:.*", host):
+        return False
+    for _ in range(2):
+        try:
+            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            return False
+        except socket.gaierror as exc:
+            if exc.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)):
+                return False
+        except (OSError, UnicodeError):
+            return False
+    return True
 
 
 def _download_proxy() -> str:
@@ -576,16 +621,23 @@ def _browse_proxy(notes: list | None = None, prefer: str | None = None) -> dict:
                 notes.append("the Tor SOCKS port is open but cannot resolve a test host")
         if picked:
             return picked
-    if not (http_ports or socks_ready):
+    expected = _layer_expected()
+    if not (http_ports or socks_ready or expected):
         return {}                     # no privacy layer here: nothing to wait for
-    # Something listens but nothing answered yet: give the privacy layer its bootstrap window.
-    deadline = time.monotonic() + SOCKS_BOOTSTRAP_WAIT_S
+    # Nothing answered yet: give the privacy layer its bootstrap window.
+    deadline = time.monotonic() + (LAYER_WAIT_S if expected else SOCKS_BOOTSTRAP_WAIT_S)
     while time.monotonic() < deadline:
         time.sleep(2.0)
+        http_ports = [port for port in HTTP_PROXY_PORTS if _port_open(port)]
+        socks_ready = _port_open(SOCKS_PORT)
         for family in order:
             picked = http_choice(False) if family == "http" else socks_choice()
             if picked:
                 return picked
+    if expected:
+        raise PrivacyLayerDown("the privacy layer is starting or being repaired and none of its proxies "
+                               f"carries a request after {LAYER_WAIT_S:.0f}s; nothing was sent without it. "
+                               "Try again in a minute. " + _layer_report())
     if notes is not None:
         notes.append("no local proxy could open a test connection; the browser is going out directly")
     return {}
@@ -661,8 +713,12 @@ def _direct_fallback_allowed() -> bool:
 
     Going out directly exposes the computer's own address, so the step is always recorded in
     the notes and the result says which exit produced the page; ``BROWSE_NO_DIRECT_FALLBACK=1``
-    turns it off for anyone who would rather have a failure than a leak.
+    turns it off for anyone who would rather have a failure than a leak. On a machine that has the
+    privacy layer it is never taken: the kernel drops such a connection, so the step only replaced
+    the site's own answer with an "unknown host" that was not true.
     """
+    if _layer_expected():
+        return False
     return (os.environ.get(DIRECT_FALLBACK_ENV) or "").strip().lower() not in ("1", "true", "yes", "on")
 
 
@@ -728,7 +784,7 @@ def _run(cmd: list, timeout: int, env: dict | None = None):
                           env={**os.environ, **(env or {})})
 
 
-BROWSER_FAILED_MARKER = "/workspace/.blackthorn/browser_failed.json"
+BROWSER_FAILED_MARKER = os.environ.get("BLACKTHORN_BROWSER_FAILED") or "/workspace/.blackthorn/browser_failed.json"
 BROWSER_MIN_FREE_GB = float(os.environ.get("BLACKTHORN_BROWSER_MIN_FREE_GB") or 1.5)
 BROWSER_RETRY_AFTER_S = int(os.environ.get("BLACKTHORN_BROWSER_RETRY_AFTER_S") or 1800)
 
@@ -825,6 +881,34 @@ def _discard_partial(cache_root: str) -> None:
             continue
 
 
+def _use_persistent_python() -> None:
+    """Look for packages, and install them, where the agent's own installs live.
+
+    The warm-up starts without the agent's environment. It found no browser package, installed a
+    second copy in the home directory, which a restart of the computer wipes, and did so every time.
+    """
+    if os.environ.get("PYTHONUSERBASE") or not os.path.isdir(os.path.dirname(PERSISTENT_PYTHON)):
+        return
+    os.environ["PYTHONUSERBASE"] = PERSISTENT_PYTHON
+    os.environ.setdefault("PIP_USER", "1")
+    _see_new_packages()
+
+
+def _see_new_packages() -> None:
+    """Make packages installed after this process started importable.
+
+    Python adds the user directory to its path only when the directory exists at start. On a new
+    computer it does not, so the first start installed the browser and then failed to import it.
+    """
+    import importlib
+    import site
+    site.USER_BASE = site.USER_SITE = None              # computed once per process, from the old value
+    path = site.getusersitepackages()
+    if os.path.isdir(path) and path not in sys.path:
+        site.addsitedir(path)
+    importlib.invalidate_caches()
+
+
 def _ensure_runtime(notes: list) -> None:
     """Rehydrate rebuildable browser dependencies after a sandbox replacement.
 
@@ -837,13 +921,22 @@ def _ensure_runtime(notes: list) -> None:
         notes.append("runtime bootstrap skipped by configuration")
         return
     cache_root = _prepare_disk(notes)
-    _cooldown(notes)
-    if importlib.util.find_spec("camoufox") is None:
+    _use_persistent_python()
+    no_package = importlib.util.find_spec("camoufox") is None or _is_renamed_wrapper(_camoufox_version())
+    if no_package or not _browser_present(cache_root):
+        # Only an install is worth holding back. This used to come first, so one failed attempt kept a
+        # browser that was already complete from starting for half an hour.
+        _cooldown(notes)
+    if no_package:
         proc = _run([sys.executable, "-m", "pip", "install", "--no-input",
-                     "--disable-pip-version-check", "camoufox"], 900, env=_layer_proxy_env())
+                     "--disable-pip-version-check", CAMOUFOX_PACKAGE], 900, env=_layer_proxy_env())
         if proc.returncode != 0:
             _record_failure("camoufox package could not be installed")
             raise RuntimeError("camoufox package could not be installed: " + (proc.stderr or "")[-200:])
+        _see_new_packages()
+        if importlib.util.find_spec("camoufox") is None:
+            _record_failure("camoufox was installed but cannot be imported")
+            raise RuntimeError("camoufox was installed but cannot be imported by " + sys.executable)
         notes.append("restored Camoufox Python package")
     if not _browser_present(cache_root):
         # Room first: a download that fills the disk takes the whole machine with it, and the
@@ -890,6 +983,23 @@ def _is_crash(exc: Exception) -> bool:
             or "connection closed" in text or "browser closed" in text)
 
 
+def _failure_kind(exc: Exception) -> str:
+    """The word a caller acts on. The order matters: the first match is the most specific."""
+    if isinstance(exc, PrivacyLayerDown) or "proxy_connection_refused" in str(exc).lower():
+        return "privacy_layer"            # its proxy went away under a running browser
+    if isinstance(exc, NoSuchHost):
+        return "no_such_host"
+    if _is_timeout(exc):
+        return "timeout"
+    if _is_crash(exc):
+        return "browser_crashed"
+    if _is_dns_error(exc):
+        return "dns"
+    if _is_bundle_damage(exc) or isinstance(exc, (ImportError, FileNotFoundError)):
+        return "dependency"
+    return "browser_error"
+
+
 def _is_dns_error(exc: Exception) -> bool:
     """A name-resolution failure: retrying it against the same browser cannot work.
 
@@ -932,6 +1042,9 @@ def _navigate(page, url: str, timeout_ms: int, notes: list):
     try:
         return page.goto(url, wait_until="load", timeout=timeout_ms)
     except Exception as exc:
+        if _name_is_unknown(_host_of(url)):
+            raise NoSuchHost(f"{_host_of(url)} does not exist: the resolver has no such name. "
+                             "Check the spelling, or search for the right address.") from exc
         if not _is_timeout(exc):
             raise
         notes.append("navigation timed out at load; retried once at domcontentloaded")
@@ -1232,6 +1345,17 @@ class Session:
             return self.status()
         navigates = bool(req.get("url")) or action == "open"
         exits_tried = 0
+        refused = None                       # the site's own answer, if it only turned this exit away
+
+        def finish(result: dict) -> dict:
+            if self.report_launch_notes or self.report_launch_once:
+                self.report_launch_once = False
+                result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
+            self.actions += 1
+            self.proxy_preference = None     # the next page starts at the top of the ladder again
+            result["session"] = {"actions": self.actions, "persistent": True,
+                                 "uptime_s": round(time.time() - self.started_at, 1)}
+            return result
 
         def next_exit(reason: str) -> bool:
             """Move one step down the ladder, or return False when there is nowhere left to go."""
@@ -1263,19 +1387,14 @@ class Session:
                 if not self.alive:
                     self.restart(notes)
                 result = self._act(req, notes, started)
-                if _blocked_response(result) and navigates and next_exit("the site refused the exit"):
-                    self.restart(notes)
-                    continue
-                if self.report_launch_notes or self.report_launch_once:
-                    self.report_launch_once = False
-                    result["notes"] = list(self.launch_notes) + list(result.get("notes") or [])
-                self.actions += 1
                 # Which exit produced this page: a direct fetch is not the privacy layer, and a
                 # reader has to be able to tell the two apart.
                 result["exit"] = str(self.proxy.get("server") or "direct")
-                result["session"] = {"actions": self.actions, "persistent": True,
-                                     "uptime_s": round(time.time() - self.started_at, 1)}
-                return result
+                if _blocked_response(result) and navigates and next_exit("the site refused the exit"):
+                    refused = result
+                    self.restart(notes)
+                    continue
+                return finish(result)
             except (RequestError, SystemExit):
                 raise
             except Exception as exc:  # noqa: BLE001 - classified below
@@ -1286,6 +1405,12 @@ class Session:
                 if _is_dns_error(exc) and navigates and next_exit("name not resolved"):
                     self.restart(notes)
                     continue
+                if refused is not None:
+                    # The site did answer, on the first exit. A later exit that failed must not turn
+                    # "this site turned us away" into "the network is broken".
+                    refused["notes"] = notes + [f"the other exit failed ({_failure_kind(exc)}); this is the "
+                                                "answer the site gave on the first one"]
+                    return finish(refused)
                 if navigates and exits_tried:
                     self._recover(notes, _layer_report())
                 self.launch_notes.extend(n for n in self.recovery_notes if n not in self.launch_notes)
@@ -1635,6 +1760,11 @@ def _write_ready_marker(notes: list) -> None:
         notes.append(f"ready marker not written: {type(exc).__name__}")
 
 
+def _is_renamed_wrapper(version: str) -> bool:
+    parts = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    return bool(parts) and tuple(int(part) for part in parts.groups()) >= CAMOUFOX_RENAMED_FROM
+
+
 def _camoufox_version() -> str:
     try:
         import importlib.metadata as _md
@@ -1653,6 +1783,7 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
     """
     import socket as unix
     options = options or {}
+    identity = _session_identity()
     os.makedirs(os.path.dirname(socket_path) or ".", exist_ok=True)
     try:
         os.unlink(socket_path)
@@ -1676,7 +1807,9 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
         # install again, beside the one already running, on the same cache directory.
         _write_ready_marker(notes)
     except Exception as exc:  # noqa: BLE001 - reported to the caller, which falls back
-        out({"ok": False, "action": "daemon_ready", "error_kind": "dependency",
+        kind = _failure_kind(exc)
+        out({"ok": False, "action": "daemon_ready",
+             "error_kind": kind if kind == "privacy_layer" else "dependency",
              "error": f"{type(exc).__name__}: {str(exc)[:300]}", "notes": notes})
         return
     # The socket appears only once the browser is up, so "the socket exists" means "a call
@@ -1691,6 +1824,18 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
         session.teardown()
         return
     os.chmod(socket_path, 0o600)
+    ours = [os.stat(socket_path).st_ino]
+
+    def release() -> None:
+        """Remove the socket once. A newer session may have put its own there since, and a file
+        system can hand it the same inode number, so the number is only trusted the first time."""
+        inode = ours.pop() if ours else None
+        try:
+            if inode is not None and os.stat(socket_path).st_ino == inode:
+                os.unlink(socket_path)
+        except OSError:
+            pass
+
     server.listen(16)
     server.settimeout(2.0)
     out({"ok": True, "action": "daemon_ready", "socket": socket_path, "pid": os.getpid(),
@@ -1728,6 +1873,17 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                     _reply(conn, {"ok": False, "error_kind": "bad_request", "error": str(exc)})
                     continue
                 action = str(req.get("action") or "open").lower()
+                caller = req.pop("_session", None)
+                if caller and caller != identity:
+                    # This session cannot serve this caller: it lives in another network namespace (one
+                    # started while the machine was offline has no network and never gets one), or it
+                    # runs an older copy of this file. It leaves, and the caller starts a new one.
+                    if session is not None:
+                        session.save_state()
+                    release()             # before the answer: the caller starts the next one at once
+                    _reply(conn, {"ok": False, "error_kind": "no_session",
+                                  "error": "the running browser belonged to another network or an older version"})
+                    return
                 if action == "shutdown":
                     _reply(conn, {"ok": True, "action": "shutdown", "stopped": True})
                     return
@@ -1744,10 +1900,9 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                 except SystemExit:  # noqa: BLE001 - never let a request kill the session
                     result = {"ok": False, "error_kind": "error", "error": "request aborted"}
                 except Exception as exc:  # noqa: BLE001 - classified, not swallowed
-                    kind = ("timeout" if _is_timeout(exc) else
-                            "browser_crashed" if _is_crash(exc) else
-                            "dns" if _is_dns_error(exc) else
-                            "dependency" if _is_bundle_damage(exc) else "browser_error")
+                    kind = _failure_kind(exc)
+                    # Read before the session is dropped: what was tried is the useful part.
+                    recovered = list(getattr(session, "recovery_notes", None) or [])
                     if session is not None and kind in ("browser_crashed", "dependency", "timeout",
                                                         "dns"):
                         # Drop the session so the next request relaunches instead of
@@ -1757,7 +1912,6 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
                         except Exception:
                             pass
                         session = None
-                    recovered = list(getattr(session, "recovery_notes", None) or [])
                     result = {"ok": False, "error_kind": kind, "error": str(exc)[:400],
                               "notes": (recovered + notes)[-5:]}
                 _reply(conn, result)
@@ -1779,15 +1933,54 @@ def serve(socket_path: str = DEFAULT_SOCKET, idle_timeout: int = 900,
             server.close()
         except Exception:
             pass
-        try:
-            os.unlink(socket_path)
-        except OSError:
-            pass
+        release()
+
+
+def _session_identity() -> str:
+    """The network this process is on and the version of this file: what a session is tied to."""
+    try:
+        network = os.readlink("/proc/self/ns/net")
+    except OSError:
+        network = "unknown"
+    try:
+        code = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()[:16]
+    except OSError:
+        code = "unknown"
+    return f"{network} {code}"
+
+
+def _peer_elsewhere(client) -> int:
+    """The process behind this socket when it lives in another network than the caller, else 0.
+
+    The kernel is asked, not the session, so this also finds one that an older version left behind.
+    """
+    import socket as unix
+    import struct
+    try:
+        pid = struct.unpack("3i", client.getsockopt(unix.SOL_SOCKET, unix.SO_PEERCRED, 12))[0]
+        same = os.stat(f"/proc/{pid}/ns/net").st_ino == os.stat("/proc/self/ns/net").st_ino
+        return 0 if same else pid
+    except (OSError, AttributeError):
+        return 0
+
+
+def _dismiss(client, pid: int, wait_s: float = 20.0) -> None:
+    """Ask a session to save its cookies and leave, and wait until it has."""
+    try:
+        client.sendall(b'{"action": "shutdown"}\n')
+        client.settimeout(wait_s)
+        client.recv(65536)
+    except OSError:
+        pass
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and os.path.exists(f"/proc/{pid}"):
+        time.sleep(0.2)
 
 
 def send(socket_path: str, req: dict, timeout: float = 600.0) -> dict:
     """Send one request to a running session and return its reply."""
     import socket as unix
+    req = {**req, "_session": _session_identity()}
     try:
         client = unix.socket(unix.AF_UNIX, unix.SOCK_STREAM)
     except OSError as exc:
@@ -1799,6 +1992,11 @@ def send(socket_path: str, req: dict, timeout: float = 600.0) -> dict:
         except OSError as exc:
             return {"ok": False, "error_kind": "no_session",
                     "error": f"no live browser session at {socket_path}: {str(exc)[:160]}"}
+        elsewhere = _peer_elsewhere(client)
+        if elsewhere:
+            _dismiss(client, elsewhere)
+            return {"ok": False, "error_kind": "no_session",
+                    "error": "the browser session ran in another network and was closed"}
         client.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
         buffer = b""
         while b"\n" not in buffer:
@@ -1880,12 +2078,7 @@ def main() -> None:
             raise
         except Exception as exc:  # noqa: BLE001
             damaged = _is_bundle_damage(exc)
-            kind = ("timeout" if _is_timeout(exc) else
-                    "browser_crashed" if _is_crash(exc) else
-                    "dns" if _is_dns_error(exc) else
-                    "dependency" if damaged or type(exc).__name__ in
-                    ("ModuleNotFoundError", "ImportError", "FileNotFoundError")
-                    else "browser_error")
+            kind = _failure_kind(exc)
             if damaged and not any("refetch" in note for note in notes):
                 cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
                 notes.append(f"dependency failure ({type(exc).__name__}); refetching the browser bundle once")

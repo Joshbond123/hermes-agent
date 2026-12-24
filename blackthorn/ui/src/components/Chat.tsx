@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChatState } from '../state'
+import { Boundary } from '../Boundary'
 import { ArrowDownIcon } from './Icons'
-import { MessageView } from './Message'
+import { MessageView, PlainMessage } from './Message'
 
 const IDEAS = [
   ['Research a topic', 'Research this topic, check the sources, and give me a report as a Markdown file: '],
@@ -63,15 +64,16 @@ export function Chat({ chat, onRegenerate, onRetryLoad, onSuggest }: {
           </div>
         )}
         {chat.messages.map((m) => (
-          <MessageView
-            key={m.id}
-            m={m}
-            live={chat.run?.assistantId === m.id}
-            phase={chat.run?.assistantId === m.id ? chat.run.phase : null}
-            isLast={m === last}
-            busy={live}
-            onRegenerate={onRegenerate}
-          />
+          <Boundary key={m.id} name="message" resetKey={m} fallback={(_, retry) => <PlainMessage m={m} onRetry={retry} />}>
+            <MessageView
+              m={m}
+              live={live && chat.run?.assistantId === m.id}
+              phase={chat.run?.assistantId === m.id ? chat.run.phase : null}
+              isLast={m === last}
+              busy={live}
+              onRegenerate={onRegenerate}
+            />
+          </Boundary>
         ))}
       </div>
       {away && (

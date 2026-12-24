@@ -218,7 +218,7 @@ class PrivacyManager:
         asking the control plane.
         """
         names = ("privacy.sh", "check.sh", "identity.sh", "browser.sh", "katzenpost.sh", "policy.sh", "tunnel_proxy.py",
-                 "exit_hop.py", "tor_guard.py", "identity_mask.c", "README.md")
+                 "exit_hop.py", "tor_guard.py", "dns_relay.py", "identity_mask.c", "README.md")
         # The machine is asked once for everything it has. One question per file, on every policy
         # check, was ten round trips before each network tool could run.
         remote = await self._remote_digests(shell, names + ("profile.env",))
@@ -237,7 +237,7 @@ class PrivacyManager:
             mode = 0o644 if name.endswith((".md", ".c")) else 0o755
             await self._put(shell, path, script, mode=mode)
             self._script_sha[name] = digest
-            if name in ("privacy.sh", "exit_hop.py", "tunnel_proxy.py"):
+            if name in ("privacy.sh", "exit_hop.py", "tunnel_proxy.py", "dns_relay.py"):
                 self._scripts_changed = True
         profile = dict(self.profile)
         profile["BT_MODE"] = self.mode
@@ -599,6 +599,25 @@ class PrivacyManager:
                 out[k.strip()] = v.strip()
         return out
 
+    @staticmethod
+    def _dns_verdict(data: Dict[str, Any]) -> tuple:
+        """What the watchdog measured, not the address the status file always names.
+
+        A lookup that got no answer is not a leak and not a broken resolver: the redirect still sends
+        every lookup into Tor, and the next one is usually answered. It is said as what it is.
+        """
+        watch = data.get("watchdog") or {}
+        if watch.get("fresh") and watch.get("same_boot"):
+            if watch.get("dns_local") is not True:
+                return "FAILED", "lookups are not redirected to the local resolver; the watchdog is repairing it"
+            if watch.get("dns_resolves") is not True:
+                return "NOT VERIFIED", "lookups stay inside Tor, but the last test lookup was not answered; it is repeated every minute"
+            relay = str(data.get("dns_relay") or "").lower() == "up"
+            return "VERIFIED", "answered through Tor" + (", all record types" if relay else "; addresses only, no MX or TXT")
+        if str(data.get("dns") or "").startswith("127."):
+            return "VERIFIED", f"resolver {data['dns']}"
+        return "FAILED", "no local resolver is configured"
+
     def _components(self, data: Dict[str, Any], facts: Dict[str, str]) -> List[Dict[str, str]]:
         """Per-component verdicts, from measurements only. Nothing here is asserted without a source."""
         up = lambda k: str(data.get(k) or "").lower() == "up"  # noqa: E731
@@ -614,7 +633,7 @@ class PrivacyManager:
         bridge = ("ACTIVE" if tor != "FAILED" else "FAILED") if bridges else "NOT SUPPORTED"
         katzen = "ACTIVE" if _int(facts.get("katzenpost")) > 0 else "NOT VERIFIED"
         ipv6 = "BLOCKED" if str(facts.get("ipv6")) == "1" else "FAILED"
-        dns = "VERIFIED" if str(data.get("dns") or "").startswith("127.") else "FAILED"
+        dns, dns_detail = self._dns_verdict(data)
         fw = "VERIFIED" if data.get("kill_switch") is True else "FAILED"
         verified = bool(data.get("verified"))
         verification = "VERIFIED" if verified else "NOT VERIFIED"
@@ -630,13 +649,14 @@ class PrivacyManager:
                         + (f"; {int(data.get('restarts'))} restart(s) this boot" if _int(data.get("restarts")) else ""))},
             {"name": "Tor", "status": tor, "detail": tor_detail},
             {"name": "Exit hop (proxy)",
-             "status": ("VERIFIED" if str(data.get("exit_hop") or "").lower() == "up"
-                        and str(data.get("exit_hop_ip") or "").strip() else "FAILED"),
+             # Running without a free proxy is the designed fallback, not a fault: Tor is the last hop.
+             "status": ("FAILED" if str(data.get("exit_hop") or "").lower() != "up" else
+                        "VERIFIED" if str(data.get("exit_hop_ip") or "").strip() else "ACTIVE"),
              "detail": (f"the world sees {data.get('exit_hop_ip')}; the last handshake out of the machine "
                         f"is {data.get('exit_kind') or 'tor'} - not the Proton uplink "
                         f"({data.get('vpn_uplink_ip') or data.get('exit_ip') or 'n/a'})"
                         if str(data.get("exit_hop_ip") or "").strip() else
-                        "no proxy exit verified: the chain currently ends at a Tor exit")},
+                        "no free exit proxy answers right now: the chain ends at a Tor exit")},
             {"name": "Bridges", "status": bridge,
              "detail": f"{bridges} UseBridges line(s)" if bridges else
                        "no bridge lines supplied (BT_TOR_BRIDGES); obfs4 support is present"},
@@ -644,7 +664,7 @@ class PrivacyManager:
              "detail": "kpclientd running" if katzen == "ACTIVE" else "kpclientd not running"},
             {"name": "Firewall", "status": fw,
              "detail": "default-deny output policy in the kernel" if fw == "VERIFIED" else "policy missing"},
-            {"name": "DNS", "status": dns, "detail": f"resolver {data.get('dns') or 'n/a'}"},
+            {"name": "DNS", "status": dns, "detail": dns_detail},
             {"name": "IPv6", "status": ipv6,
              "detail": "disabled at the kernel" if ipv6 == "BLOCKED" else "not disabled"},
             {"name": "Leak verification", "status": verification, "detail": leak_detail},

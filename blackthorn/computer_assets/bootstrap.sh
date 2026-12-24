@@ -59,7 +59,7 @@ if [ "$BROWSER" = "1" ] && [ "$FAST" = "0" ]; then
     log "installing Camoufox"
     python3 -m venv "$VENV" || true
     "$VENV/bin/pip" install -q --upgrade pip
-    "$VENV/bin/pip" install -q 'camoufox[geoip]' playwright httpx
+    "$VENV/bin/pip" install -q 'camoufox[geoip]==0.5.9' playwright httpx
     "$VENV/bin/python" -m camoufox fetch || log "browser download failed; browse will retry at runtime"
   else
     log "Camoufox already present"

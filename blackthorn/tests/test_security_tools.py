@@ -183,12 +183,18 @@ def test_browser_rehydrates_missing_package_and_binary_without_touching_workspac
     monkeypatch.setenv('BLACKTHORN_BROWSER_CACHE', str(tmp_path / 'cache'))
     monkeypatch.setenv('BLACKTHORN_BROWSER_TMP', str(tmp_path / 'cache' / 'tmp'))
     monkeypatch.delenv('BLACKTHORN_BROWSER_NO_BOOTSTRAP', raising=False)
-    monkeypatch.setattr(importlib.util, 'find_spec', lambda name: None if name == 'camoufox' else object())
     calls = []
-    state = {'libs': False}
+    state = {'libs': False, 'package': False}
+    monkeypatch.setattr(importlib.util, 'find_spec', lambda name: object() if name != 'camoufox' or state['package'] else None)
 
     def fake_run(command, timeout, env=None):
         calls.append((command, timeout))
+        if command[1:3] == ['-m', 'pip']:
+            state['package'] = True
+        if command[1:3] == ['-m', 'camoufox']:
+            browser = tmp_path / 'cache' / 'camoufox' / 'browsers' / 'official' / 'bin'
+            browser.mkdir(parents=True)
+            (browser / 'camoufox-bin').write_bytes(b'installed')
         if command[:2] == ['apt-get', 'install']:
             state['libs'] = True
         return subprocess.CompletedProcess(command, 0, stdout='', stderr='')

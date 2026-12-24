@@ -25,6 +25,7 @@ import os
 import re
 import shlex
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -230,7 +231,7 @@ async def _browse_send(ctx: ToolContext, request: Dict[str, Any], timeout: float
     data = await ctx.computer.call(
         "/computer/exec",
         {"command": f"env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py send {BROWSE_SOCKET} {payload}",
-         "timeout_seconds": int(timeout), "cwd": "."},
+         "timeout_seconds": int(timeout), "cwd": ".", "network": True},
         timeout=timeout + 40, idempotent=True)
     return _last_json(str(data.get("output") or ""))
 
@@ -255,16 +256,37 @@ def _daemon_ready_failure(text: str) -> Optional[str]:
     return None
 
 
-async def _browse_start(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, Any]:
+# The model asks for several pages at once. Each of them used to find no session and start a browser of
+# its own: the last one kept the socket and the others stayed behind, unused, for their idle time.
+_BROWSE_STARTING: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+async def _browse_start(ctx: ToolContext) -> Dict[str, Any]:
+    """Start the session, or use the one that another call started while this one waited."""
+    lock = _BROWSE_STARTING.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+    waited = lock.locked()
+    async with lock:
+        if waited:
+            probe = await _browse_send(ctx, {"action": "status"}, timeout=60)
+            if probe and probe.get("ok"):
+                return {"ok": True, "status": probe}
+        return await _browse_launch(ctx)
+
+
+async def _browse_launch(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, Any]:
     """Start the session daemon (it provisions the browser on a cold computer)."""
     options = base64.b64encode(json.dumps(
         {"socket": BROWSE_SOCKET, "idle": 1800, "storage": BROWSE_STORAGE}).encode()).decode()
+    # A log of its own for every start: the wait below reads it for a reason to give up, and the reason
+    # an earlier start failed is not a reason for this one.
     command = (f"mkdir -p {REMOTE_BIN} {os.path.dirname(BROWSE_SOCKET)} {SCREENSHOT_DIR} && "
+               f"{{ mv -f {BROWSE_LOG} {BROWSE_LOG}.1 2>/dev/null; true; }} && "
                f"nohup env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py serve {options} "
-               f">> {BROWSE_LOG} 2>&1 & echo started")
+               f"> {BROWSE_LOG} 2>&1 & echo started")
     await _sync_browse_script(ctx, force=True)
-    await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": "."},
-                            timeout=120.0, idempotent=False)
+    # Never without a network: the browser would keep the empty one for as long as it lives.
+    await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": ".",
+                                               "network": True}, timeout=120.0, idempotent=False)
     deadline = time.monotonic() + wait_s
     delay = 2.0
     while time.monotonic() < deadline:
@@ -306,6 +328,18 @@ async def browse(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
                                    and str(args.get("path") or "").strip()):
         return _fail("upload requires a selector and a path")
 
+    try:
+        return await _browse(args, ctx, action, url)
+    except Exception as exc:  # noqa: BLE001 - one known reason is named, everything else goes on
+        if getattr(exc, "code", "") != "privacy_blocked":
+            raise
+        return _fail("the browser was not used: the computer's privacy layer is being repaired, and nothing "
+                     "is sent to the internet without it. It is repaired automatically; retry in a minute.",
+                     {"kind": "privacy_blocked"})
+
+
+async def _browse(args: Dict[str, Any], ctx: ToolContext, action: str, url: str) -> ToolResult:
+    """The validated request, on the live session or on a new one."""
     await _sync_browse_script(ctx)
     request = _browse_request(args)
     notes: List[str] = []

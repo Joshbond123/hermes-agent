@@ -54,7 +54,8 @@ ip_v6() {
     curl -q --noproxy '*' -6 -fsS --connect-timeout 5 -m 12 https://api64.ipify.org 2>/dev/null
 }
 
-# 3. DNS: every :53 is dnat'ed to Tor's DNSPort, so a public resolver must still answer from inside
+# 3. DNS: every :53 is redirected to the local relay (Tor's DNSPort, or TLS through Tor for the types
+# it cannot answer), so a public resolver must still answer from inside
 dns_state() {
   local ns answer resolver
   ns="$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null)"

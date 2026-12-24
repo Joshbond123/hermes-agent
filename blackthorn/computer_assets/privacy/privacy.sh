@@ -34,6 +34,9 @@ WP_SOCKS_PORT=25344
 WP_HTTP_PORT=25345
 TOR_SOCKS_PORT=9050
 TOR_DNS_PORT=5353
+# Every lookup on the machine is sent here. dns_relay.py hands A, AAAA and PTR to Tor's DNSPort and
+# carries the types Tor cannot answer (MX, TXT, NS, SRV...) over TLS through Tor's SOCKS port.
+DNS_RELAY_PORT=5354
 TOR_CONTROL_PORT=9051
 PRIVOXY_PORT=8118
 # Where the firewall sends the agent runtime's own TLS connections; tunnel_proxy.py carries them into the tunnel.
@@ -398,6 +401,52 @@ start_tunnel_proxy() {
   return 1
 }
 
+dns_relay_script() { echo "$(dirname "$SCRIPT")/dns_relay.py"; }
+
+# A listening port is not an answer: a relay that hangs would take every lookup with it.
+dns_relay_ok() { port_up "$DNS_RELAY_PORT" && python3 "$(dns_relay_script)" check --port "$DNS_RELAY_PORT" >/dev/null 2>&1; }
+
+start_dns_relay() {
+  local code i=0; code="$(dns_relay_script)"
+  [ -f "$code" ] || return 1
+  if port_up "$DNS_RELAY_PORT"; then
+    code_current dns_relay "$code" && { dns_relay_ok || dns_relay_ok; } && return 0
+    stop_dns_relay
+    port_gone "$DNS_RELAY_PORT"
+  fi
+  code_mark dns_relay "$code"
+  setsid python3 "$code" serve --listen "127.0.0.1:$DNS_RELAY_PORT" --tor-dns "$TOR_DNS_PORT" \
+    --socks "$TOR_SOCKS_PORT" >> "$STATE_DIR/dns_relay.log" 2>&1 < /dev/null 9>&- &
+  while [ "$i" -lt 10 ]; do
+    dns_relay_ok && return 0
+    sleep 0.5
+    i=$((i + 1))
+  done
+  log "dns relay did not start; only address lookups will be answered"
+  return 1
+}
+
+stop_dns_relay() {
+  pkill -f "dns_relay.py serve --listen 127.0.0.1:$DNS_RELAY_PORT" >/dev/null 2>&1 || true
+  return 0
+}
+
+# Where the firewall sends lookups: the relay, or Tor's own port when the relay is not there. Both are
+# on the loopback and both only speak to Tor, so the choice decides what can be asked, not what leaks.
+dns_front() { if port_up "$DNS_RELAY_PORT"; then echo "$DNS_RELAY_PORT"; else echo "$TOR_DNS_PORT"; fi; }
+
+# Point the two lookup rules at the right port, in one transaction that touches no other rule: the
+# table is never absent, so there is no moment without the kill switch.
+dns_point() {
+  local want rules
+  want="$(dns_front)"
+  rules="$(as_root nft -a list chain inet blackthorn dnsnat 2>/dev/null)" || return 0
+  printf '%s\n' "$rules" | grep -q "udp dport 53 redirect to :$want " && return 0
+  printf '%s\n' "$rules" \
+    | sed -n "s/^[[:space:]]*\(udp\|tcp\) dport 53 redirect to .* # handle \([0-9]*\)\$/replace rule inet blackthorn dnsnat handle \2 \1 dport 53 redirect to :$want/p" \
+    | as_root nft -f - && log "lookups are now answered on port $want"
+}
+
 # Traffic that ignores the proxy still has to leave through Tor. This relay is the transparent
 # path: nftables redirects the connection here, the relay recovers the address the program meant
 # to reach and dials it through Tor's SOCKS port.
@@ -529,13 +578,14 @@ apply_kill() {
   if [ "$MODE" = "vpn+tor" ]; then
     redirect_to="$TOR_RELAY_PORT"
   fi
+  local dns_to; dns_to="$(dns_front)"
   as_root nft delete table inet blackthorn >/dev/null 2>&1
   as_root nft -f - <<EOF
 table inet blackthorn {
   chain dnsnat {
     type nat hook output priority -100; policy accept;
-    udp dport 53 redirect to :$TOR_DNS_PORT
-    tcp dport 53 redirect to :$TOR_DNS_PORT
+    udp dport 53 redirect to :$dns_to
+    tcp dport 53 redirect to :$dns_to
     # The agent runtime starts before this layer exists and opens its own TLS to its controller
     # without using the proxy. Those are the only connections a regular user makes unproxied, so
     # send them through the tunnel instead of letting them leave directly. Root is not redirected:
@@ -792,9 +842,9 @@ emit_status() {
       ok="true"
     fi
   fi
-  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","tor_relay":"%s","exit_ip":"%s","tor_exit_ip":"%s","exit_hop":"%s","exit_hop_ip":"%s","exit_hop_layer":"%s","exit_hop_pool":%s,"dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
+  printf '{"ok":%s,"mode":"%s","tor_role":"%s","kill_switch":%s,"wireproxy":"%s","tor":"%s","privoxy":"%s","tunnel_proxy":"%s","tor_relay":"%s","dns_relay":"%s","exit_ip":"%s","tor_exit_ip":"%s","exit_hop":"%s","exit_hop_ip":"%s","exit_hop_layer":"%s","exit_hop_pool":%s,"dns":"127.0.0.1:%s","boot_id":"%s","endpoint":"%s:%s","profile_sha":"%s","profile_id":"%s","applied_at":%s,"verified":%s,"verified_at":%s,"ready":%s,"tunnel_dns":"%s","tunnel_failures":%s,"restarts":%s}\n' \
     "$ok" "$MODE" "$role" "$ks" "$wp" "$torp" "$pv" "$(proxy_running && echo up || echo down)" \
-    "$(tor_relay_running && echo up || echo down)" \
+    "$(tor_relay_running && echo up || echo down)" "$(port_up "$DNS_RELAY_PORT" && echo up || echo down)" \
     "$exit_ip" "$tor_ip" "$hop" \
     "$([ "$hop_layer" = proxy ] && echo "$hop_ip" || echo "")" "$hop_layer" "$hop_pool" "$TOR_DNS_PORT" "$boot" "$(endpoint_ip)" "$(endpoint_port)" "$psha" "$pid" "$now" \
     "$verified" "$verified_at" "$([ "$ok" = true ] && [ "$verified" = true ] && echo true || echo false)" \
@@ -1168,6 +1218,8 @@ apply() {
   # DNSPort only, so system lookups are answered inside the tunnel instead of the host resolver.
   # The traffic exit is what services see, and that is the WireGuard endpoint in vpn mode.
   start_tor || log "tor did not bootstrap; system DNS will be unavailable"
+  # Before the rules are written: they point at whichever of the two resolvers is there.
+  start_dns_relay || true
   if [ "$MODE" = "vpn+tor" ]; then
     # The hop must exist before privoxy and the relay read their upstream, otherwise they would be
     # configured against Tor and the first apply after a boot would end at a Tor exit.
@@ -1262,6 +1314,7 @@ heal() {
   # Tor is needed in both modes: it is the traffic exit in vpn+tor and the only resolver in vpn.
   # Use tor_running, not pgrep: an unreaped zombie keeps the old name visible.
   tor_running || start_tor || true
+  start_dns_relay || true
   start_tunnel_proxy || true
   if [ "$MODE" = "vpn+tor" ]; then
     # Tor first (the hop dials it), then the hop, then the two fronts that dial it. These are one
@@ -1274,6 +1327,7 @@ heal() {
   fi
   if [ "$KILL" = "1" ]; then
     kill_active || { apply_kill || true; dns_on; }
+    dns_point || true
     # Something rewrote resolv.conf (a package's postinst, a DHCP hook). A quarantined machine has
     # it removed on purpose.
     dns_is_local || quarantined || dns_on
@@ -1353,12 +1407,13 @@ emit_watch() {
   # these two requests must go OUTSIDE the tunnel, which only the kernel rule can prevent.
   direct="$(curl -q --noproxy '*' -s --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null || true)"
   v6="$(curl -q --noproxy '*' -6 -s --connect-timeout 3 --max-time 5 'https://[2606:4700:4700::1111]/cdn-cgi/trace' 2>/dev/null || true)"
-  # The DNS *policy* is what privacy depends on: every lookup goes to the local Tor resolver (the
-  # kernel redirect plus a loopback resolv.conf), so a dead resolver means no answer, never a leak
-  # to the host's resolver. Whether a lookup answered this second is reported separately: Tor's
+  # The DNS *policy* is what privacy depends on: the kernel redirect and a loopback resolv.conf send
+  # every lookup to a local resolver that only speaks to Tor (Tor's own port, or the relay in front
+  # of it), so a dead resolver means no answer, never a leak to the host's resolver. Whether a lookup answered this second is reported separately: Tor's
   # resolver is intermittently slow on this exit, and that is an availability fact, not a leak.
   if dns_is_local \
-     && as_root nft list chain inet blackthorn dnsnat 2>/dev/null | grep -q "redirect to :$TOR_DNS_PORT"; then
+     && as_root nft list chain inet blackthorn dnsnat 2>/dev/null \
+        | grep -qE "udp dport 53 redirect to :($TOR_DNS_PORT|$DNS_RELAY_PORT)\$"; then
     dns="true"
   fi
   getent ahostsv4 example.com >/dev/null 2>&1 && dnsok="true"
@@ -1392,6 +1447,7 @@ off() {
   as_root pkill -x privoxy >/dev/null 2>&1
   stop_hop || true
   stop_tor_relay || true
+  stop_dns_relay || true
   log "privacy layer stopped"
 }
 

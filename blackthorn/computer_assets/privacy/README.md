@@ -23,7 +23,9 @@ agent / curl / browser
    └─ SOCKS 127.0.0.1:25344 (wireproxy, userspace WireGuard)
          └─ Proton endpoint 149.22.82.55:51820 → internet
 
-DNS: every :53 query → Tor DNSPort 127.0.0.1:5353
+DNS: every :53 query (UDP and TCP) → dns_relay.py 127.0.0.1:5354
+       A, AAAA, PTR → Tor DNSPort 127.0.0.1:5353
+       MX, TXT, NS, SOA, SRV, CAA... → Tor SOCKS → public resolver over TLS (853)
          └─ Tor Socks5Proxy 127.0.0.1:25344 → Proton → internet
 ```
 

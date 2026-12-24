@@ -55,6 +55,7 @@ missing_packages() {
     case "$p" in
       bind9-dnsutils) command -v dig >/dev/null 2>&1 || out="$out $p" ;;
       netcat-openbsd) command -v nc >/dev/null 2>&1 || out="$out $p" ;;
+      ripgrep) command -v rg >/dev/null 2>&1 || out="$out $p" ;;
       *) command -v "$p" >/dev/null 2>&1 || out="$out $p" ;;
     esac
   done
@@ -174,7 +175,7 @@ count_skills() {
 
 binaries() {
   local t out=""
-  for t in nmap sqlmap hydra gobuster ffuf john dirb tcpdump whois nc masscan dig rg jq; do
+  for t in nmap sqlmap hydra gobuster ffuf john dirb tcpdump whois nc masscan dig rg jq nuclei; do
     command -v "$t" >/dev/null 2>&1 && out="$out $t"
   done
   printf '%s' "${out# }"

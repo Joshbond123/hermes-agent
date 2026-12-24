@@ -168,6 +168,17 @@ function sharedFiles(tools: ToolPart[]): SharedFile[] {
   return [...byPath.values()]
 }
 
+/** The words of a message without any formatting: what is left when its normal view fails. */
+export function PlainMessage({ m, onRetry }: { m: Message; onRetry: () => void }) {
+  const text = m.content || m.parts.map((p) => (p.type === 'text' ? p.text : '')).filter(Boolean).join('\n\n')
+  return (
+    <article className={`msg ${m.role}`} data-testid="message" data-role={m.role} data-plain="true">
+      <div className="msg-body plain-text">{text}</div>
+      <div className="notice warn">This message is shown as plain text because its formatting failed. <button type="button" className="link" onClick={onRetry}>Try again</button></div>
+    </article>
+  )
+}
+
 interface Props {
   m: Message
   live: boolean
@@ -208,7 +219,7 @@ export const MessageView = memo(function MessageView({ m, live, phase, isLast, b
   const quiet = phase !== 'streaming' && !tools.some((t) => t.status === 'running')
   return (
     <article className="msg assistant" data-testid="message" data-role="assistant" data-status={m.status} data-live={live}>
-            <div className="msg-body">
+      <div className="msg-body">
         {renderParts(m.parts, live)}
         {live && quiet && <div className="live-status" data-testid="live-status"><StatusLine phase={phase} since={(m.created_at ?? Date.now() / 1000) * 1000} /></div>}
       </div>

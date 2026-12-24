@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { api, ApiError } from './api'
+import { Boundary, reportError } from './Boundary'
 import { Chat } from './components/Chat'
 import { Composer, type AttachedFile } from './components/Composer'
 import { Confirm } from './components/Dialog'
@@ -14,12 +15,20 @@ import { useModels } from './models'
 import { useColab } from './colab'
 import { useKaggle } from './kaggle'
 import { attachRun, startRun, type Outcome, type RunHandle } from './sse'
-import { initialState, reducer } from './state'
+import { initialState, reducer, type Action, type AppState } from './state'
 import type { ServerEvent, Session, VersionInfo } from './types'
-import { uid } from './util'
+import { store, stored, uid } from './util'
 
 const NARROW = '(max-width: 899px)'
 const routeId = () => /^\/c\/([^/]+)/.exec(window.location.pathname)?.[1] ?? null
+
+/** An update that fails is skipped and reported; the page keeps what it already shows. */
+const guarded = (state: AppState, action: Action): AppState => {
+  try { return reducer(state, action) } catch (err) {
+    queueMicrotask(() => reportError(`update ${action.type}`, err))
+    return state
+  }
+}
 
 function useNarrow() {
   const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW).matches)
@@ -33,11 +42,11 @@ function useNarrow() {
 }
 
 export default function App() {
-  const [state, dispatch] = useReducer(reducer, undefined, initialState)
+  const [state, dispatch] = useReducer(guarded, undefined, initialState)
   const stateRef = useRef(state)
   stateRef.current = state
   const narrow = useNarrow()
-  const [sidebarPref, setSidebarPref] = useState(() => localStorage.getItem('bt.sidebar') !== '0')
+  const [sidebarPref, setSidebarPref] = useState(() => stored('bt.sidebar') !== '0')
   const [drawer, setDrawer] = useState(false)
   const sidebarOpen = narrow ? drawer : sidebarPref
   const [computerOpen, setComputerOpen] = useState(false)
@@ -48,15 +57,15 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const runRef = useRef<RunHandle | null>(null)
   const openToken = useRef(0)
-  const [theme, setThemeState] = useState<'system' | 'light' | 'dark'>(() => (localStorage.getItem('bt.theme') as 'light' | 'dark' | 'system' | null) ?? 'dark')
+  const [theme, setThemeState] = useState<'system' | 'light' | 'dark'>(() => (stored('bt.theme') as 'light' | 'dark' | 'system' | null) ?? 'dark')
   const [version, setVersion] = useState<VersionInfo | null>(null)
   useEffect(() => {
     if (theme === 'system') document.documentElement.removeAttribute('data-theme')
     else document.documentElement.dataset.theme = theme
   }, [theme])
   const setTheme = useCallback((next: 'system' | 'light' | 'dark') => {
-    if (next === 'system') localStorage.removeItem('bt.theme')
-    else localStorage.setItem('bt.theme', next)
+    if (next === 'system') store('bt.theme', null)
+    else store('bt.theme', next)
     setThemeState(next)
   }, [])
   useEffect(() => { void api.version().then(setVersion).catch(() => undefined) }, [])
@@ -304,7 +313,7 @@ export default function App() {
   // ---------------------------------------------------------------- chrome
   const toggleSidebar = () => {
     if (narrow) setDrawer((v) => !v)
-    else setSidebarPref((v) => { localStorage.setItem('bt.sidebar', v ? '0' : '1'); return !v })
+    else setSidebarPref((v) => { store('bt.sidebar', v ? '0' : '1'); return !v })
   }
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && narrow && drawer) setDrawer(false) }
@@ -374,12 +383,15 @@ export default function App() {
   return (
     <FilesProvider value={files}>
     <div className={`app${sidebarOpen && !narrow ? ' with-sidebar' : ''}${files.view ? ' with-files' : ''}`} data-testid="app">
+      <Boundary name="sidebar" resetKey={state.sessions}>
       <Sidebar open={sidebarOpen} narrow={narrow} onClose={() => setDrawer(false)} sessions={state.sessions} archived={state.archived}
         loaded={state.sessionsLoaded} error={state.sessionsError} currentId={chat.sessionId} query={query} onQuery={setQuery}
         onSelect={(id) => void openSession(id)} onNew={() => goNew()} onRename={onRename} onPin={onPin} onArchive={onArchive}
         onDelete={setDeleting} onLoadArchived={() => void loadArchived()} onRetry={() => void loadSessions(query.trim())}
         onSettings={() => setSettingsOpen(true)} version={version} />
+      </Boundary>
       <div className={`main${fresh ? ' is-fresh' : ''}`}>
+        <Boundary name="header" resetKey={`${computer.fetchedAt}|${models.activeId}|${computerOpen}|${gpuOpen}|${modelOpen}`}>
         <Header title={chat.title} sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar} onNew={() => goNew()}
           computer={computer} computerOpen={computerOpen} onToggleComputer={() => setComputerOpen((v) => !v)}
           onCloseComputer={() => setComputerOpen(false)}
@@ -387,13 +399,18 @@ export default function App() {
           onChooseModel={onChooseModel} onCloseModels={() => setModelOpen(false)}
           kaggle={kaggle} colab={colab} gpuOpen={gpuOpen} onToggleGpu={() => setGpuOpen((v) => !v)}
           onCloseGpu={() => setGpuOpen(false)} />
+        </Boundary>
+        <Boundary name="chat" resetKey={chat}>
         <Chat chat={chat} onRegenerate={() => void regenerate()} onRetryLoad={() => chat.sessionId && void openSession(chat.sessionId, false)}
           onSuggest={(text) => setDraft({ text, n: Date.now() })} />
+        </Boundary>
+        <Boundary name="composer" resetKey={chat.sessionId}>
         <Composer busy={chat.run !== null} stopping={chat.run?.stopping ?? false} onSend={send} onStop={() => void stop()}
           onError={(t) => notify('error', t)} focusKey={chat.sessionId ?? 'new'} banner={banner} draft={draft} />
+        </Boundary>
       </div>
-      {files.view && <FilesPanel refresh={filesStamp} narrow={narrow} />}
-      {settingsOpen && <SettingsDialog theme={theme} onTheme={setTheme} onClose={() => setSettingsOpen(false)} onPromptSaved={() => notify('info', 'System prompt saved.')} />}
+      {files.view && <Boundary name="files" resetKey={files.view}><FilesPanel refresh={filesStamp} narrow={narrow} /></Boundary>}
+      {settingsOpen && <Boundary name="settings"><SettingsDialog theme={theme} onTheme={setTheme} onClose={() => setSettingsOpen(false)} onPromptSaved={() => notify('info', 'System prompt saved.')} /></Boundary>}
       {deleting && <Confirm title="Delete this chat?" danger confirmLabel="Delete" busy={deleteBusy}
         message={`“${deleting.title}” and all of its messages will be permanently deleted. This cannot be undone.`}
         onCancel={() => setDeleting(null)} onConfirm={() => void confirmDelete()} />}

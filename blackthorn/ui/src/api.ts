@@ -1,5 +1,6 @@
-import type { ModelCatalogue } from './models'
-import type { ComputerStatus, ComputerUsage, FileListing, FilePreview, Message, PrivacyStatus, Session, SharedFile, VersionInfo } from './types'
+import * as clean from './clean'
+import type { KaggleStatus } from './kaggle'
+import type { FileListing, FilePreview, Session, SharedFile } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -18,13 +19,13 @@ async function toError(resp: Response): Promise<ApiError> {
     const data = await resp.json()
     const detail = data?.detail
     if (detail && typeof detail === 'object') {
-      code = detail.code || code
-      message = detail.message || message
+      code = clean.str(detail.code) || code
+      message = clean.str(detail.message) || message
     } else if (typeof detail === 'string') {
       message = detail
     } else if (Array.isArray(detail) && detail[0]?.msg) {
       code = 'invalid'
-      message = detail[0].msg
+      message = clean.str(detail[0].msg)
     }
   } catch {
     /* non-JSON error body */
@@ -40,11 +41,17 @@ export async function request<T>(path: string, init: RequestInit & { timeoutMs?:
   try {
     resp = await fetch(path, { ...rest, headers, signal: rest.signal ?? AbortSignal.timeout(timeoutMs) })
   } catch (err) {
-    const timedOut = err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')
+    const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
     throw new ApiError(0, timedOut ? 'timeout' : 'network', timedOut ? 'The request timed out. Check your connection and try again.' : 'Could not reach the server. Check your connection and try again.')
   }
   if (!resp.ok) throw await toError(resp)
   return (await resp.json()) as T
+}
+
+/** An answer without its main part is a failed request, so the page can say so and offer a retry. */
+function whole<T>(value: T | null): T {
+  if (value === null) throw new ApiError(0, 'bad_answer', 'The server sent an answer that could not be read. Try again in a moment.')
+  return value
 }
 
 const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) })
@@ -58,23 +65,23 @@ export const api = {
   },
   sessions: {
     list: (archived = false, q = '') =>
-      request<{ sessions: Session[] }>(`/api/chat/sessions?archived=${archived ? 1 : 0}${q ? `&q=${encodeURIComponent(q)}` : ''}`).then((r) => r.sessions),
+      request<unknown>(`/api/chat/sessions?archived=${archived ? 1 : 0}${q ? `&q=${encodeURIComponent(q)}` : ''}`).then((r) => whole(clean.sessions(r))),
     get: (id: string) =>
-      request<{ session: Session; messages: Message[]; live_run: { run_id: string; last_seq: number } | null }>(`/api/chat/sessions/${encodeURIComponent(id)}`),
+      request<unknown>(`/api/chat/sessions/${encodeURIComponent(id)}`).then((r) => whole(clean.conversation(r, id))),
     patch: (id: string, body: { title?: string; pinned?: boolean; archived?: boolean; model?: string }) =>
-      request<{ session: Session }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', ...json(body) }).then((r) => r.session),
+      request<{ session: Session }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', ...json(body) }).then((r) => ({ ...clean.session(r.session), id })),
     remove: (id: string) => request<{ ok: boolean }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   computer: {
-    status: (refresh = false) => request<ComputerStatus>(`/api/computer/status${refresh ? '?refresh=true' : ''}`, { timeoutMs: 45000 }),
-    usage: () => request<ComputerUsage>('/api/computer/usage', { timeoutMs: 30000 }),
+    status: (refresh = false) => request<unknown>(`/api/computer/status${refresh ? '?refresh=true' : ''}`, { timeoutMs: 45000 }).then(clean.computerStatus),
+    usage: () => request<unknown>('/api/computer/usage', { timeoutMs: 30000 }).then(clean.computerUsage),
     start: () => request<{ ok: boolean }>('/api/computer/start', { method: 'POST', timeoutMs: 300000 }),
     stop: () => request<{ ok: boolean; stopped?: boolean; reason?: string; detail?: string }>('/api/computer/stop', { method: 'POST', timeoutMs: 180000 }),
     restart: () => request<{ ok: boolean }>('/api/computer/restart', { method: 'POST', timeoutMs: 480000 }),
-    privacy: () => request<PrivacyStatus>('/api/computer/privacy', { timeoutMs: 60000 }),
-    verify: () => request<PrivacyStatus & { ok?: boolean }>('/api/computer/privacy/verify', { method: 'POST', timeoutMs: 420000 }),
+    privacy: () => request<unknown>('/api/computer/privacy', { timeoutMs: 60000 }).then(clean.privacy),
+    verify: () => request<unknown>('/api/computer/privacy/verify', { method: 'POST', timeoutMs: 420000 }).then(clean.privacy),
     setMode: (mode: 'vpn' | 'vpn+tor') =>
-      request<PrivacyStatus>('/api/computer/privacy/mode', { method: 'POST', ...json({ mode }), timeoutMs: 420000 }),
+      request<unknown>('/api/computer/privacy/mode', { method: 'POST', ...json({ mode }), timeoutMs: 420000 }).then(clean.privacy),
   },
   files: {
     list: (path: string, opts: { hidden?: boolean; start?: boolean } = {}) =>
@@ -86,14 +93,14 @@ export const api = {
   },
   models: {
     list: (sessionId?: string | null) =>
-      request<ModelCatalogue>(`/api/models${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`),
+      request<unknown>(`/api/models${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`).then(clean.catalogue),
     /** Switch the model of an existing conversation. The conversation itself is untouched. */
     choose: (sessionId: string, model: string) =>
       request<{ session: Session; model: string; applies_to: string; active_run?: { id: string; model: string; note: string } }>(
         `/api/chat/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', ...json({ model }) }),
   },
   kaggle: {
-    status: () => request<import('./kaggle').KaggleStatus>('/api/kaggle/status', { timeoutMs: 45000 }),
+    status: () => request<unknown>('/api/kaggle/status', { timeoutMs: 45000 }).then((r) => clean.kaggle<KaggleStatus>(r)),
     start: () => request<{ ok: boolean; state: string }>('/api/gpu/start', { method: 'POST', timeoutMs: 60000 }),
     stop: () => request<{ ok: boolean; state: string }>('/api/gpu/stop', { method: 'POST', timeoutMs: 60000 }),
     saveSettings: (patch: { idle_minutes?: number; weekly_hours?: number }) =>
@@ -102,7 +109,7 @@ export const api = {
     test: () => request<import('./kaggle').KaggleTest>('/api/kaggle/test', { method: 'POST', ...json({}), timeoutMs: 180000 }),
   },
   colab: {
-    accounts: () => request<import('./colab').ColabSummary>('/api/colab/accounts', { timeoutMs: 45000 }),
+    accounts: () => request<unknown>('/api/colab/accounts', { timeoutMs: 45000 }).then(clean.colab),
     connect: (label: string) =>
       request<{ account: import('./colab').ColabAccount }>('/api/colab/connect', { method: 'POST', ...json({ label }), timeoutMs: 90000 })
         .then((r) => r.account),
@@ -146,5 +153,5 @@ export const api = {
     test: (provider: string) => request<import('./types').ProviderTest>(`/api/providers/${provider}/test`, { method: 'POST' }),
     models: (provider: string) => request<import('./types').ProviderModels>(`/api/providers/${provider}/models`),
   },
-  version: () => request<VersionInfo>('/api/version'),
+  version: () => request<unknown>('/api/version').then(clean.version),
 }

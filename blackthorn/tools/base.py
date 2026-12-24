@@ -15,6 +15,7 @@ _REDACTIONS: Tuple[Tuple[re.Pattern, str], ...] = tuple((re.compile(p, re.I | re
     (r"\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|passwd|password|pwd)\b(\s*[:=]\s*)([\"']?)[^\s\"']{6,}",
      r"\1\2\3***"),
     (r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}", "***"),
+    (r"\bnvapi-[A-Za-z0-9_-]{16,}", "***"),
     (r"\bbt-[A-Za-z0-9_-]{24,}", "***"),
     (r"\bcfut_[A-Za-z0-9]{16,}", "***"),
     (r"\bKGAT_[A-Za-z0-9]{16,}", "***"),
