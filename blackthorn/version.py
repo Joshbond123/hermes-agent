@@ -26,6 +26,8 @@ TRACKED = ("blackthorn_start.py",)
 TRACKED_DIRS = ("blackthorn",)
 SKIP_PARTS = {"__pycache__", "ui", "node_modules", "tests"}
 SKIP_FILES = {"MANIFEST.json"}
+# Written by a running app, never shipped: a local database listed here is reported as missing live.
+SKIP_SUFFIXES = {".pyc", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal"}
 
 
 def _iter_files(root: Path):
@@ -34,7 +36,7 @@ def _iter_files(root: Path):
             yield rel
     for d in TRACKED_DIRS:
         for path in sorted((root / d).rglob("*")):
-            if not path.is_file() or path.name in SKIP_FILES or path.suffix == ".pyc":
+            if not path.is_file() or path.name in SKIP_FILES or path.suffix in SKIP_SUFFIXES:
                 continue
             parts = path.relative_to(root / d).parts
             if any(part in SKIP_PARTS for part in parts[:-1]) or parts[0] in SKIP_PARTS:

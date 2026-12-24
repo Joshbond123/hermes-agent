@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Boundary, pageFallback } from './Boundary'
 import * as clean from './clean'
 import { Chat } from './components/Chat'
+import { ComputerPanel } from './components/ComputerPanel'
+import type { ComputerView } from './computer'
 import { parseSse } from './sse'
 import type { Message } from './types'
 
@@ -84,6 +86,18 @@ describe('answers of the server', () => {
     expect(typeof c.session.title).toBe('string')
     const status = clean.computerStatus({ state: 'ERROR', error: { code: 'dns', message: 'no resolver' }, sandbox: { id: 'box' }, privacy: { components: [{ name: 'tor', detail: { message: 'down' } }] } })
     expect([status.error, status.sandbox, status.privacy?.components?.[0].detail]).toEqual(['no resolver', 'box', 'down'])
+  })
+
+  it('a verified privacy layer is never shown as missing', () => {
+    const verified = { applied: true, ready: true, verified: true, mode: 'vpn+tor', kill_switch: true, exit_ip: '1.2.3.4' }
+    const computer = { status: null, usage: null, verify: null, fetchedAt: 0, error: '', busy: null } as unknown as ComputerView
+    for (const answer of [{ ...verified, configured: true }, { ...verified, profile: { configured: true } }]) {
+      render(<ComputerPanel computer={{ ...computer, privacy: clean.privacy(answer) }} onClose={() => {}} />)
+      expect(screen.getByTestId('privacy-state').textContent).toBe('VPN + Tor verified')
+      cleanup()
+    }
+    render(<ComputerPanel computer={{ ...computer, privacy: clean.privacy({ configured: false }) }} onClose={() => {}} />)
+    expect(screen.getByTestId('privacy-state').textContent).toMatch(/^No WireGuard profile/)
   })
 
   it('without their main part count as a failed request, not as an empty history', () => {

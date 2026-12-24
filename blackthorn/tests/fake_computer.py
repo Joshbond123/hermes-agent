@@ -7,6 +7,7 @@ the tool code are all the real ones; only the sandbox is replaced.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Dict, List, Optional
 
@@ -135,6 +136,12 @@ class FakeOpenHandsComputer:
             return {"ok": True, "stopped": False, "reason": "recent_activity",
                     "idle_seconds": int(self.idle_seconds())}
         return await self.stop(reason="idle")
+
+    async def ensure_tools(self) -> Dict[str, Any]:
+        return {}
+
+    async def wait_for_tools(self, interval: float) -> None:
+        await asyncio.sleep(interval)
 
     async def adopt(self, **_k: Any) -> Dict[str, Any]:
         return {"ok": True, "adopted": False, "reason": "already_on" if self._state == "ON" else "not_running"}

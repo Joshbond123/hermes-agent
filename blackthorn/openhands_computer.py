@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from .computer_tools import REQUIRED_REPOS
-from .privacy import PrivacyManager
+from .privacy import BOOT_ID_CMD, PrivacyManager
 
 log = logging.getLogger("blackthorn.openhands")
 
@@ -260,6 +260,9 @@ class SandboxShell:
         self.http = http
         self.url = url.rstrip("/")
         self.key = session_key
+        # Set by the first refused request. Most callers turn an error into "the check failed", so the
+        # reason has to be readable afterwards; see ``OpenHandsComputer._with_fresh_key``.
+        self.stale = False
 
     def _headers(self) -> Dict[str, str]:
         return {"X-Session-API-Key": self.key, "Accept": "application/json"}
@@ -267,6 +270,7 @@ class SandboxShell:
     async def alive(self, timeout: float = 15.0) -> Dict[str, Any]:
         resp = await self.http.get(f"{self.url}/server_info", headers=self._headers(), timeout=timeout)
         if resp.status_code == 401:
+            self.stale = True
             raise OpenHandsError("session_key_stale", "The sandbox rejected its session key")
         if resp.status_code >= 400:
             raise OpenHandsError("sandbox_not_ready", f"agent server answered HTTP {resp.status_code}")
@@ -277,6 +281,7 @@ class SandboxShell:
         resp = await self.http.post(f"{self.url}/api/bash/execute_bash_command", headers=self._headers(),
                                     json=body, timeout=httpx.Timeout(max(30.0, timeout + 30.0), connect=20.0))
         if resp.status_code == 401:
+            self.stale = True
             raise OpenHandsError("session_key_stale", "The sandbox rejected its session key")
         if resp.status_code >= 400:
             raise OpenHandsError("exec_failed", f"bash endpoint answered HTTP {resp.status_code}: {(resp.text or '')[:160]}")
@@ -343,6 +348,15 @@ class UnconfiguredComputer:
     async def ensure_tools(self) -> Dict[str, Any]:
         return {}
 
+    async def wait_for_tools(self, interval: float) -> None:
+        await asyncio.sleep(interval)
+
+
+# How long a start waits for the toolset: enough to find it complete, not enough to install it.
+TOOLS_START_WAIT_S = 10.0
+TOOLS_INSTALLING_NOTE = ("[blackthorn] this computer has just started and its command-line tools are still being "
+                         "installed. A tool that is missing now is there in a few minutes: go on with other work "
+                         "and run this again, instead of installing it yourself.")
 
 # A start that failed for one of these reasons is retried once on a fresh sandbox: the machine,
 # not the task, is what broke.
@@ -666,11 +680,16 @@ class OpenHandsComputer:
         self._state, self._error = "ON", ""
 
     async def _boot_id(self) -> str:
-        """A pod that resumed is a new boot: processes, nftables rules and /etc changes are gone."""
+        """A pod that resumed is a new boot: processes, nftables rules and /etc changes are gone.
+
+        The kernel's id belongs to the host, which can stay the same when the container is replaced.
+        With that alone the toolset counted as installed on a machine that had just lost it, so the
+        start of the container's first process is part of the answer.
+        """
         if self._shell is None:
             return ""
         try:
-            res = await self._shell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown", timeout=20)
+            res = await self._shell.exec(BOOT_ID_CMD, timeout=20)
             return str(res.get("stdout") or "").strip() or "unknown"
         except OpenHandsError:
             return ""
@@ -706,29 +725,47 @@ class OpenHandsComputer:
             except Exception as exc:  # noqa: BLE001 - the provisioner's own clone path still runs
                 log.error("capability restore failed: %s: %s", type(exc).__name__, str(exc)[:200])
         if self.tools is not None and self._privacy_ready:
-            try:
-                # The toolset belongs to the machine, not to the model: re-created here on every
-                # fresh boot so a replaced sandbox is never an empty machine. A failed install is
-                # local damage, not a reason to take away file and shell access.
-                state = await self.tools.ensure(self._shell, self._boot)
-                log.info("tools on %s: %s skills", self._boot[:8], state.get("skills"))
-                if hasattr(self.tools, "replay"):
-                    # Whatever the agent installed itself comes back too, without being asked.
-                    shell = self._shell
-
-                    async def _replay() -> None:
-                        try:
-                            done = await self.tools.replay(shell)
-                            log.info("install ledger replayed: %s", done)
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning("install replay failed: %s", type(exc).__name__)
-
-                    asyncio.create_task(_replay())
-            except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
-                log.error("tool provisioning failed: %s", type(exc).__name__)
+            # The toolset belongs to the machine, not to the model: re-created here on every
+            # fresh boot so a replaced sandbox is never an empty machine.
+            await self._start_tools(replay=True)
         elif self.tools is not None:
             log.info("tools on %s deferred until privacy is verified", self._boot[:8])
 
+    _tools_task: Optional[asyncio.Task] = None
+
+    def _tools_installing(self) -> bool:
+        return self._tools_task is not None and not self._tools_task.done()
+
+    async def _start_tools(self, *, replay: bool = False) -> None:
+        """Check the toolset, and install it beside the work instead of in front of it.
+
+        A restarted container has lost every package, and putting them back over the tunnel takes
+        minutes (measured: more than six). The start waited for all of it while holding the lock, so
+        a restart did not answer for eight minutes and the next one had to queue behind it, on a
+        computer whose network and browser were ready after forty seconds. A check that finds
+        everything present is done within the wait; an install goes on in the background.
+        """
+        shell, boot = self._shell, self._boot
+        self.tools_due = False
+
+        async def _install() -> None:
+            try:
+                state = await self.tools.ensure(shell, boot)
+                log.info("tools on %s: %s skills", boot[:8], state.get("skills"))
+            except Exception as exc:  # noqa: BLE001 - a failed install must not take the computer down
+                log.error("tool provisioning failed: %s", type(exc).__name__)
+                return
+            if replay and hasattr(self.tools, "replay"):
+                # Whatever the agent installed itself comes back too, without being asked.
+                try:
+                    log.info("install ledger replayed: %s", await self.tools.replay(shell))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("install replay failed: %s", type(exc).__name__)
+
+        if self._tools_installing():
+            self._tools_task.cancel()     # it was installing on a container that is gone
+        task = self._tools_task = asyncio.create_task(_install())
+        await asyncio.wait({task}, timeout=TOOLS_START_WAIT_S)
 
     async def _refresh_shell_key(self) -> bool:
         """Re-read the sandbox record after a resume rotated its session key.
@@ -745,6 +782,14 @@ class OpenHandsComputer:
         rec = await self.api.find(sid)
         if rec is None:
             return False
+        if str(rec.get("status") or "") in ("PAUSED", "MISSING", "ERROR"):
+            # Nothing answers there any more. Let go of it, so the next task starts the computer and
+            # the power loop takes it over when somebody else does.
+            log.info("key refresh: sandbox %s is %s; detached", sid, rec.get("status"))
+            self._sandbox, self._shell, self._netns_ok = rec, None, None
+            self._state, self._privacy_ready = "OFF", False
+            self._privacy_reason = "the computer is off"
+            return False
         key = str(rec.get("session_api_key") or "")
         url = self._agent_url(rec)
         if not key or not url:
@@ -757,19 +802,35 @@ class OpenHandsComputer:
             return False
         self._sandbox, self._shell = rec, shell
         self._netns_ok = None
+        # A new key means a restarted machine: no tunnel, no kill switch, whatever was proven before.
+        self._privacy_ready = False
+        self._privacy_reason = "the computer was restarted; its privacy layer is checked again"
         log.info("key refresh: re-attached to sandbox %s with the rotated session key", sid)
         return True
 
     async def _with_fresh_key(self, call):
-        """Await ``call()``, healing a rotated session key once instead of failing the operation."""
+        """Await ``call()``, healing a rotated session key once instead of failing the operation.
+
+        A refused key also counts when the call swallowed it. The privacy checks answer "failed" to
+        every error, so after a restart from outside this process the watchdog reported a dead tunnel
+        every 30 seconds, for ever, and the agent had no internet: nobody asked for the new key.
+        """
+        shell, refused, result = self._shell, None, None
         try:
-            return await call()
+            result = await call()
         except OpenHandsError as exc:
             if exc.code != "session_key_stale":
                 raise
-            if not await self._refresh_shell_key():
-                raise
-            return await call()
+            refused = exc
+        if refused is None and not getattr(shell, "stale", False):
+            return result
+        if self._shell is shell:                # else another caller has already renewed it
+            await self._refresh_shell_key()
+        if self._shell is None or self._shell is shell:
+            if refused is not None:
+                raise refused
+            return result
+        return await call()
 
     async def _ensure_privacy_gate(self) -> bool:
         """Run the privacy gate and record the result. Never returns True without a live pass.
@@ -778,6 +839,7 @@ class OpenHandsComputer:
         the recovery path after a resume, a dropped tunnel or a restart. The computer is set to
         ``BLOCKED`` while the gate is closed, which every tool call checks.
         """
+        was_open = bool(getattr(self, "_privacy_ready", False))
         if not getattr(self, "_privacy_required", True):
             self._privacy_ready = True
             self._privacy_reason = "privacy not required by configuration"
@@ -811,6 +873,7 @@ class OpenHandsComputer:
             if self._state == "BLOCKED":
                 self._state = "ON"
             self._error = ""
+            self.tools_due = self.tools_due or not was_open
             log.info("privacy verified on %s (%s)", self._boot[:8], self._privacy_reason)
             self._schedule_reverify()
         else:
@@ -1040,7 +1103,7 @@ class OpenHandsComputer:
     async def _privacy_check(self) -> Dict[str, Any]:
         """The layer's own check (probe, then one repair), or the bare probe of an older manager."""
         check = getattr(self.privacy, "check", None) or self.privacy.probe
-        return await check(self._shell)
+        return await self._with_fresh_key(lambda: check(self._shell))
 
     async def privacy_probe(self) -> Dict[str, Any]:
         """Is the privacy layer still up on an attached machine? Cheap enough to poll often."""
@@ -1062,6 +1125,8 @@ class OpenHandsComputer:
         if self.privacy is None or self._shell is None:
             return {"ok": False, "reason": "not attached"}
         probe = await self._privacy_check()
+        if self._shell is None:
+            return {"ok": False, "reason": self._privacy_reason}
         if not probe.get("ok"):
             log.warning("privacy probe failed (%s); closing the gate and re-applying", probe.get("detail"))
             self._privacy_ready = False
@@ -1073,7 +1138,7 @@ class OpenHandsComputer:
             return {"ok": ok, "reason": self._privacy_reason, "recovered": ok,
                     "detail": probe.get("detail")}
         try:
-            state = await self.privacy.status(self._shell)
+            state = await self._with_fresh_key(lambda: self.privacy.status(self._shell))
         except Exception as exc:  # noqa: BLE001 - an unreadable state closes the gate
             state = {"ready": False, "error": f"{type(exc).__name__}"}
         self._privacy_state = state
@@ -1133,10 +1198,7 @@ class OpenHandsComputer:
         # A redeploy cannot know when the previous process last saw work; start the idle clock now so
         # an abandoned machine is still stopped after the full window instead of never.
         if self._privacy_ready and self.tools is not None and self._shell is not None:
-            try:
-                await self.tools.ensure(self._shell, self._boot)
-            except Exception as exc:  # noqa: BLE001
-                log.error("tool provisioning on adopt failed: %s", type(exc).__name__)
+            await self._start_tools()
         self.note_activity("adopt")
         await self.ledger.open_interval(sid)
         await self._save_state()
@@ -1177,6 +1239,9 @@ class OpenHandsComputer:
                     log.warning("privacy probe closed external access: %s", self._privacy_reason)
                 else:
                     self._privacy_checked_at = time.time()
+            if self._shell is None:
+                # That question found the machine paused from outside: start it again.
+                await self.ensure_running()
             # ``network`` marks a command that is pointless, or harmful, without one: a browser started
             # in an empty namespace stays there for as long as it lives, and every page it is asked for
             # fails as an unknown host long after the computer's own network is back.
@@ -1247,6 +1312,9 @@ class OpenHandsComputer:
                 # run, while an accidental curl/git/pip cannot leave the machine.
                 wrapped = ("sudo -n unshare -n -- setpriv --reuid=10001 --regid=10001 --init-groups "
                            f"bash -c {shlex_quote(wrapped)}")
+            else:
+                # The agent writes for bash; the sandbox's own shell is /bin/sh.
+                wrapped = f"bash -c {shlex_quote(wrapped)}"
             res = await shell.exec(wrapped, timeout=min(secs, 1800))
             code = res.get("exit_code")
             if code == 0 and self.tools is not None and hasattr(self.tools, "record_command"):
@@ -1255,8 +1323,10 @@ class OpenHandsComputer:
                     await self.tools.record_command(shell, command)
                 except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail a command
                     log.warning("install ledger update failed: %s", type(exc).__name__)
-            return {"ok": code == 0, "output": str(res.get("output") or ""), "exit_code": code,
-                    "stdout": str(res.get("stdout") or "")}
+            output = str(res.get("output") or "")
+            if self._tools_installing() and re.search(r"not found|Could not get lock|Unable to locate package", output):
+                output = output.rstrip() + "\n" + TOOLS_INSTALLING_NOTE
+            return {"ok": code == 0, "output": output, "exit_code": code, "stdout": str(res.get("stdout") or "")}
         if path == "/computer/read_file":
             target = self._abs(str(payload.get("path") or ""))
             res = await shell.exec(f"base64 -w0 -- {shlex_quote(target)} 2>/dev/null; echo; echo __RC=$?", timeout=120)
@@ -1433,6 +1503,8 @@ class OpenHandsComputer:
                 raise
             await self.ledger.close_interval()
             self._state, self._shell, self._boot = "OFF", None, ""
+            if self._tools_installing():
+                self._tools_task.cancel()
             # The processes are gone with the container; nothing may be reported as verified until a
             # resumed machine has passed a fresh probe.
             self._privacy_ready = not self._privacy_required
@@ -1553,6 +1625,23 @@ class OpenHandsComputer:
         return snap
 
     # ------------------------------------------------------------------ tools
+    # Set when the network opens. A restarted machine has lost its system packages (dig, nmap, ...),
+    # and when the network opened late they were only put back at the next ten-minute check.
+    tools_due = False
+
+    async def wait_for_tools(self, interval: float, step: float = 15.0) -> None:
+        """Wait for the next toolset check: ``interval``, or less when a network has just opened.
+
+        It always sleeps first. The flag can stay set while the computer is off, and a check that
+        returns at once would then turn the caller's loop into one that never lets anything else run.
+        """
+        waited = 0.0
+        while waited < interval:
+            await asyncio.sleep(min(step, max(0.01, interval - waited)))
+            waited += step
+            if self.tools_due and self._state == "ON" and self._shell is not None:
+                return
+
     async def ensure_tools(self) -> Dict[str, Any]:
         """Re-check the toolset on a computer that is already running, and repair it if it is gone.
 
@@ -1562,6 +1651,9 @@ class OpenHandsComputer:
         """
         if self.tools is None or self._state != "ON" or self._shell is None:
             return {}
+        self.tools_due = False
+        if self._tools_installing():
+            return {"ok": False, "installed": False, "installing": True}
         try:
             check = await self.tools.healthy(self._shell)
         except Exception:  # noqa: BLE001 - an unreachable installer is a reason to install, not to stop
@@ -1614,6 +1706,8 @@ class OpenHandsComputer:
             live = await self._privacy_check()
         except Exception as exc:  # noqa: BLE001 - an unreadable probe is a closed gate
             live = {"ok": False, "detail": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        if self._shell is None:
+            return
         if not live.get("ok"):
             was_open, self._privacy_ready = self._privacy_ready, False
             self._privacy_reason = str(live.get("detail") or "privacy probe failed").strip().splitlines()[0][:300]
@@ -1626,7 +1720,7 @@ class OpenHandsComputer:
             return
         try:
             if hasattr(self.privacy, "enforce"):
-                result = await self.privacy.enforce(self._shell)
+                result = await self._with_fresh_key(lambda: self.privacy.enforce(self._shell))
             else:
                 result = {"ok": bool((await self.privacy.status(self._shell) or {}).get("ready")),
                           "reason": "verified", "state": {}}
@@ -1672,7 +1766,7 @@ class OpenHandsComputer:
         try:
             if self._shell is None or self.privacy is None:
                 return
-            verification = await self.privacy.verify(self._shell)
+            verification = await self._with_fresh_key(lambda: self.privacy.verify(self._shell))
             self._privacy_state = await self.privacy.status(self._shell)
             if verification.get("ok"):
                 log.info("privacy re-verified on %s", self._boot[:8])

@@ -93,7 +93,14 @@ wait_not_busy() {
 # Set by the control plane when it refuses the machine; cleared by the next apply. Marked with the
 # boot, because a resumed machine starts without any of this.
 QUARANTINE="$STATE_DIR/quarantined"
-quarantined() { [ "$(cat "$QUARANTINE" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" ]; }
+# Which start of this machine is it? The kernel's id belongs to the host: a container that is replaced
+# on the same host keeps it, and then the status of the dead layer still counted as "applied". The app
+# spent four minutes and more testing a tunnel that was gone before it built a new one. The start time of the
+# first process belongs to the container. privacy.py asks the same question with the same words.
+boot_id() {
+  echo "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown).$(sed 's/.*) //' /proc/1/stat 2>/dev/null | cut -d' ' -f20)"
+}
+quarantined() { [ "$(cat "$QUARANTINE" 2>/dev/null)" = "$(boot_id)" ]; }
 
 # A daemon outlives the script that started it. The fingerprint of the code it runs is recorded, so
 # an updated script replaces it instead of waiting for the next reboot.
@@ -133,6 +140,8 @@ tend_guards() {
 }
 
 # ---------------------------------------------------------------------------- config files
+first_of() { printf '%s' "${1%%,*}" | tr -d '[:space:]'; }
+
 write_configs() {
   local key="${BT_PROTON_PRIVATE_KEY:-}" addr="${BT_PROTON_ADDRESS:-10.2.0.2/32}"
   local dns="${BT_PROTON_DNS:-10.2.0.1}" peer="${BT_PROTON_PEER_PUBLIC_KEY:-}"
@@ -145,8 +154,8 @@ write_configs() {
   cat > "$WP_CONF" <<EOF
 [Interface]
 PrivateKey = $key
-Address = ${addr%%,*}
-DNS = ${dns%%,*}
+Address = $(first_of "$addr")
+DNS = $(first_of "$dns")
 
 [Peer]
 PublicKey = $peer
@@ -202,8 +211,10 @@ EOF
   fi
   chmod 600 "$TORRC"
   # A non-secret fingerprint of the whole profile, so the control plane can tell whether the
-  # machine is running the profile it configured without shipping any key material back.
-  printf '%s' "$endpoint|$peer|$addr|$dns|$MODE|$KILL" | hash_text > "$STATE_DIR/profile.id"
+  # machine is running the profile it configured without shipping any key material back. Only the
+  # first address and resolver are used, and the control plane hashes only those: with Proton's
+  # "IPv4, IPv6" lines in the profile the two never agreed, and a passing proof never counted.
+  printf '%s' "$endpoint|$peer|$(first_of "$addr")|$(first_of "$dns")|$MODE|$KILL" | hash_text > "$STATE_DIR/profile.id"
   chmod 600 "$STATE_DIR/profile.id"
   return 0
 }
@@ -233,7 +244,10 @@ install_bins() {
     fi
     tar xzf "$tmp" -C "$BIN" wireproxy && chmod 755 "$BIN/wireproxy" && rm -f "$tmp"
   fi
-  local debdir="$STATE_DIR/debs"
+  local debdir="$STATE_DIR/debs" fetched=/var/cache/blackthorn-debs
+  # The image deletes apt's own archive folder after every install (docker-clean), so the packages
+  # were gone before they could be kept and each restart downloaded them again. Fetch to our own.
+  local get="env DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives=$fetched install -y -qq"
   if ! bins_ok; then
     # A rebooted container has no tor or privoxy, and apt needs the network to fetch them. The
     # whole dependency closure is cached on the volume, because dpkg -i cannot resolve a missing
@@ -246,14 +260,17 @@ install_bins() {
     if ! bins_ok; then
       log "installing tor/privoxy from the archive"
       as_root apt-get update -qq >/dev/null 2>&1
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor privoxy iproute2 >/dev/null 2>&1
+      as_root mkdir -p "$fetched/partial"
+      as_root $get tor privoxy iproute2 >/dev/null 2>&1
       # Best effort and separate: a missing bridge transport must never stop the plain chain installing.
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq obfs4proxy >/dev/null 2>&1 || true
+      as_root $get obfs4proxy >/dev/null 2>&1 || true
+      # dig is the first thing asked for on a fresh machine; the full toolset takes minutes longer.
+      as_root $get --no-install-recommends bind9-dnsutils >/dev/null 2>&1 || true
       as_root ldconfig >/dev/null 2>&1 || true
     fi
     mkdir -p "$debdir"
     # Cache the closure, not just the two packages: whatever apt fetched is what a reboot needs.
-    as_root sh -c "cp -n /var/cache/apt/archives/*.deb '$debdir'/ 2>/dev/null" || true
+    as_root sh -c "cp -n $fetched/*.deb '$debdir'/ 2>/dev/null; rm -rf $fetched" || true
     as_root chown openhands:openhands "$debdir" 2>/dev/null || true
   fi
   if ! bins_ok; then
@@ -657,16 +674,14 @@ dns_off() { [ -f "$STATE_DIR/resolv.conf.bak" ] && as_root cp "$STATE_DIR/resolv
 
 # ---------------------------------------------------------------------------- proxy env
 write_proxy_env() {
-  local socks http
-  if [ "$MODE" = "vpn+tor" ]; then
-    socks="socks5h://127.0.0.1:$TOR_SOCKS_PORT"; http="http://127.0.0.1:$PRIVOXY_PORT"
-  else
-    socks="socks5h://127.0.0.1:$WP_SOCKS_PORT"; http="http://127.0.0.1:$WP_HTTP_PORT"
-  fi
+  local http
+  if [ "$MODE" = "vpn+tor" ]; then http="http://127.0.0.1:$PRIVOXY_PORT"; else http="http://127.0.0.1:$WP_HTTP_PORT"; fi
+  # ALL_PROXY names the same front as the others. It was a socks5h address, and httpx (with every
+  # client built on it) refuses to start at all when it sees one without the optional SOCKS package.
   cat > "$STATE_DIR/proxy.env" <<EOF
 # Sandbox proxy settings, rewritten on every apply — do not edit by hand.
-export ALL_PROXY=$socks
-export all_proxy=$socks
+export ALL_PROXY=$http
+export all_proxy=$http
 export HTTP_PROXY=$http
 export HTTPS_PROXY=$http
 export http_proxy=$http
@@ -704,7 +719,8 @@ write_installer_proxy() {
   as_root mkdir -p /etc/apt/apt.conf.d
   printf '[global]\nproxy = %s\n' "$http" | as_root tee /etc/pip.conf >/dev/null
   printf 'proxy=%s\nhttps-proxy=%s\n' "$http" "$http" | as_root tee /etc/npmrc >/dev/null
-  printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' "$http" "$http" \
+  # An install of the agent's own waits for the one that brings a fresh machine's tools back.
+  printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\nDPkg::Lock::Timeout "180";\n' "$http" "$http" \
     | as_root tee /etc/apt/apt.conf.d/99blackthorn-proxy >/dev/null
   as_root git config --system http.proxy "$http" 2>/dev/null || true
   as_root git config --system https.proxy "$http" 2>/dev/null || true
@@ -776,7 +792,7 @@ emit_status() {
   port_up "$PRIVOXY_PORT" && pv="up"
   kill_active && ks="true"
   [ "$MODE" = "vpn+tor" ] && role="exit"
-  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+  boot="$(boot_id)"
   psha="$(profile_sha)"
   pid="$(cat "$STATE_DIR/profile.id" 2>/dev/null || true)"
   exit_ip="$(exit_ip_via_tunnel)"
@@ -911,7 +927,7 @@ wait_layer() {
 # The kill switch is a kernel rule. It is proven once for the rule set, profile and boot it belongs to;
 # proving it again every ten minutes proved nothing new and took the tunnel down each time.
 failover_key() {
-  printf '%s|%s|%s' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$(profile_sha)" \
+  printf '%s|%s|%s' "$(boot_id)" "$(profile_sha)" \
     "$(as_root nft -s list table inet blackthorn 2>/dev/null | hash_text)" | hash_text
 }
 
@@ -969,7 +985,7 @@ verify_once() {
   local direct vpn tor tor_check tor_ok=false dns_ip dns_ok=false v6 failover="skipped" failover_out
   local ks=false passed=true boot webrtc="not_applicable" ice="" now i=0 vpn_after=""
   local leak=false failed=""
-  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+  boot="$(boot_id)"
   now="$(date +%s)"
   wait_layer || true
   # `-q` ignores ~/.curlrc (the installer proxy writes one) and `--noproxy '*'` ignores the
@@ -1421,7 +1437,7 @@ emit_watch() {
   resolver_ok && res="true"
   kill_active && ks="true"
   printf '{"at":%s,"boot_id":"%s","tunnel":%s,"resolver":%s,"dns_local":%s,"dns_resolves":%s,"dns":%s,"kill_switch":%s,"direct_blocked":%s,"v6_blocked":%s,"tunnel_failures":%s,"restarts":%s}\n' \
-    "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" \
+    "$(date +%s)" "$(boot_id)" \
     "$tun" "$res" "$dns" "$dnsok" "$dnsok" "$ks" \
     "$([ -z "$direct" ] && echo true || echo false)" "$([ -z "$v6" ] && echo true || echo false)" \
     "$(tunnel_fail_count)" "$(cat "$STATE_DIR/restarts" 2>/dev/null || echo 0)" > "$STATE_DIR/watch.json.tmp"
@@ -1494,11 +1510,11 @@ quarantine() {
     log "no WireGuard endpoint; installing local-only quarantine"
     apply_local_only || { log "local-only quarantine failed"; return 1; }
   fi
-  cat /proc/sys/kernel/random/boot_id > "$QUARANTINE" 2>/dev/null
+  boot_id > "$QUARANTINE" 2>/dev/null
   chmod 644 "$QUARANTINE" 2>/dev/null
   log "quarantined: output is default-deny and no resolver is configured"
   printf '{"quarantined":true,"at":%s,"boot_id":"%s"}\n' \
-    "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+    "$(date +%s)" "$(boot_id)"
 }
 
 # Cheap liveness for an external watchdog: listening sockets and the kernel rule, no network calls.
@@ -1582,7 +1598,7 @@ probe() {
   local ok=0 boot status_boot
   # A status.json from an earlier boot describes processes that are gone. Without this check a
   # resumed sandbox reports "applied" from the file alone while nothing is listening.
-  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+  boot="$(boot_id)"
   status_boot="$(sed -n 's/.*"boot_id": *"\([^"]*\)".*/\1/p' "$STATUS" 2>/dev/null)"
   [ "$boot" = "$status_boot" ] || { echo "status is from another boot"; ok=1; }
   quarantined && { echo "quarantined by the control plane"; ok=1; }

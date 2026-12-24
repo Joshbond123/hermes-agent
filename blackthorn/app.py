@@ -363,7 +363,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                         raise
                     except Exception as exc:  # noqa: BLE001 - the loop must outlive any single failure
                         log.error("toolset check failed: %s", type(exc).__name__)
-                    await asyncio.sleep(interval)
+                    await bt.power.wait_for_tools(interval)
 
             async def _computer_privacy_loop() -> None:
                 """Keep the privacy layer up for the life of the process, whatever the API key.

@@ -36,6 +36,10 @@ log = logging.getLogger("blackthorn.privacy")
 ASSET_DIR = Path(__file__).resolve().parent / "computer_assets" / "privacy"
 REMOTE_DIR = "/workspace/privacy"
 REMOTE_SCRIPT = f"{REMOTE_DIR}/privacy.sh"
+# One start of one container: the host's boot id and the start time of the container's first process.
+# privacy.sh writes the same text (``boot_id``) into every report it makes.
+BOOT_ID_CMD = ('echo "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown).'
+               '$(sed \'s/.*) //\' /proc/1/stat 2>/dev/null | cut -d" " -f20)"')
 MODES = ("vpn", "vpn+tor")
 # Tor is the exit by default: every outbound connection from the computer leaves through a Tor
 # circuit, carried over the Proton tunnel (vpn+tor), so the exit a site sees is a Tor exit and the
@@ -146,7 +150,8 @@ class PrivacyManager:
         elif not 1 <= int(match.group(1)) <= 65535:
             problems.append("the endpoint port is outside 1-65535")
         try:
-            ipaddress.ip_network(address, strict=False)
+            # Proton writes an IPv4 and an IPv6 address on one line; the tunnel uses the first.
+            ipaddress.ip_network(address.split(",")[0].strip(), strict=False)
         except ValueError:
             problems.append("the tunnel address must be a CIDR such as 10.2.0.2/32")
         try:
@@ -444,7 +449,10 @@ class PrivacyManager:
         else:
             reason = state.get("error") or "the privacy layer is not verified"
         # A live layer whose proof merely expired needs a fresh probe, not a restart of the tunnel.
-        if state.get("applied") and state.get("ok") and not state.get("verified") \
+        # A layer whose processes or kernel rule are gone is rebuilt, not measured: the leak test waits
+        # minutes for a tunnel that nobody is starting, and it holds the lock the rebuild needs.
+        dead = any(sign in str(probe.get("detail") or "") for sign in ("kill switch absent", "another boot"))
+        if state.get("applied") and state.get("ok") and not state.get("verified") and not dead \
                 and state.get("profile_matches", True):
             try:
                 # A layer applied moments ago may still be coming up: give it the settle window
@@ -671,9 +679,9 @@ class PrivacyManager:
         ]
 
     async def _boot(self, shell: Any) -> str:
-        """The kernel boot id, so a status file from a previous boot can be told apart."""
+        """This start of the machine, so a status file from an earlier one can be told apart."""
         try:
-            res = await shell.exec("cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown", timeout=20)
+            res = await shell.exec(BOOT_ID_CMD, timeout=20)
             return str(res.get("stdout") or "").strip()
         except Exception:  # noqa: BLE001 - an unreadable boot id must not become a false "active"
             return ""
@@ -743,6 +751,11 @@ class PrivacyManager:
                         "the probe is not fresh for this boot and profile")}
 
     async def status(self, shell: Any) -> Dict[str, Any]:
+        # The computer panel decides by "configured" what it says. It was missing here, so a machine
+        # with a verified VPN and Tor was shown as having no profile and no network.
+        return {**await self._status(shell), "configured": self.configured}
+
+    async def _status(self, shell: Any) -> Dict[str, Any]:
         if shell is None:
             return dict(self._applied)
         data = await self._read_json(shell, "status.json")
@@ -1117,11 +1130,16 @@ class PrivacyManager:
         # restarted gets three seconds. The explanation is printed only when the command fails: it
         # used to be appended to the output of every command, and a file transfer that read the
         # command's last line as a number broke on it.
-        return ("_bt_wait() { [ -r /workspace/privacy/proxy.env ] || return 1; "
+        #
+        # /dev/tcp belongs to bash. The sandbox runs commands with /bin/sh, which has no such file, so
+        # the test failed on a healthy chain: every command lost three seconds and its proxy, and each
+        # one that failed for any reason was told that the privacy chain is down.
+        return ("_bt_up() { bash -c \"exec 3<>/dev/tcp/127.0.0.1/$1\" 2>/dev/null; }; "
+                "_bt_wait() { [ -r /workspace/privacy/proxy.env ] || return 1; "
                 "_bt_p=$(sed -n 's|^export HTTP_PROXY=http://127.0.0.1:||p' /workspace/privacy/proxy.env | head -1); "
                 "for _bt_i in 1 2 3 4 5 6; do "
-                "(exec 3<>\"/dev/tcp/127.0.0.1/${_bt_p:-8118}\") 2>/dev/null && return 0; sleep 0.5; done; return 1; }; "
-                "if (exec 3<>/dev/tcp/127.0.0.1/8118) 2>/dev/null || _bt_wait; then "
+                "_bt_up ${_bt_p:-8118} && return 0; sleep 0.5; done; return 1; }; "
+                "if _bt_up 8118 || _bt_wait; then "
                 "[ -r /workspace/privacy/proxy.env ] && set -a && . /workspace/privacy/proxy.env && set +a; "
                 "else trap '[ $? -eq 0 ] || echo \"[blackthorn] the privacy chain is down: its local proxy is not "
                 "listening, so no proxy was exported. If this command needed the internet, that is why it "

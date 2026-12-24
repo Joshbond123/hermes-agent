@@ -270,7 +270,12 @@ async def _browse_start(ctx: ToolContext) -> Dict[str, Any]:
             probe = await _browse_send(ctx, {"action": "status"}, timeout=60)
             if probe and probe.get("ok"):
                 return {"ok": True, "status": probe}
-        return await _browse_launch(ctx)
+        started = await _browse_launch(ctx)
+        # A machine that was restarted, or ran out of memory, took the starting browser with it.
+        return await _browse_launch(ctx) if started.get("gone") else started
+
+
+BROWSE_GONE = "__browser_process_gone__"
 
 
 async def _browse_launch(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, Any]:
@@ -282,17 +287,21 @@ async def _browse_launch(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, A
     command = (f"mkdir -p {REMOTE_BIN} {os.path.dirname(BROWSE_SOCKET)} {SCREENSHOT_DIR} && "
                f"{{ mv -f {BROWSE_LOG} {BROWSE_LOG}.1 2>/dev/null; true; }} && "
                f"nohup env -u LD_PRELOAD python3 {REMOTE_BIN}/browse.py serve {options} "
-               f"> {BROWSE_LOG} 2>&1 & echo started")
+               f"> {BROWSE_LOG} 2>&1 & echo started pid=$!")
     await _sync_browse_script(ctx, force=True)
     # Never without a network: the browser would keep the empty one for as long as it lives.
-    await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": ".",
-                                               "network": True}, timeout=120.0, idempotent=False)
+    launched = await ctx.computer.call("/computer/exec", {"command": command, "timeout_seconds": 60, "cwd": ".",
+                                                          "network": True}, timeout=120.0, idempotent=False)
+    pid = re.search(r"started pid=(\d+)", str(launched.get("output") or ""))
+    # Is it still there? A process that ended without a word used to be waited for until the deadline,
+    # seven minutes, and every other page the agent asked for queued behind that wait.
+    alive = (f"; grep -qs browse.py /proc/{pid.group(1)}/cmdline || echo {BROWSE_GONE}") if pid else ""
     deadline = time.monotonic() + wait_s
     delay = 2.0
     while time.monotonic() < deadline:
         await asyncio.sleep(delay)
         log = await ctx.computer.call("/computer/exec",
-                                      {"command": f"tail -c 4000 {BROWSE_LOG} 2>/dev/null",
+                                      {"command": f"tail -c 4000 {BROWSE_LOG} 2>/dev/null{alive}",
                                        "timeout_seconds": 20, "cwd": "."},
                                       timeout=60.0, idempotent=True)
         failure = _daemon_ready_failure(str(log.get("output") or ""))
@@ -304,6 +313,8 @@ async def _browse_launch(ctx: ToolContext, wait_s: float = 420.0) -> Dict[str, A
             return {"ok": True, "status": probe}
         if probe and probe.get("error_kind") not in (None, "no_session"):
             return {"ok": False, "error": probe.get("error") or "browser session failed to start"}
+        if BROWSE_GONE in str(log.get("output") or ""):
+            return {"ok": False, "gone": True, "error": "the browser process ended while it was starting"}
     return {"ok": False, "error": "the browser session did not start in time"}
 
 

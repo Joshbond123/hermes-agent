@@ -42,6 +42,14 @@ def test_manifest_matches_the_tree():
     assert status["drift"] == [] and status["extra"] == [], status
 
 
+def test_a_local_database_is_not_part_of_the_release(tmp_path):
+    folder = tmp_path / "blackthorn"
+    folder.mkdir()
+    for name in ("app.py", "blackthorn-dev.sqlite3", "blackthorn-dev.sqlite3-wal"):
+        (folder / name).write_text("")
+    assert list(version.file_hashes(tmp_path)) == ["blackthorn/app.py"]
+
+
 def test_entrypoint_has_no_overlay_and_no_network_bootstrap():
     """blackthorn_start.py must only start the app: no downloading, extracting or hashing code into the checkout."""
     import ast

@@ -346,10 +346,10 @@ async def test_the_exec_prefix_does_not_export_a_proxy_that_is_not_listening():
     from blackthorn.privacy import PrivacyManager
 
     prefix = PrivacyManager.env_prefix()
-    assert "/dev/tcp/127.0.0.1/8118" in prefix, "the prefix must test the proxy before exporting it"
+    assert "if _bt_up 8118 " in prefix, "the prefix must test the proxy before exporting it"
     assert "is not listening" in prefix, "and it must say what is wrong when it is down"
     # it is still valid shell that runs the rest of the command
-    res = subprocess.run(["bash", "-c", prefix + "echo BODY_RAN"], capture_output=True, text=True)
+    res = subprocess.run(["sh", "-c", prefix + "echo BODY_RAN"], capture_output=True, text=True)
     assert res.returncode == 0 and "BODY_RAN" in res.stdout
     # A command that worked says nothing: the notice used to be the last line of every output, and a
     # file transfer that read that line as a byte count failed on it.

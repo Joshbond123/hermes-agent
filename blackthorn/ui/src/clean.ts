@@ -110,6 +110,8 @@ export function privacy(v: unknown): PrivacyStatus {
   const p = row(v)
   return {
     ...flat(p, ['verification', 'profile']),
+    // Older servers name it only inside the profile.
+    configured: typeof p.configured === 'boolean' ? p.configured : row(p.profile).configured === true,
     verification: isRow(p.verification) ? { ...p.verification, age_s: optNum(p.verification.age_s) } : undefined,
     components: rows(p.components).map((c) => ({ name: str(c.name), status: str(c.status), detail: str(c.detail) })),
   } as PrivacyStatus

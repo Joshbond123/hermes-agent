@@ -69,6 +69,18 @@ def test_status_degrades_instead_of_raising_on_garbage_probe():
     state = asyncio.run(pm.status(shell))
     assert state["applied"] is True
     assert isinstance(state.get("components"), list)
+    assert state["configured"] is True, "without it the panel says that no VPN profile exists"
+    assert asyncio.run(pm.status(FakeShell()))["configured"] is True      # nothing applied yet
+    assert asyncio.run(PrivacyManager().status(shell))["configured"] is False
+
+
+@pytest.mark.parametrize("address,valid", [
+    ("10.2.0.2/32", True), ("10.2.0.2/32, 2a07:b944::2:2/128", True), ("", True), ("not an address", False),
+])
+def test_the_address_line_is_accepted_the_way_proton_writes_it(address, valid):
+    pm = PrivacyManager(proton_private_key="k" * 43 + "=", proton_peer_public_key="p" * 43 + "=",
+                        proton_endpoint="149.22.82.55:51820", proton_address=address)
+    assert pm.valid is valid, pm.profile_problems()
 
 
 def test_ensure_reports_success_even_when_the_report_breaks(monkeypatch):
