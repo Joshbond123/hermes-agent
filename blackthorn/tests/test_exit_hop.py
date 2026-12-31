@@ -506,6 +506,69 @@ def test_probe_rejects_a_candidate_that_does_not_answer_the_echo(monkeypatch, tm
     assert exit_hop.probe("socks5", "192.0.2.1", 1080, ("127.0.0.1", 9050)) is None
 
 
+def test_public_proxy_lists_are_off_by_default(monkeypatch):
+    monkeypatch.delenv(exit_hop.PUBLIC_LISTS_ENV, raising=False)
+    monkeypatch.setattr(exit_hop, "http_get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("network used")))
+    assert exit_hop.load_candidates(("127.0.0.1", 9050), 10) == []
+
+
+def test_an_old_pool_is_discarded_before_it_can_be_used(tmp_path):
+    path = tmp_path / "exit_hop.json"
+    path.write_text(json.dumps({"entries": [{"kind": "socks5", "host": "192.0.2.1", "port": 1080,
+                                               "exit_ip": "203.0.113.10"}]}))
+    pool = exit_hop.Pool(str(path))
+    assert pool.entries == [], "the old IP-echo-only admission policy is not trusted"
+    pool.save()
+    assert exit_hop.Pool(str(path)).entries == []
+
+
+def test_a_public_pool_is_not_reused_after_opt_in_is_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv(exit_hop.PUBLIC_LISTS_ENV, "1")
+    path = tmp_path / "exit_hop.json"
+    pool = exit_hop.Pool(str(path))
+    pool.entries = [{"host": "192.0.2.1", "port": 1080, "exit_ip": "203.0.113.10",
+                     "tls_verified": True}]
+    pool.save()
+    monkeypatch.delenv(exit_hop.PUBLIC_LISTS_ENV)
+    assert exit_hop.Pool(str(path)).entries == []
+
+
+@pytest.mark.parametrize("body,intercept", [(b"OK", False), (b"203.0.113.10", True)])
+def test_probe_rejects_a_false_echo_or_an_intercepting_tls_proxy(monkeypatch, body, intercept):
+    import ssl
+
+    class FakeSocket:
+        def __init__(self, response):
+            self.response = response
+
+        def settimeout(self, _timeout):
+            return None
+
+        def sendall(self, _data):
+            return None
+
+        def recv(self, _size):
+            response, self.response = self.response, b""
+            return response
+
+        def close(self):
+            return None
+
+    response = (b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+                + b"\r\n\r\n" + body)
+
+    class Context:
+        def wrap_socket(self, sock, server_hostname):
+            if intercept and server_hostname != exit_hop.ECHO_HOST:
+                raise ssl.SSLCertVerificationError(1, "self-signed certificate in certificate chain")
+            return sock
+
+    monkeypatch.setattr(exit_hop, "dial_tor", lambda *a, **k: FakeSocket(response))
+    monkeypatch.setattr(exit_hop, "proxy_connect", lambda *a: None)
+    monkeypatch.setattr(ssl, "create_default_context", lambda: Context())
+    assert exit_hop.probe("socks5", "192.0.2.1", 1080, ("127.0.0.1", 9050)) is None
+
+
 def test_the_hop_cannot_stall_the_machine():
     """Every wait a hop adds is a wait the machine's own traffic pays."""
     assert exit_hop.DIAL_TIMEOUT <= 6, "a dead proxy must be abandoned quickly"

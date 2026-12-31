@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""The last hop of the chain: a local SOCKS5 front whose traffic leaves through Tor *and then* a
-proxy, so the address a site sees is neither the machine, nor the Proton uplink, nor a Tor exit.
+"""The last hop of the chain: a local SOCKS5 front whose traffic leaves through Tor, optionally
+followed by an explicitly trusted proxy. Public proxy lists are disabled by default because they
+can intercept TLS; a proxy must pass strict IP-echo and certificate checks before it is used.
+Without a verified proxy, the same front carries traffic directly through Tor.
 
-    client -> exit_hop (127.0.0.1:8120) -> Tor SOCKS (9050) -> Proton tunnel -> public proxy -> site
+    client -> exit_hop (127.0.0.1:8120) -> Tor SOCKS (9050) -> Proton tunnel -> [trusted proxy] -> site
 
 Why it is built this way. The owner asked for ``Proton -> Tor -> WARP``. WARP cannot follow Tor:
 Tor answers SOCKS5 ``UDP ASSOCIATE`` with ``rep=0x07`` (TCP only) and WARP's transports are UDP only
@@ -12,18 +14,15 @@ the same architecture with an available last hop: the exit belongs to the proxy 
 What this process does:
 
 * ``serve``   — a SOCKS5 server for the machine's own tools. Each connection is dialed to Tor, then
-  the Tor exit is asked to reach the chosen public proxy, then the proxy is asked for the real
-  destination. The proxy never learns the machine's address (it sees a Tor exit) and the destination
-  never learns the Tor exit (it sees the proxy).
-* ``refresh`` — downloads the public lists, probes each candidate **through the live Tor circuit**
-  and keeps only the ones that answer with an IP echo. Verification is the only admission test.
+  an explicitly trusted proxy, when one passed verification, is asked for the real destination.
+* ``refresh`` — probes explicitly configured exits **through the live Tor circuit**. Public lists
+  require the explicit ``BT_ALLOW_PUBLIC_EXITS=1`` opt-in and the same strict TLS checks.
 * ``rotate``  — move to the next verified exit proxy. A rotation that keeps the same exit address is
   reported as no change, never as a rotation.
 * ``status``  — what the chain currently is, in JSON, for the privacy layer and the dashboard.
 
-Public proxies come and go, so the pool is re-probed on a timer and a failed proxy is dropped on
-first use. If no proxy verifies, ``serve`` keeps working as a plain Tor front and says so: a broken
-hop must never take the machine's internet away.
+If no proxy verifies, ``serve`` keeps working as a plain Tor front and says so: a broken or
+intercepting hop must never take the machine's internet away or weaken TLS.
 """
 
 from __future__ import annotations
@@ -42,6 +41,22 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 STATE_DEFAULT = "/workspace/privacy/exit_hop.json"
+# Pool files written before strict TLS admission are not trusted. They are discarded once and
+# rebuilt by probe(); this prevents an intercepting proxy from being used before its first recheck.
+POOL_POLICY = 3
+# A proxy can answer the IP-echo correctly and still terminate TLS for another site. Check the
+# handshake against independent destinations before admitting it or keeping it in the pool.
+TLS_CHECK_HOSTS = ("github.com", "www.google.com")
+# Public lists are not a trust boundary for HTTPS. They are off unless the owner explicitly opts in;
+# the strict probes above still apply if they do. This also prevents a large, slow proxy sweep from
+# competing with the machine's own Tor circuits.
+PUBLIC_LISTS_ENV = "BT_ALLOW_PUBLIC_EXITS"
+
+
+def public_lists_enabled() -> bool:
+    return os.environ.get(PUBLIC_LISTS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 # An owner-supplied exit, comma separated: "host:port:kind" or "socks5://host:port". A paid or
 # self-hosted proxy is stable where a public list is not, so these are probed first, kept at the
 # front of the pool, and never thrown away by a single failure.
@@ -358,7 +373,16 @@ class Pool:
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
-            self.entries = [e for e in data.get("entries") or [] if e.get("host") and e.get("port")]
+            entries = data.get("entries") or []
+            # A pool saved by the old, IP-echo-only admission policy may contain a proxy that
+            # intercepts TLS. Do not route even one connection through it before a fresh probe.
+            if int(data.get("tls_policy") or 0) < POOL_POLICY:
+                entries = []
+            else:
+                if data.get("public_exits") and not public_lists_enabled():
+                    entries = [e for e in entries if e.get("pinned")]
+                entries = [e for e in entries if e.get("tls_verified") is not False]
+            self.entries = [e for e in entries if e.get("host") and e.get("port")]
             self.updated = float(data.get("updated") or 0)
             self.resting = bool(data.get("resting"))
             # The index is part of the state: a rotation that is not written down is reported as
@@ -379,6 +403,7 @@ class Pool:
             with self._save_lock:
                 with open(tmp, "w", encoding="utf-8") as handle:
                     json.dump({"updated": self.updated, "index": self.index, "resting": self.resting,
+                               "tls_policy": POOL_POLICY, "public_exits": public_lists_enabled(),
                                "entries": self.entries}, handle)
                 os.replace(tmp, self.path)
             # The hop may run as root while the panel and the shell read this file as the agent
@@ -416,25 +441,30 @@ class Pool:
     def current(self) -> Optional[Dict[str, Any]]:
         self._reload_if_changed()
         with self.lock:
-            if not self.entries:
+            entries = [e for e in self.entries if e.get("tls_verified") is not False]
+            if not entries:
                 return None
-            return self.entries[self.index % len(self.entries)]
+            return entries[self.index % len(entries)]
 
     def rotate(self) -> Optional[Dict[str, Any]]:
         with self.lock:
-            if len(self.entries) < 2:
-                return self.entries[0] if self.entries else None
-            self.index = (self.index + 1) % len(self.entries)
-            entry = self.entries[self.index]
+            entries = [e for e in self.entries if e.get("tls_verified") is not False]
+            if len(entries) < 2:
+                return entries[0] if entries else None
+            entry = entries[(self.index + 1) % len(entries)]
+            # Keep the persisted index tied to the full pool, including any failed pinned entry
+            # that is retained for a later revalidation but is not currently routable.
+            self.index = self.entries.index(entry)
         self.save()
         return entry
 
     def choices(self, count: int) -> List[Dict[str, Any]]:
-        """The exit in use and the ones that would follow it, without repeating any."""
+        """The usable exit in use and the ones that would follow it, without repeating any."""
         self._reload_if_changed()
         with self.lock:
-            total = 0 if self.resting else len(self.entries)
-            return [self.entries[(self.index + i) % total] for i in range(min(count, total))]
+            entries = [e for e in self.entries if e.get("tls_verified") is not False]
+            total = 0 if self.resting else len(entries)
+            return [entries[(self.index + i) % total] for i in range(min(count, total))]
 
     def strike(self, entry: Dict[str, Any]) -> None:
         """Count one failure: the exit goes to the back of the pool, and out of it the second time.
@@ -565,8 +595,32 @@ def http_get(url: str, tor: Tuple[str, int], timeout: float = 45.0) -> str:
     return out.decode("utf-8", "ignore")
 
 
-def probe(kind: str, host: str, port: int, tor: Tuple[str, int]) -> Optional[Dict[str, Any]]:
-    """Is this candidate usable *from a Tor exit*, and what address does it give us?"""
+def _tls_handshake(kind: str, proxy_host: str, proxy_port: int, tor: Tuple[str, int],
+                   destination: str) -> socket.socket:
+    """Open a verified TLS connection through one candidate, or close and raise."""
+    import ssl
+
+    sock = dial_tor(tor, proxy_host, proxy_port, timeout=PROBE_TIMEOUT)
+    try:
+        proxy_connect(sock, kind, destination, 443)
+        sock.settimeout(PROBE_TIMEOUT)
+        return ssl.create_default_context().wrap_socket(sock, server_hostname=destination)
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def probe(kind: str, host: str, port: int, tor: Tuple[str, int], *, strict: bool = True) -> Optional[Dict[str, Any]]:
+    """Is this candidate usable *from a Tor exit*, and what address does it give us?
+
+    The IP echo alone is not enough: an intercepting proxy can return a plausible address there
+    while presenting its own certificate for GitHub or Google. Strict probes therefore require a
+    real IP response and verified TLS handshakes to independent HTTPS destinations. A failed
+    candidate is simply not admitted; the serving loop uses its Tor fallback.
+    """
     sock = None
     started = time.time()
     try:
@@ -584,11 +638,31 @@ def probe(kind: str, host: str, port: int, tor: Tuple[str, int]) -> Optional[Dic
             if not chunk:
                 break
             data += chunk
-        body = data.split(b"\r\n\r\n", 1)[-1].strip()
-        if body and len(body) < 40:
-            return {"kind": kind, "host": host, "port": port, "exit_ip": body.decode().strip(),
-                    "verified_at": int(time.time()), "latency_ms": int((time.time() - started) * 1000)}
-    except Exception:  # noqa: BLE001 - a dead candidate is the normal case
+        head, separator, body = data.partition(b"\r\n\r\n")
+        if not separator or b" 200" not in head.split(b"\r\n", 1)[0]:
+            return None
+        # "OK", HTML, and other short bodies are not IP-echo proofs. In particular, never admit a
+        # proxy because it happened to answer the probe with a three-byte status body.
+        import ipaddress
+
+        try:
+            ipaddress.ip_address(body.decode("ascii").strip())
+        except (ValueError, UnicodeDecodeError):
+            return None
+        latency_ms = int((time.time() - started) * 1000)
+        try:
+            sock.close()
+        except OSError:
+            pass
+        sock = None
+        if strict:
+            for destination in TLS_CHECK_HOSTS:
+                checked = _tls_handshake(kind, host, port, tor, destination)
+                checked.close()
+        return {"kind": kind, "host": host, "port": port, "exit_ip": body.decode("ascii").strip(),
+                "verified_at": int(time.time()), "latency_ms": latency_ms,
+                "tls_verified": bool(strict)}
+    except Exception:  # noqa: BLE001 - a dead or intercepting candidate is the normal case
         return None
     finally:
         if sock is not None:
@@ -625,7 +699,9 @@ def admit(kind: str, host: str, port: int, tor: Tuple[str, int]) -> Optional[Dic
     one is what a client would get.
     """
     yield_to_clients()
-    if not probe(kind, host, port, tor):
+    # The first exchange pays for a new circuit and measures the client-visible latency. The second
+    # one is the strict admission check: IP echo plus verified TLS to independent destinations.
+    if not probe(kind, host, port, tor, strict=False):
         return None
     result = probe(kind, host, port, tor)
     return result if in_time(result) else None
@@ -669,7 +745,9 @@ def configured_exits() -> List[Tuple[str, str, int]]:
 
 
 def load_candidates(tor: Tuple[str, int], limit: int) -> List[Tuple[str, str, int]]:
-    """Candidate ``(kind, host, port)`` tuples from the public lists."""
+    """Candidate ``(kind, host, port)`` tuples from the public lists, when explicitly enabled."""
+    if not public_lists_enabled():
+        return []
     import concurrent.futures as futures
 
     candidates: List[Tuple[str, str, int]] = []
@@ -754,7 +832,7 @@ def refresh(pool: Pool, tor: Tuple[str, int], limit: int = MAX_CANDIDATES,
             # A pinned exit that does not answer is still kept: it is the owner's, and a transient
             # failure is not a reason to forget it.
             pinned.append({"kind": kind, "host": host, "port": port, "exit_ip": "",
-                           "verified_at": 0, "pinned": True})
+                           "verified_at": 0, "pinned": True, "tls_verified": False})
     if pinned or found:
         # Fastest first among the new ones; what was already in use stays in front of them.
         pool.merge(sorted(found, key=lambda e: int(e.get("latency_ms") or 0)), front=pinned)
@@ -1089,11 +1167,12 @@ def serve(listen: Tuple[str, int], tor: Tuple[str, int], pool: Pool) -> int:
 
 def status(pool: Pool) -> Dict[str, Any]:
     current = None if pool.resting else pool.current()
+    usable = [e for e in pool.entries if e.get("tls_verified") is not False]
     return {
         "ok": True, "mode": "tor+proxy" if current else "tor", "resting": pool.resting,
         "exit_layer": "proxy" if current else "tor",
         "current": current or {},
-        "pool": len(pool.entries),
+        "pool": len(usable),
         "pool_updated": int(pool.updated),
         "note": ("the last hop is the proxy above: sites see its address, not the machine's, not the "
                  "Proton uplink and not a Tor exit" if current else

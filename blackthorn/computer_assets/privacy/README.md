@@ -185,10 +185,12 @@ one-hop circuit every minute and excludes one that builds none, for twelve hours
 guard answers. With one such guard in use a new connection took a median of 7.6 s and a third failed;
 without it 0.4 s. `sudo python3 /workspace/privacy/tor_guard.py check` shows the current state.
 
-**The proxy hop steps aside when it is slow.** An exit proxy is admitted only if it answers within
-2.5 s through the live chain. When every exit has just failed, traffic ends at the Tor exit until one
-of them answers in time again, and `exit_layer` in the status says so. A proxy of your own in
-`BLACKTHORN_EXIT_PROXIES` is always tried first.
+**The proxy hop is fail-closed for TLS.** Public proxy lists are off by default: an IP-echo answer
+is not proof that a proxy will not intercept another site's certificate. An explicitly enabled or
+owner-supplied exit must return a real IP echo and complete verified TLS handshakes to independent
+HTTPS destinations before it is used. When no such exit is available, traffic ends at the Tor exit;
+`exit_layer` in the status says so. A proxy of your own in `BLACKTHORN_EXIT_PROXIES` is tried first,
+and public-list discovery requires the explicit `BT_ALLOW_PUBLIC_EXITS=1` opt-in.
 
 The platform's runtime starts before this layer exists and opens its own TLS connections to its
 controller without using the proxy. The firewall sends those to a local relay (`tunnel_proxy.py`,
