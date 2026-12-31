@@ -323,7 +323,12 @@ button.tool-line:hover { color: var(--text); }
 .cs-btn svg { width: 18px; height: 18px; color: var(--muted); }
 .cs-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--off); flex: none; }
 .tone-ok > .cs-dot { background: var(--ok); } .tone-warn > .cs-dot { background: var(--warn); animation: pulse 1.4s infinite; } .tone-bad > .cs-dot { background: var(--bad); }
+.privacy-btn.direct > .cs-dot { background: var(--ok); }
+.privacy-btn.protected > .cs-dot { background: var(--warn); }
+.privacy-btn:disabled { opacity: 0.55; }
 .cs-icon { display: none; }
+.privacy-btn .cs-icon { display: block; }
+@media (max-width: 899px) { .privacy-btn .cs-dot { display: none; } }
 .cs-hours { color: var(--muted); font-variant-numeric: tabular-nums; }
 
 /* ------------------------------------------------------------------ GPU and computer panels */

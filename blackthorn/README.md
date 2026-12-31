@@ -37,28 +37,28 @@ is no overlay, no download-and-extract step, and no credential in the repository
 | `devcontainer/blackthorn_agent.py` (in the computer repo) | the in-codespace agent: authenticated exec/files/info over the outbound channel |
 | `blackthorn/ui/` | **UI source** (React + TypeScript + Vite) — `blackthorn/static/` is its committed, hashed build |
 
-## Sandbox privacy gate
+## Sandbox network modes
 
-The OpenHands computer is treated as unusable until its network identity is measured and proven.
-`blackthorn/privacy.py` ships `computer_assets/privacy/` into the sandbox and exposes
-`status`, `verify`, `ensure`, `enforce`, `quarantine` and `env_prefix`. The default path is Proton
-WireGuard; Tor is kept as the DNS transport, not the traffic exit, because Tor exits are publicly
-listed and widely refused. `vpn+tor` remains available per account.
+Direct networking is the default. The header's network button switches between direct access and
+optional Proton WireGuard + Tor; the choice is saved and survives a redeploy. Direct mode removes
+Blackthorn's proxy, DNS redirect, installer proxy and kill-switch restrictions so Android SDK,
+Google Maven and other direct downloads can use the sandbox's real network. It does **not** provide
+VPN, Tor, identity masking or a no-leak guarantee.
 
-`OpenHandsComputer` records the sandbox boot id, re-applies and re-verifies on start, resume and
-adopt, sets `BLOCKED` when the gate cannot be opened, refuses every tool call in that state, and
-quarantines the sandbox (default-deny output, no resolver) if recovery fails. The panel, the header
-banner and `/api/computer/privacy` report only measured values; "verified" is never inferred from
-a configuration file. `BLACKTHORN_PRIVACY_REQUIRED=0` is the single opt-out for a machine with no
-profile. The proof is bound to the exact profile (`profile_id`, a hash of endpoint, peer key,
-address, DNS, mode and kill-switch setting): changing any of them invalidates the old verdict and
-forces a re-apply. The same rule applies to every account and every newly added OpenHands API key,
-because the gate lives on the computer, not on the key.
+When the owner enables protected mode, `blackthorn/privacy.py` ships `computer_assets/privacy/`
+into the sandbox and exposes `status`, `verify`, `ensure`, `enforce`, `quarantine` and `env_prefix`.
+The protected path records the sandbox boot id, re-applies and re-verifies on start, resume and
+adopt, sets `BLOCKED` when the gate cannot be opened, and quarantines the sandbox if recovery fails.
+The panel and `/api/computer/privacy` report measured values; "verified" is never inferred from a
+configuration file. The proof is bound to the exact profile (`profile_id`): changing the endpoint,
+peer key, address, DNS, mode or kill-switch setting invalidates the old verdict.
 
-Configure the profile in Render's secret environment as `PROTON_WG_PRIVATE_KEY`,
+Configure a profile in Render's secret environment as `PROTON_WG_PRIVATE_KEY`,
 `PROTON_WG_PEER_PUBLIC_KEY`, `PROTON_WG_ENDPOINT`, `PROTON_WG_ADDRESS` (default `10.2.0.2/32`) and
-`PROTON_WG_DNS` (default `10.2.0.1`); `BLACKTHORN_PRIVACY_MODE` selects `vpn` (default) or
-`vpn+tor`. Without a profile the gate stays closed. Details and the measured identifier table live
+`PROTON_WG_DNS` (default `10.2.0.1`). `BLACKTHORN_PRIVACY_MODE` selects `vpn` or `vpn+tor` for the
+optional protected route. `BLACKTHORN_PRIVACY_REQUIRED=1` can request protected mode for a
+development deployment; the saved header choice takes precedence. Without a profile, protected mode
+cannot be enabled and direct mode remains available. Details and the measured identifier table live
 in `blackthorn/computer_assets/privacy/README.md`.
 
 ## Deployment contract (Render)

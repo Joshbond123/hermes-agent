@@ -62,6 +62,7 @@ class FakeOpenHandsComputer:
         self.api = FakeSandboxAPI(sandbox_id, "RUNNING" if state == "ON" else "PAUSED")
         self.capabilities = None
         self.privacy = None
+        self._privacy_mode = "vpn+tor"
         self.checkpoint = None
         self.ledger = _FakeLedger()
         self.calls: List[Dict[str, Any]] = []
@@ -168,11 +169,23 @@ class FakeOpenHandsComputer:
         return snap
 
     async def privacy_status(self) -> Dict[str, Any]:
-        return {"configured": True, "applied": self._state == "ON", "mode": "vpn+tor",
-                "verified": self._state == "ON", "ready": self._state == "ON",
-                "kill_switch": True, "wireproxy": "up", "tor": "up", "privoxy": "up",
-                "exit_ip": "198.51.100.7", "tor_exit_ip": "203.0.113.9", "dns": "127.0.0.1:5353",
-                "endpoint": "198.51.100.1:51820"}
+        direct = self._privacy_mode == "direct"
+        state = {"configured": True, "applied": self._state == "ON" and not direct,
+                 "mode": self._privacy_mode, "verified": self._state == "ON" and not direct,
+                 "ready": self._state == "ON" and not direct,
+                 "privacy_required": not direct, "privacy_enabled": not direct,
+                 "network_mode": self._privacy_mode, "direct_network": direct,
+                 "root_ready": self._state == "ON", "root_scope": "sandbox",
+                 "kill_switch": not direct, "wireproxy": "up" if not direct else "down",
+                 "tor": "up" if not direct else "down", "privoxy": "up" if not direct else "down",
+                 "exit_ip": "198.51.100.7" if not direct else "",
+                 "tor_exit_ip": "203.0.113.9" if not direct else "",
+                 "dns": "127.0.0.1:5353" if not direct else "direct",
+                 "endpoint": "198.51.100.1:51820"}
+        if direct:
+            state.update({"privacy_ready": True, "local_ready": self._state == "ON",
+                          "external_ready": True, "external_blocked": False, "blocked": False})
+        return state
 
     async def privacy_verify(self) -> Dict[str, Any]:
         return {"ok": True, "direct_egress": "blocked", "vpn_exit_ip": "198.51.100.7",
@@ -180,9 +193,8 @@ class FakeOpenHandsComputer:
                 "ipv6_egress": "blocked", "kill_switch": True, "kill_switch_failover": "held"}
 
     async def set_privacy_mode(self, mode: str) -> Dict[str, Any]:
-        state = await self.privacy_status()
-        state["mode"] = mode
-        return state
+        self._privacy_mode = mode
+        return await self.privacy_status()
 
 
 class _FakeLedger:

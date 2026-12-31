@@ -366,7 +366,7 @@ def create_app(settings: Optional[Settings] = None, *, services: Optional[Servic
                     await bt.power.wait_for_tools(interval)
 
             async def _computer_privacy_loop() -> None:
-                """Keep the privacy layer up for the life of the process, whatever the API key.
+                """Maintain the optional protected route; direct mode skips this work.
 
                 The layer runs inside the sandbox, so it dies with a resumed or replaced container
                 and with any process that is killed. The in-sandbox watchdog covers a live session;

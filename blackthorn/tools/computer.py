@@ -490,7 +490,7 @@ def specs() -> list[ToolSpec]:
     return [
         ToolSpec("job_status", "Check a background job started by run_command: RUNNING, EXITED (with exit code) or LOST, plus the latest output.",
                  SCHEMAS["job_status"], job_status, timeout=90.0, describe=lambda a: str(a.get("job_id") or "")),
-        ToolSpec("run_command", "Run a bash command on the Linux computer (Python, git, package installs). Git clones/fetches are managed so a long operation returns a job id instead of being killed. Use background=true or a timeout over 300s for an immediate background job.",
+        ToolSpec("run_command", "Run a bash command on the Linux sandbox (Python, git, package installs). The agent user has passwordless root inside the sandbox via sudo -n; use it for package installation or root network commands. Git clones/fetches are managed so a long operation returns a job id instead of being killed. Use background=true or a timeout over 300s for an immediate background job.",
                  SCHEMAS["run_command"], run_command, timeout=3660.0, kind="exec", describe=lambda a: f"$ {a.get('command', '')}"),
         ToolSpec("list_files", "List a remote workspace directory.", SCHEMAS["list_files"], list_files,
                  timeout=45.0, describe=lambda a: str(a.get("path") or ".")),

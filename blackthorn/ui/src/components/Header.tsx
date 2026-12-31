@@ -2,7 +2,7 @@ import type { ColabView } from '../colab'
 import type { ComputerView } from '../computer'
 import type { KaggleView } from '../kaggle'
 import type { ModelsView } from '../models'
-import { ComputerButton, ComputerPanel } from './ComputerPanel'
+import { ComputerButton, ComputerPanel, PrivacyButton } from './ComputerPanel'
 import { GpuPanel } from './GpuPanel'
 import { useFiles } from '../files'
 import { ComposeIcon, FolderIcon, MenuIcon } from './Icons'
@@ -39,6 +39,7 @@ export function Header({ title, sidebarOpen, onToggleSidebar, onNew, computer, c
       <h1 className="title" data-testid="chat-title" title={title}>{title || 'New chat'}</h1>
       <div className="header-actions">
         <GpuPanel kaggle={kaggle} colab={colab} open={gpuOpen} onToggle={onToggleGpu} onClose={onCloseGpu} />
+        <PrivacyButton computer={computer} />
         <div className="rel">
           <ComputerButton computer={computer} open={computerOpen} onToggle={onToggleComputer} />
           {computerOpen && <ComputerPanel computer={computer} onClose={onCloseComputer} />}

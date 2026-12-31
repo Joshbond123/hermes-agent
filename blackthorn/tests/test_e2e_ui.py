@@ -368,7 +368,7 @@ async def test_layout_has_no_horizontal_overflow_and_controls_fit(pages, ui_stac
     await page.wait_for_selector(DONE, timeout=15000)
     overflow = await page.evaluate("() => [document.documentElement.scrollWidth, innerWidth, document.body.scrollWidth]")
     assert overflow[0] <= overflow[1] and overflow[2] <= overflow[1], overflow          # the page itself never scrolls sideways
-    for tid in ("sidebar-toggle", "computer-button", "composer-input", "send"):
+    for tid in ("sidebar-toggle", "privacy-toggle", "computer-button", "composer-input", "send"):
         box = await page.get_by_test_id(tid).bounding_box()
         assert box is not None and box["x"] >= -1 and box["x"] + box["width"] <= width + 1, (tid, box)
         assert box["y"] >= 0 and box["y"] + box["height"] <= height + 1, (tid, box)
@@ -447,6 +447,27 @@ async def test_computer_button_panel_state_and_no_secrets(pages, ui_stack):
     await page.get_by_test_id("computer-panel").wait_for()
     await page.mouse.click(600, 500)                                            # click outside closes it
     await page.wait_for_function("() => !document.querySelector('[data-testid=computer-panel]')")
+
+
+async def test_header_privacy_toggle_switches_direct_and_protected(pages, ui_stack):
+    await ui_stack.power.set_privacy_mode("direct")
+    page = await pages.new()
+    toggle = page.get_by_test_id("privacy-toggle")
+    await page.wait_for_function("() => (document.querySelector('[data-testid=privacy-toggle]')?.innerText || '').includes('Direct network')")
+    assert await toggle.get_attribute("aria-pressed") == "false"
+
+    await toggle.click()  # direct -> optional VPN + Tor
+    await page.wait_for_function("() => (document.querySelector('[data-testid=privacy-toggle]')?.innerText || '').includes('Privacy on')")
+    assert await toggle.get_attribute("aria-pressed") == "true"
+
+    await toggle.click()  # protected -> direct, the header's manual off switch
+    await page.wait_for_function("() => (document.querySelector('[data-testid=privacy-toggle]')?.innerText || '').includes('Direct network')")
+    await page.get_by_test_id("computer-button").click()
+    await page.get_by_test_id("privacy-direct-note").wait_for()
+    direct_note = await page.get_by_test_id("privacy-direct-note").inner_text()
+    assert "no privacy or leak-free guarantee" in direct_note
+    assert "identity masking" in direct_note
+    assert "Direct network" in await page.get_by_test_id("privacy-state").inner_text()
 
 
 async def test_computer_power_state_follows_the_real_sandbox(pages, ui_stack):

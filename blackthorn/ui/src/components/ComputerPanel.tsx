@@ -1,6 +1,6 @@
 import { idleText, summarize, type ComputerView } from '../computer'
 import type { PrivacyStatus } from '../types'
-import { MonitorIcon } from './Icons'
+import { GlobeIcon, LockIcon, MonitorIcon } from './Icons'
 import { Popover } from './Menu'
 
 const STATE_TEXT: Record<string, string> = {
@@ -30,6 +30,37 @@ export function ComputerButton({ computer, open, onToggle }: { computer: Compute
   )
 }
 
+/** The header toggle is a network-mode control, not a claim that a leak test ran. */
+export function privacyIsDirect(computer: ComputerView): boolean {
+  return computer.status?.privacy_required === false || computer.status?.network_mode === 'direct' ||
+    computer.privacy?.privacy_required === false || computer.privacy?.mode === 'direct' ||
+    computer.privacy?.direct_network === true
+}
+
+export function PrivacyButton({ computer }: { computer: ComputerView }) {
+  const direct = privacyIsDirect(computer)
+  const known = Boolean(computer.status || computer.privacy)
+  const label = !known ? 'Network mode' : direct ? 'Direct network' : 'Privacy on'
+  return (
+    <button
+      type="button"
+      className={`cs-btn privacy-btn ${direct ? 'direct' : 'protected'}`}
+      onClick={() => void computer.setMode(direct ? 'vpn+tor' : 'direct')}
+      disabled={!known || computer.busy !== null}
+      aria-pressed={!direct}
+      aria-label={direct ? 'Turn on privacy with VPN and Tor' : 'Turn off privacy and use direct network'}
+      title={direct
+        ? 'Direct network: VPN, Tor, identity masking and the kill switch are off. Click to enable VPN + Tor.'
+        : 'Privacy on: VPN + Tor and the kill switch. Click to use direct network.'}
+      data-testid="privacy-toggle"
+    >
+      {direct ? <GlobeIcon className="cs-icon" /> : <LockIcon className="cs-icon" />}
+      <span className="cs-dot" aria-hidden />
+      <span className="cs-label">{computer.busy === 'mode' ? 'Changing…' : label}</span>
+    </button>
+  )
+}
+
 function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
   return (
     <div className="cs-kv">
@@ -43,10 +74,30 @@ function PrivacyBody({ privacy, busy, onVerify, onMode, starting = false }: {
   privacy: PrivacyStatus | null
   busy: ComputerView['busy']
   onVerify: () => void
-  onMode: (mode: 'vpn' | 'vpn+tor') => void
+  onMode: (mode: 'direct' | 'vpn' | 'vpn+tor') => void
   starting?: boolean
 }) {
   if (!privacy) return <p className="muted small">Reading the privacy layer…</p>
+  if (privacy.mode === 'direct' || privacy.privacy_required === false || privacy.direct_network === true) {
+    return (
+      <>
+        <div className="cs-pill tone-ok" data-testid="privacy-state">Direct network · privacy off</div>
+        <p className="cs-note" data-testid="privacy-direct-note">
+          VPN, Tor, DNS tunneling, identity masking and the kill switch are disabled. Traffic uses the sandbox&apos;s
+          direct connection; no privacy or leak-free guarantee is claimed.
+        </p>
+        <div className="cs-grid">
+          <div><div className="cs-kv-label">Network</div><div className="cs-kv-value">Direct</div></div>
+          <div><div className="cs-kv-label">Root</div><div className="cs-kv-value">{privacy.root_ready ? 'passwordless · sandbox only' : 'checking…'}</div></div>
+        </div>
+        <div className="cs-actions">
+          <button type="button" className="btn ghost" onClick={() => onMode('vpn+tor')} disabled={busy !== null} data-testid="privacy-enable">
+            Turn on VPN + Tor
+          </button>
+        </div>
+      </>
+    )
+  }
   if (!privacy.configured) {
     return (
       <p className="muted small" data-testid="privacy-state">
@@ -182,7 +233,7 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
       <div className="cs-panel-head" style={{ marginTop: 14 }}>
         <div>
           <div className="cs-panel-title">Privacy</div>
-          <div className="muted small">applied on every boot, to every sandbox</div>
+          <div className="muted small">optional VPN + Tor · direct network is the default</div>
         </div>
       </div>
       <PrivacyBody privacy={privacy} busy={busy} starting={computer.status?.state === 'STARTING'} onVerify={() => void computer.verifyLeaks()} onMode={(m) => void computer.setMode(m)} />
@@ -197,8 +248,8 @@ export function ComputerPanel({ computer, onClose }: { computer: ComputerView; o
       )}
 
       <p className="muted small">
-        A task starts the computer by itself and pauses it after three hours without work. Pausing never deletes
-        files: the workspace, installed packages and privacy configuration survive, so unfinished work resumes.
+        A task starts the computer by itself and pauses it after {window} without work. Pausing never deletes
+        files: the workspace, installed packages and network configuration survive, so unfinished work resumes.
       </p>
       {status?.agent_using && (
         <p className="cs-note">A task is using the computer, so it will not be paused until the task finishes.</p>

@@ -1081,8 +1081,28 @@ class PrivacyManager:
         return state
 
     async def off(self, shell: Any) -> Dict[str, Any]:
-        res = await self._run(shell, "off", timeout=120)
-        return {"ok": res["ok"], "stopped": True}
+        """Turn the optional privacy layer off without requiring a configured VPN profile.
+
+        A direct-mode sandbox can be brand new and have no privacy scripts yet. Ship just the
+        lifecycle script in that case; the full profile is not needed to remove a stale kill
+        switch, DNS override or installer proxy. The script itself is the same one used by the
+        protected path, so both modes have identical cleanup behavior.
+        """
+        if shell is None:
+            return {"ok": False, "stopped": False, "error": "not attached"}
+        # Serialize cleanup with apply/mode changes. Otherwise an in-flight protected apply can
+        # reinstall the kill switch immediately after off() has removed it.
+        async with self._lock:
+            try:
+                script = (ASSET_DIR / "privacy.sh").read_text()
+                remote = await self._remote_digests(shell, ("privacy.sh",))
+                if remote.get("privacy.sh") != hashlib.sha256(script.encode()).hexdigest():
+                    await self._put(shell, f"{self.remote_dir}/privacy.sh", script, mode=0o755)
+                res = await self._run(shell, "off", timeout=120)
+                return {"ok": res["ok"], "stopped": res["ok"], "output": res.get("output") or "",
+                        "error": res.get("error") or ""}
+            except Exception as exc:  # noqa: BLE001 - the caller reports a cleanup failure, not a crash
+                return {"ok": False, "stopped": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
     async def quarantine(self, shell: Any) -> Dict[str, Any]:
         """Emergency fail-closed: default-deny output and no resolver on the sandbox.

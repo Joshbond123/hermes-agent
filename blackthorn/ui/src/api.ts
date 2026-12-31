@@ -80,7 +80,7 @@ export const api = {
     restart: () => request<{ ok: boolean }>('/api/computer/restart', { method: 'POST', timeoutMs: 480000 }),
     privacy: () => request<unknown>('/api/computer/privacy', { timeoutMs: 60000 }).then(clean.privacy),
     verify: () => request<unknown>('/api/computer/privacy/verify', { method: 'POST', timeoutMs: 420000 }).then(clean.privacy),
-    setMode: (mode: 'vpn' | 'vpn+tor') =>
+    setMode: (mode: 'direct' | 'vpn' | 'vpn+tor') =>
       request<unknown>('/api/computer/privacy/mode', { method: 'POST', ...json({ mode }), timeoutMs: 420000 }).then(clean.privacy),
   },
   files: {

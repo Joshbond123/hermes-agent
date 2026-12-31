@@ -76,8 +76,10 @@ The control plane treats that file as the only proof:
 - The watchdog probes every 120s, re-verifies when the proof expires, and re-applies on failure.
 - When recovery does not produce a pass, `quarantine` removes the resolver and installs the
   default-deny policy, so the machine has no egress until a later apply and verify succeed.
-- `BLACKTHORN_PRIVACY_REQUIRED=0` is the only way to run a computer without this gate, and it is
-  for a development machine that has no WireGuard profile at all.
+- Direct networking is the default and is selected by the header toggle. It removes the proxy,
+  DNS redirect, installer proxy and kill-switch restrictions, but provides no VPN/Tor or no-leak
+  guarantee. `BLACKTHORN_PRIVACY_REQUIRED=1` requests the protected gate for a development
+  deployment; a saved header choice takes precedence.
 
 ## Identifiers: local versus remote
 

@@ -15,7 +15,7 @@ export interface ComputerView {
   stop: () => Promise<void>
   restart: () => Promise<void>
   verifyLeaks: () => Promise<void>
-  setMode: (mode: 'vpn' | 'vpn+tor') => Promise<void>
+  setMode: (mode: 'direct' | 'vpn' | 'vpn+tor') => Promise<void>
 }
 
 /**
@@ -105,12 +105,17 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
     setBusy('verify')
     try {
       const result = await api.computer.verify()
-      setVerify(result)
-      setPrivacy(result)
-      const passed = result.ok === true || result.passed === true || result.ready === true
-      notify(passed ? 'info' : 'error', passed
-        ? 'Leak test passed: traffic exits through the privacy layer and direct egress is blocked.'
-        : `Leak test did not pass${result.error ? `: ${result.error}` : ''}. External network access stays blocked; local operations remain available.`)
+      if (result.skipped === true && result.direct_network === true) {
+        setVerify(null)
+        notify('info', 'Direct network is selected. VPN, Tor and identity masking are off, so the protected-mode leak test is not applicable; no leak-free guarantee is claimed.')
+      } else {
+        setVerify(result)
+        setPrivacy(result)
+        const passed = result.ok === true || result.passed === true || result.ready === true
+        notify(passed ? 'info' : 'error', passed
+          ? 'Leak test passed: traffic exits through the privacy layer and direct egress is blocked.'
+          : `Leak test did not pass${result.error ? `: ${result.error}` : ''}. External network access stays blocked; local operations remain available.`)
+      }
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'The leak test could not run.')
     } finally {
@@ -119,12 +124,18 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
     }
   }, [notify, refresh])
 
-  const setMode = useCallback(async (mode: 'vpn' | 'vpn+tor') => {
+  const setMode = useCallback(async (mode: 'direct' | 'vpn' | 'vpn+tor') => {
     setBusy('mode')
     try {
       const next = await api.computer.setMode(mode)
       setPrivacy(next)
-      if (next.ready === false) {
+      if (mode === 'direct') {
+        if (next.error) {
+          notify('error', `Direct mode was selected, but the old privacy cleanup is incomplete: ${next.error}`)
+        } else {
+          notify('info', 'Privacy is off. The sandbox is using direct network access; VPN, Tor, identity masking and the kill switch are disabled.')
+        }
+      } else if (next.ready === false) {
         notify('error', `Mode changed but privacy did not verify: ${next.error || 'see the panel'}. External network access stays blocked; local operations remain available.`)
       } else {
         notify('info', mode === 'vpn+tor' ? 'Traffic now leaves through Proton VPN and then Tor.' : 'Traffic now leaves through Proton VPN.')
@@ -134,6 +145,7 @@ export function useComputer(panelOpen: boolean, notify: (kind: 'info' | 'error',
       notify('error', err instanceof ApiError ? err.message : 'The privacy mode could not be changed.')
     } finally {
       setBusy(null)
+      void refresh()
     }
   }, [notify, refresh])
 

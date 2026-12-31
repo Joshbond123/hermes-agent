@@ -471,6 +471,8 @@ def _restarted(machine, privacy):
     http = httpx.AsyncClient(transport=httpx.MockTransport(machine.answer))
     computer = oc.OpenHandsComputer(http, machine, privacy=privacy)
     computer._sandbox_id, computer._state, computer._privacy_ready = "sb", "ON", True
+    # These cases exercise the protected-mode recovery gate, not the new direct default.
+    computer._privacy_required = True
     computer._shell = oc.SandboxShell(http, "https://agent.example", "old")
     return computer
 

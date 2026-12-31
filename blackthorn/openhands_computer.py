@@ -67,6 +67,16 @@ PRIVACY_REOPEN_EVERY_S = 60.0
 # PIP_USER + PYTHONUSERBASE puts them in /workspace/.local, which Python adds to sys.path itself.
 PERSIST_PREFIX = ("export PIP_USER=1 PYTHONUSERBASE=/workspace/.local "
                   "PATH=/workspace/.local/bin:$PATH; ")
+# Direct mode is the default network path. Do not source the privacy layer's proxy file here: a
+# stale file must never turn a working direct connection into a connection to a dead loopback port.
+# NO_PROXY='*' also covers tools which read only the environment and ignore the shell's unset.
+DIRECT_PREFIX = ("unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy "
+                 "LD_PRELOAD LD_AUDIT BT_UNAME_NODENAME; "
+                 "export NO_PROXY='*' no_proxy='*'; ")
+PRIVACY_PREF_KEY = "blackthorn_privacy_preference"
+# The agent runs as openhands in the OpenHands image. This rule is written only inside that sandbox;
+# it never changes the host or the deployment container.
+ROOT_SUDOERS_RULE = "openhands ALL=(ALL:ALL) NOPASSWD: ALL"
 # A request the agent makes must not name the product or the sandbox. Kept in sync with the UA that
 # identity.sh exports for shell commands.
 GENERIC_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -260,6 +270,9 @@ class SandboxShell:
         self.http = http
         self.url = url.rstrip("/")
         self.key = session_key
+        # Direct mode is enforced here as well as in /computer/exec: provisioning and browser
+        # bootstrap sometimes call the shell directly instead of going through the dispatcher.
+        self.direct = False
         # Set by the first refused request. Most callers turn an error into "the check failed", so the
         # reason has to be readable afterwards; see ``OpenHandsComputer._with_fresh_key``.
         self.stale = False
@@ -277,6 +290,8 @@ class SandboxShell:
         return resp.json()
 
     async def exec(self, command: str, *, timeout: float = 60.0) -> Dict[str, Any]:
+        if self.direct:
+            command = DIRECT_PREFIX + command
         body = {"command": command, "timeout": int(max(1, min(timeout, 1800)))}
         resp = await self.http.post(f"{self.url}/api/bash/execute_bash_command", headers=self._headers(),
                                     json=body, timeout=httpx.Timeout(max(30.0, timeout + 30.0), connect=20.0))
@@ -322,7 +337,10 @@ class UnconfiguredComputer:
     async def status(self) -> Dict[str, Any]:
         return {"state": "OFF", "name": "", "error": self.reason, "agent_using": False,
                 "agent_connected": False, "idle_seconds": 0, "idle_stop_seconds": IDLE_STOP_S,
-                "workspace": LOGICAL_ROOT, "provider": "OpenHands sandbox"}
+                "workspace": LOGICAL_ROOT, "provider": "OpenHands sandbox",
+                "privacy_required": False, "privacy_enabled": False, "network_mode": "direct",
+                "privacy_ready": False, "privacy_verified": False, "root_ready": False,
+                "root_scope": "sandbox", "external_ready": False, "external_blocked": False}
 
     async def lifecycle_snapshot(self) -> Dict[str, Any]:
         return await self.status()
@@ -347,6 +365,19 @@ class UnconfiguredComputer:
 
     async def ensure_tools(self) -> Dict[str, Any]:
         return {}
+
+    async def privacy_status(self) -> Dict[str, Any]:
+        return {"configured": False, "applied": False, "verified": False, "ready": False,
+                "mode": "direct", "privacy_required": False, "privacy_enabled": False,
+                "network_mode": "direct", "direct_network": True, "external_ready": False,
+                "privacy_ready": False, "privacy_verified": False, "local_ready": False,
+                "external_blocked": False, "blocked": False,
+                "root_ready": False, "root_scope": "sandbox", "error": self.reason}
+
+    async def set_privacy_mode(self, mode: str) -> Dict[str, Any]:
+        if mode == "direct":
+            return await self.privacy_status()
+        raise OpenHandsError("privacy_unconfigured", self.reason)
 
     async def wait_for_tools(self, interval: float) -> None:
         await asyncio.sleep(interval)
@@ -466,7 +497,8 @@ class OpenHandsComputer:
     def __init__(self, http: httpx.AsyncClient, api: SandboxAPI, *, store: Any = None,
                  workspace: str = LOGICAL_ROOT, idle_stop_s: int = IDLE_STOP_S, busy: Any = None,
                  sandbox_id: str = "", checkpoint: Optional[CheckpointStore] = None, privacy: Any = None,
-                 sandbox_spec: str = "", tools: Any = None, browser_bundle: Any = None):
+                 sandbox_spec: str = "", tools: Any = None, browser_bundle: Any = None,
+                 privacy_required: Optional[bool] = None):
         self.http = http
         self.api = api
         self.store = store
@@ -482,6 +514,7 @@ class OpenHandsComputer:
         self.key_pool = None
         self.ledger = UsageLedger(store)
         self._lock = asyncio.Lock()
+        self._preference_lock = asyncio.Lock()
         self._inflight = 0
         self._runs = 0
         self._last_activity = time.time()
@@ -494,13 +527,25 @@ class OpenHandsComputer:
         self._boot = ""                     # boot id the privacy stack was applied to
         self._restored = False
         self._created_at = 0.0
-        # Fail closed: the computer is not "ready" until the privacy layer has passed a live probe
-        # on this boot. Set BLACKTHORN_PRIVACY_REQUIRED=0 only for a development machine that has no
-        # WireGuard profile at all.
-        self._privacy_required = (os.environ.get("BLACKTHORN_PRIVACY_REQUIRED") or "1").strip() not in ("0", "false", "no")
-        self._privacy_ready = not self._privacy_required
-        self._privacy_reason = "not checked yet" if self._privacy_required else "privacy not required by configuration"
+        # Direct networking is the default. The old environment variable remains an explicit way to
+        # request protected mode, and a saved header choice (below) takes precedence over both.
+        if privacy_required is not None:
+            required = bool(privacy_required)
+        else:
+            raw = os.environ.get("BLACKTHORN_PRIVACY_REQUIRED")
+            if raw is None:
+                raw = os.environ.get("BLACKTHORN_PRIVACY_DEFAULT") or "0"
+            required = raw.strip().lower() not in ("0", "false", "no", "off")
+        self._privacy_required = required
+        self._privacy_ready = not required
+        self._privacy_reason = ("not checked yet" if required else
+                                "direct network; privacy is off")
         self._privacy_checked_at = 0.0
+        self._privacy_preference_loaded = False
+        self._privacy_off_boot = ""
+        self._privacy_off_result: Dict[str, Any] = {}
+        self._root_ready = False
+        self._root_boot = ""
         self._reverify_task: Optional[asyncio.Task] = None
         # A dead sandbox is replaced, never kept: the id, the reason and the count are reported.
         self._replaced: List[Dict[str, Any]] = []
@@ -518,6 +563,17 @@ class OpenHandsComputer:
         except Exception:  # noqa: BLE001 - an unknown run state must never block a stop decision
             return True
 
+    def _direct_cleanup_failed(self) -> bool:
+        """Whether the selected direct route still has an unfinished privacy cleanup."""
+        if getattr(self, "_privacy_required", True):
+            return False
+        result = getattr(self, "_privacy_off_result", {}) or {}
+        return bool(result) and result.get("ok") is not True
+
+    def _network_ready(self) -> bool:
+        """Network readiness, including the direct-mode cleanup result (not a privacy verdict)."""
+        return bool(getattr(self, "_privacy_ready", False)) and not self._direct_cleanup_failed()
+
     def agent_using(self) -> bool:
         return self._busy()
 
@@ -527,6 +583,92 @@ class OpenHandsComputer:
         self._last_activity = time.time()
         if reason:
             self._last_reason = reason
+
+    async def _load_privacy_preference(self) -> None:
+        """Load the owner's manual network choice once per application process.
+
+        There is no saved choice on a new installation, so the constructor's direct default remains
+        in force. An explicit environment setting still works for development and protected-mode
+        deployments; once the header is used, the saved choice wins over environment defaults.
+        """
+        if getattr(self, "_privacy_preference_loaded", False):
+            return
+        if not hasattr(self, "_preference_lock"):
+            self._preference_lock = asyncio.Lock()
+        async with self._preference_lock:
+            if getattr(self, "_privacy_preference_loaded", False):
+                return
+            raw = ""
+            if getattr(self, "store", None) is not None:
+                try:
+                    raw = await self.store.get_setting(PRIVACY_PREF_KEY) or ""
+                except Exception as exc:  # noqa: BLE001 - a settings outage must not disable networking
+                    log.warning("privacy preference could not be read: %s", type(exc).__name__)
+            if raw:
+                try:
+                    saved = json.loads(raw)
+                    enabled = saved.get("enabled")
+                    if isinstance(enabled, bool):
+                        self._privacy_required = enabled
+                    mode = str(saved.get("mode") or "")
+                    if getattr(self, "privacy", None) is not None and mode in ("vpn", "vpn+tor"):
+                        self.privacy.mode = mode
+                except (TypeError, ValueError, AttributeError):
+                    log.warning("ignoring an unreadable saved privacy preference")
+            # Old fixtures and embedders sometimes allocate the class without __init__. Preserve
+            # their protected-mode behavior; real constructors always set the direct default.
+            self._privacy_required = getattr(self, "_privacy_required", True)
+            self._privacy_ready = not self._privacy_required
+            self._privacy_reason = ("privacy enabled; waiting for verification" if self._privacy_required
+                                    else "direct network; privacy is off")
+            self._privacy_preference_loaded = True
+
+    async def _save_privacy_preference(self, *, enabled: bool, mode: str) -> None:
+        self._privacy_preference_loaded = True
+        if getattr(self, "store", None) is None:
+            return
+        try:
+            await self.store.set_setting(PRIVACY_PREF_KEY, json.dumps({"enabled": enabled, "mode": mode}))
+        except Exception as exc:  # noqa: BLE001 - the running mode still changes; report persistence failure
+            log.warning("privacy preference could not be saved: %s", type(exc).__name__)
+
+    async def _ensure_root_access(self) -> bool:
+        """Ensure passwordless root for the agent user, inside this sandbox only.
+
+        The OpenHands image already grants sudo to its agent user. Re-applying our small sudoers
+        fragment makes that guarantee explicit on a replaced image and gives the status API a real
+        answer instead of inferring root access from a successful package install.
+        """
+        shell = getattr(self, "_shell", None)
+        if shell is None:
+            return False
+        shell.direct = not getattr(self, "_privacy_required", True)
+        boot = getattr(self, "_boot", "") or "attached"
+        if getattr(self, "_root_ready", False) and getattr(self, "_root_boot", "") == boot:
+            return True
+        rule = shlex_quote(ROOT_SUDOERS_RULE)
+        command = (f"printf '%s\\n' {rule} | sudo -n tee /etc/sudoers.d/99-blackthorn-agent >/dev/null "
+                   "&& sudo -n chmod 440 /etc/sudoers.d/99-blackthorn-agent && sudo -n true")
+        try:
+            result = await shell.exec(command, timeout=30)
+            self._root_ready = result.get("exit_code") == 0
+        except Exception as exc:  # noqa: BLE001 - root status is useful, but must not crash a boot
+            self._root_ready = False
+            log.warning("sandbox root check failed: %s", type(exc).__name__)
+        self._root_boot = boot
+        if not self._root_ready:
+            log.warning("passwordless sandbox root is not available on this boot")
+        return self._root_ready
+
+    async def _stop_browser_session(self) -> None:
+        """A browser daemon keeps its launch-time proxy; do not leave it on the old mode."""
+        if getattr(self, "_shell", None) is None:
+            return
+        try:
+            # The bracket prevents this command's own command line from matching the pattern.
+            await self._shell.exec("pkill -f '[b]rowse.py serve' >/dev/null 2>&1 || true", timeout=30)
+        except Exception:  # noqa: BLE001 - a mode change must still succeed if no browser exists
+            pass
 
     def run_started(self) -> None:
         self._runs += 1
@@ -652,6 +794,8 @@ class OpenHandsComputer:
         The ``session_api_key`` rotates on every resume, so the key always comes from the record just
         read; a stale one answers 401 and is re-read once before giving up.
         """
+        if not hasattr(self, "_privacy_required"):
+            self._privacy_required = True
         sid = str(rec.get("id") or self._sandbox_id)
         self._sandbox_id, self._sandbox = sid, rec
         url = self._agent_url(rec)
@@ -659,6 +803,7 @@ class OpenHandsComputer:
         if not url or not key:
             raise OpenHandsError("sandbox_incomplete", "OpenHands did not expose an agent server for this sandbox")
         shell = SandboxShell(self.http, url, key)
+        shell.direct = not self._privacy_required
         deadline = time.time() + max(20.0, min(timeout, 180.0))
         while True:
             try:
@@ -674,9 +819,16 @@ class OpenHandsComputer:
                         key = str(fresh.get("session_api_key") or key)
                         url = self._agent_url(fresh) or url
                         shell = SandboxShell(self.http, url, key)
+                        shell.direct = not self._privacy_required
                 await asyncio.sleep(2.0)
         self._shell = shell
         self._netns_ok = None
+        self._privacy_off_boot = ""
+        self._privacy_off_result = {}
+        self._root_ready = False
+        self._privacy_ready = not self._privacy_required
+        self._privacy_reason = ("direct network; privacy is off" if not self._privacy_required
+                                else "the computer was restarted; its privacy layer is checked again")
         self._state, self._error = "ON", ""
 
     async def _boot_id(self) -> str:
@@ -703,6 +855,9 @@ class OpenHandsComputer:
             self._restored = True
             log.info("checkpoint restore on new sandbox: %s", "ok" if restored.get("ok") else restored.get("error"))
         self._boot = await self._boot_id()
+        # Root is a property of the sandbox, not of the privacy route. Establish it before any
+        # package installer or network command is handed to the agent.
+        await self._ensure_root_access()
         # Privacy comes before anything else that touches the network. A failure is recorded and the
         # caller refuses to mark the computer ready; it is never swallowed into "usable anyway".
         await self._ensure_privacy_gate()
@@ -776,6 +931,8 @@ class OpenHandsComputer:
         ``privacy_verify`` while a fresh client with the current key could run commands - the machine
         was up and the app simply never looked again. One re-read rebuilds the shell in place.
         """
+        if not hasattr(self, "_privacy_required"):
+            self._privacy_required = True       # legacy object.__new__ fixtures are protected mode
         sid = self._sandbox_id
         if not sid:
             return False
@@ -787,14 +944,20 @@ class OpenHandsComputer:
             # the power loop takes it over when somebody else does.
             log.info("key refresh: sandbox %s is %s; detached", sid, rec.get("status"))
             self._sandbox, self._shell, self._netns_ok = rec, None, None
-            self._state, self._privacy_ready = "OFF", False
-            self._privacy_reason = "the computer is off"
+            self._state = "OFF"
+            self._privacy_ready = not self._privacy_required
+            self._privacy_reason = ("the computer is off; direct network resumes on the next command"
+                                    if not self._privacy_required else "the computer is off")
+            self._privacy_off_boot = ""
+            self._privacy_off_result = {}
+            self._root_ready = False
             return False
         key = str(rec.get("session_api_key") or "")
         url = self._agent_url(rec)
         if not key or not url:
             return False
         shell = SandboxShell(self.http, url, key)
+        shell.direct = not self._privacy_required
         try:
             await shell.alive(timeout=20.0)
         except OpenHandsError as exc:
@@ -803,8 +966,13 @@ class OpenHandsComputer:
         self._sandbox, self._shell = rec, shell
         self._netns_ok = None
         # A new key means a restarted machine: no tunnel, no kill switch, whatever was proven before.
-        self._privacy_ready = False
-        self._privacy_reason = "the computer was restarted; its privacy layer is checked again"
+        # Direct mode does not need a privacy proof, but still needs its stale proxy cleanup repeated.
+        self._privacy_ready = not self._privacy_required
+        self._privacy_reason = ("direct network; privacy is off" if not self._privacy_required
+                                else "the computer was restarted; its privacy layer is checked again")
+        self._privacy_off_boot = ""
+        self._privacy_off_result = {}
+        self._root_ready = False
         log.info("key refresh: re-attached to sandbox %s with the rotated session key", sid)
         return True
 
@@ -839,10 +1007,46 @@ class OpenHandsComputer:
         the recovery path after a resume, a dropped tunnel or a restart. The computer is set to
         ``BLOCKED`` while the gate is closed, which every tool call checks.
         """
+        if not hasattr(self, "_privacy_required"):
+            self._privacy_required = True
+        if getattr(self, "_shell", None) is not None:
+            self._shell.direct = not self._privacy_required
         was_open = bool(getattr(self, "_privacy_ready", False))
-        if not getattr(self, "_privacy_required", True):
+        if not getattr(self, "_privacy_required", False):
+            # Direct mode is not a failed privacy check. It deliberately skips enforce/verify and
+            # removes the old route once per boot so stale proxies and kill-switch rules cannot
+            # reintroduce the network restriction.
             self._privacy_ready = True
-            self._privacy_reason = "privacy not required by configuration"
+            if not self._direct_cleanup_failed():
+                self._privacy_reason = "direct network; privacy is off"
+            self._privacy_checked_at = time.time()
+            self.tools_due = bool(getattr(self, "tools_due", False)) or not was_open
+            boot = getattr(self, "_boot", "")
+            if (getattr(self, "_shell", None) is not None and getattr(self, "privacy", None) is not None
+                    and getattr(self, "_privacy_off_boot", "") != boot):
+                try:
+                    result = await self._with_fresh_key(lambda: self.privacy.off(self._shell))
+                    self._privacy_off_result = result
+                    if result.get("ok"):
+                        # A failed cleanup must be retried on the next command, not cached as a
+                        # successful boot merely because the attempt happened.
+                        self._privacy_off_boot = boot
+                        self._privacy_reason = "direct network; privacy is off"
+                        self._error = ""
+                    else:
+                        self._privacy_off_boot = ""
+                        self._privacy_reason = ("direct network cleanup incomplete: " +
+                                                str(result.get("error") or result.get("output") or "unknown")[:200])
+                        self._error = self._privacy_reason
+                        log.warning("direct-mode privacy cleanup failed: %s", self._privacy_reason)
+                except Exception as exc:  # noqa: BLE001 - direct commands still get a chance to run
+                    self._privacy_off_result = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+                    self._privacy_off_boot = ""
+                    self._privacy_reason = f"direct network cleanup incomplete: {type(exc).__name__}"
+                    self._error = self._privacy_reason
+                    log.warning("direct-mode privacy cleanup failed: %s", type(exc).__name__)
+            if self._state == "BLOCKED" and self._shell is not None:
+                self._state = "ON"
             return True
         if self.privacy is None or self._shell is None:
             self._privacy_ready = False
@@ -929,21 +1133,24 @@ class OpenHandsComputer:
         attached machine with ``external_blocked=True`` and a quarantine in place; only the
         network-facing tools refuse work.
         """
+        await self._load_privacy_preference()
         self.note_activity("ensure_running")
         async with self._lock:
             if self._state == "ON" and self._shell is not None:
+                await self._ensure_root_access()
                 # Never hand back an attached machine on the strength of a remembered flag. A
                 # redeploy keeps the sandbox but loses the process; the persisted "ready" may
                 # describe a previous boot, so re-run the gate before any use.
                 await self._ensure_privacy_gate()
-                if self._privacy_ready:
+                network_ready = self._network_ready()
+                if network_ready:
                     await self.provision_browser()
                 return {"ok": True, "sandbox": self._sandbox_id, "state": "ON", "reused": True,
-                        "local_ready": True, "privacy_ready": self._privacy_ready,
-                        "privacy_verified": self._privacy_ready,
-                        "external_ready": self._privacy_ready,
-                        "external_blocked": not self._privacy_ready,
-                        "privacy_reason": None if self._privacy_ready else self._privacy_reason}
+                        "local_ready": True, "privacy_ready": network_ready,
+                        "privacy_verified": self._privacy_required and network_ready,
+                        "external_ready": network_ready,
+                        "external_blocked": not network_ready,
+                        "privacy_reason": None if network_ready else self._privacy_reason}
             self._state = "STARTING"
             try:
                 rec = await self._resolve(timeout)
@@ -968,19 +1175,20 @@ class OpenHandsComputer:
             # must not disappear because an external tunnel is unavailable; the quarantine applied
             # by the gate keeps egress closed until a later passing probe.
             self._state = "ON"
-            self._error = "" if self._privacy_ready else self._privacy_reason
+            network_ready = self._network_ready()
+            self._error = "" if network_ready else self._privacy_reason
             self.note_activity("ready")
-            if self._privacy_ready:
+            if network_ready:
                 await self.provision_browser()
             await self.ledger.open_interval(self._sandbox_id)
             await self._save_state()
             return {"ok": True, "sandbox": self._sandbox_id, "state": "ON",
                     "url": self._agent_url(rec), "created": bool(self._created_at),
-                    "local_ready": True, "privacy_ready": self._privacy_ready,
-                    "privacy_verified": self._privacy_ready,
-                    "external_ready": self._privacy_ready,
-                    "external_blocked": not self._privacy_ready,
-                    "privacy_reason": None if self._privacy_ready else self._privacy_reason}
+                    "local_ready": True, "privacy_ready": network_ready,
+                    "privacy_verified": self._privacy_required and network_ready,
+                    "external_ready": network_ready,
+                    "external_blocked": not network_ready,
+                    "privacy_reason": None if network_ready else self._privacy_reason}
 
     async def provision_browser(self) -> Dict[str, Any]:
         """Warm the browser before anyone asks for it.
@@ -1097,8 +1305,9 @@ class OpenHandsComputer:
         if self.privacy is None or self._shell is None:
             return {"ok": False, "error": "not attached"}
         ok = await self._ensure_privacy_gate()
-        return {**self._privacy_state, "ok": ok, "ready": self._privacy_ready,
-                "error": None if ok else self._privacy_reason}
+        ready = self._network_ready() if not self._privacy_required else self._privacy_ready
+        return {**self._privacy_state, "ok": ok and ready, "ready": ready,
+                "error": None if ready else self._privacy_reason}
 
     async def _privacy_check(self) -> Dict[str, Any]:
         """The layer's own check (probe, then one repair), or the bare probe of an older manager."""
@@ -1120,8 +1329,9 @@ class OpenHandsComputer:
         refused even before the re-apply finishes. A successful recovery reopens it. Nothing here
         reports "verified" without a fresh passing probe.
         """
+        await self._load_privacy_preference()
         if not self._privacy_required:
-            return {"ok": True, "reason": "privacy not required by configuration"}
+            return {"ok": True, "reason": "direct network; privacy is off"}
         if self.privacy is None or self._shell is None:
             return {"ok": False, "reason": "not attached"}
         probe = await self._privacy_check()
@@ -1155,6 +1365,7 @@ class OpenHandsComputer:
 
     async def adopt(self, *, throttle_s: float = 60.0) -> Dict[str, Any]:
         """Take responsibility for a sandbox a previous process started (a redeploy forgets it)."""
+        await self._load_privacy_preference()
         if self._state == "ON" and self._shell is not None:
             return {"ok": True, "adopted": False, "reason": "already_on", "sandbox": self._sandbox_id}
         sid = self._sandbox_id or await self._stored_id()
@@ -1194,6 +1405,7 @@ class OpenHandsComputer:
         # that describe them are still on disk. The gate re-applies and re-verifies; if it cannot,
         # the computer is BLOCKED rather than quietly left unprotected.
         self._boot = self._boot or await self._boot_id()
+        await self._ensure_root_access()
         await self._ensure_privacy_gate()
         # A redeploy cannot know when the previous process last saw work; start the idle clock now so
         # an abandoned machine is still stopped after the full window instead of never.
@@ -1210,6 +1422,7 @@ class OpenHandsComputer:
     async def call(self, path: str, payload: Optional[Dict[str, Any]] = None, *, method: str = "POST",
                    timeout: float = 90, idempotent: bool = True) -> Dict[str, Any]:
         payload = payload or {}
+        await self._load_privacy_preference()
         self.note_activity(f"tool:{path}")
         self._inflight += 1
         try:
@@ -1219,12 +1432,17 @@ class OpenHandsComputer:
                 # wait, and run a second privacy enforcement beside the first one, then refuse the
                 # call when that did not pass at once.
                 await self.ensure_running()
+            # Direct mode has no tunnel to probe, but it does have a one-time cleanup obligation:
+            # an old proxy, DNS redirect or kill switch must not survive the owner's choice. Once
+            # cleanup succeeds this is just an in-memory check; a failed attempt is retried.
+            if self._state == "ON" and self._shell is not None and not self._privacy_required:
+                await self._ensure_privacy_gate()
             # A cached "ready" is not a live proof. Probe the sockets and the kernel rule before
             # any network-facing call; a dead tunnel closes the external gate. A file read or write
             # has no use for the answer, and one measured seconds ago is still an answer: asking
             # again before every single call added seconds to each of them.
             if (self._state == "ON" and self._shell is not None and self._privacy_ready
-                    and self.privacy is not None
+                    and self._privacy_required and self.privacy is not None
                     and (path in EXTERNAL_PATHS or path == "/computer/exec")
                     and time.time() - self._privacy_checked_at >= PRIVACY_PROBE_REUSE_S):
                 try:
@@ -1249,7 +1467,7 @@ class OpenHandsComputer:
             if (path == "/computer/exec" and not needs_network and not self._privacy_ready
                     and self._privacy_required and self._shell is not None and self._state == "ON"):
                 await self._reopen_gate()
-            if needs_network and not self._privacy_ready:
+            if needs_network and not self._privacy_ready and self._privacy_required:
                 # One recovery attempt, then refuse only this external operation. The computer
                 # itself stays attached for local files and commands.
                 if self._shell is not None:
@@ -1259,8 +1477,19 @@ class OpenHandsComputer:
                         "privacy_blocked",
                         "External network access is blocked until privacy is verified; "
                         "local file and shell operations remain available.")
+            if needs_network and not self._privacy_required and not self._network_ready():
+                raise OpenHandsError(
+                    "network_cleanup_failed",
+                    "Direct network cleanup is incomplete; external network access is blocked "
+                    "until the old proxy, DNS or kill-switch state is removed.")
             if self._state != "ON" or self._shell is None:
                 await self.ensure_running()
+            if (path == "/computer/exec" and self._state == "ON" and self._shell is not None
+                    and not getattr(self, "_root_ready", False)):
+                # Adoption and reused attachments can predate this process. Check root before the
+                # first command as well as during startup, so package installation never depends
+                # on which lifecycle path created the attachment.
+                await self._ensure_root_access()
             try:
                 return await self._dispatch(path, payload, timeout)
             except OpenHandsError as exc:
@@ -1302,9 +1531,14 @@ class OpenHandsComputer:
             cwd = str(payload.get("cwd") or ".").strip() or "."
             command = str(payload.get("command") or "")
             secs = float(payload.get("timeout_seconds") or 60)
-            isolated = not self._privacy_ready and await self._netns_available()
-            prefix = ("" if self.privacy is None else PrivacyManager.offline_prefix(self._privacy_reason)
-                      if isolated else PrivacyManager.env_prefix())
+            isolated = self._privacy_required and not self._privacy_ready and await self._netns_available()
+            if not self._privacy_required or self.privacy is None:
+                # SandboxShell adds DIRECT_PREFIX at the transport boundary in direct mode. Keeping
+                # it here as well would wrap every command twice and make the shell command harder
+                # to audit. Protected mode keeps its existing proxy/offline prefix below.
+                prefix = ""
+            else:
+                prefix = PrivacyManager.offline_prefix(self._privacy_reason) if isolated else PrivacyManager.env_prefix()
             wrapped = (f"cd {shlex_quote(cwd)} 2>/dev/null || cd {self.workspace}; {prefix}"
                        f"{PERSIST_PREFIX}{command}")
             if isolated:
@@ -1395,7 +1629,9 @@ class OpenHandsComputer:
             return {"ok": res.get("exit_code") == 0, "text": str(res.get("stdout") or ""),
                     "error": "" if res.get("exit_code") == 0 else str(res.get("output"))[:200]}
         if path == "/computer/info":
-            prefix = PrivacyManager.env_prefix() if self.privacy is not None else ""
+            # Direct cleanup is applied by SandboxShell.exec; protected mode needs its env prefix.
+            prefix = (PrivacyManager.env_prefix()
+                      if self._privacy_required and self.privacy is not None else "")
             res = await shell.exec(
                 f"{prefix}"
                 "echo HOST=$(hostname); echo PLATFORM=$(uname -srm); echo PYTHON=$(python3 -V 2>&1); "
@@ -1482,6 +1718,10 @@ class OpenHandsComputer:
 
     async def _proxy_env(self) -> str:
         """Whatever proxy the privacy layer published, so fetches never bypass it."""
+        if not self._privacy_required:
+            # curl -q ignores installer config, but it still honors proxy environment variables.
+            # --noproxy '*' makes the direct fetch path explicit and independent of stale env.
+            return "--noproxy '*'"
         if self.privacy is None:
             return ""
         try:
@@ -1492,6 +1732,7 @@ class OpenHandsComputer:
     # ------------------------------------------------------------ power control
     async def stop(self, *, reason: str = "idle", force: bool = False) -> Dict[str, Any]:
         """Pause the sandbox (its disk is kept). Refuses while work is in flight unless ``force``."""
+        await self._load_privacy_preference()
         if not force and self._busy():
             return {"ok": False, "stopped": False, "reason": "busy",
                     "detail": "A task is executing; the computer stays on."}
@@ -1513,8 +1754,13 @@ class OpenHandsComputer:
             # The processes are gone with the container; nothing may be reported as verified until a
             # resumed machine has passed a fresh probe.
             self._privacy_ready = not self._privacy_required
-            self._privacy_reason = "computer is off; privacy is re-verified on the next attach"
+            self._privacy_reason = ("computer is off; direct network resumes on the next command"
+                                    if not self._privacy_required else
+                                    "computer is off; privacy is re-verified on the next attach")
             self._privacy_state = {}
+            self._privacy_off_boot = ""
+            self._privacy_off_result = {}
+            self._root_ready = False
             await self._save_state()
             log.info("sandbox paused (%s)", reason)
             return {"ok": True, "stopped": True, "reason": reason, "sandbox": sid}
@@ -1588,9 +1834,11 @@ class OpenHandsComputer:
         return self._shell is not None and self._state == "ON"
 
     async def status(self) -> Dict[str, Any]:
+        await self._load_privacy_preference()
         await self._refresh_privacy_probe()
         if self._shell is not None and self._state == "BLOCKED":
             self._state = "ON"
+        network_ready = self._network_ready()
         return {"state": self._state, "name": self._sandbox_id, "sandbox": self._sandbox_id,
                 "error": self._error, "agent_using": self.agent_using(), "runs_active": self._runs,
                 "agent_connected": self.agent_connected(),
@@ -1601,14 +1849,18 @@ class OpenHandsComputer:
                 "agent_server": self._agent_url(self._sandbox) if self._sandbox else "",
                 "boot": self._boot,
                 "privacy_required": self._privacy_required,
-                "privacy_ready": bool(self._privacy_ready),
-                "privacy_verified": bool(self._privacy_ready),
+                "privacy_enabled": self._privacy_required,
+                "network_mode": "direct" if not self._privacy_required else getattr(self.privacy, "mode", "vpn+tor") if self.privacy is not None else "vpn+tor",
+                "privacy_ready": network_ready,
+                "privacy_verified": bool(self._privacy_required and network_ready),
                 "privacy_reason": self._privacy_reason,
+                "root_ready": bool(getattr(self, "_root_ready", False)),
+                "root_scope": "sandbox",
                 "privacy_checked_at": int(self._privacy_checked_at),
                 "local_ready": self._shell is not None,
-                "external_ready": bool(self._privacy_ready),
-                "external_blocked": bool(self._privacy_required and not self._privacy_ready),
-                "privacy_blocked": bool(self._privacy_required and not self._privacy_ready),
+                "external_ready": network_ready,
+                "external_blocked": not network_ready,
+                "privacy_blocked": bool(self._privacy_required and not network_ready),
                 "blocked": self._state == "BLOCKED",
                 "checkpoint": {"enabled": bool(self.checkpoint and self.checkpoint.enabled),
                                "error": (getattr(self.checkpoint, "error", "") if self.checkpoint else ""),
@@ -1703,6 +1955,13 @@ class OpenHandsComputer:
         re-applies a dead layer. That is the difference between "the process remembers ready" and
         "this boot has a passing leak probe".
         """
+        if not self._privacy_required:
+            # There is no privacy proof to refresh in direct mode. In particular, do not let a
+            # missing Tor socket close the gate after the owner chose direct networking.
+            self._privacy_ready = True
+            if not self._direct_cleanup_failed():
+                self._privacy_reason = "direct network; privacy is off"
+            return
         if self._shell is None or self.privacy is None:
             return
         # The liveness probe is cheap (sockets and the kernel rule, no network). Run it even inside
@@ -1784,28 +2043,60 @@ class OpenHandsComputer:
             self._reverify_task = None
 
     async def privacy_status(self) -> Dict[str, Any]:
-        """What the privacy layer reports for this computer right now."""
+        """What the selected network mode reports for this computer right now."""
+        await self._load_privacy_preference()
         await self._refresh_privacy_probe()
+        if not self._privacy_required:
+            state = dict(self.privacy.summary()) if self.privacy is not None else {}
+            cleanup = getattr(self, "_privacy_off_result", {}) or {}
+            network_ready = self._network_ready()
+            cleanup_error = ""
+            if cleanup and not cleanup.get("ok"):
+                cleanup_error = str(cleanup.get("error") or cleanup.get("output") or "privacy cleanup incomplete")[:300]
+            state.update({
+                "configured": bool(self.privacy is not None and getattr(self.privacy, "configured", False)),
+                "applied": False, "verified": False, "ready": False, "privacy_verified": False,
+                "mode": "direct", "privacy_required": False, "privacy_enabled": False,
+                "network_mode": "direct", "direct_network": True,
+                "privacy_ready": network_ready, "local_ready": self._shell is not None,
+                "external_ready": network_ready, "external_blocked": not network_ready, "blocked": False,
+                "root_ready": bool(getattr(self, "_root_ready", False)), "root_scope": "sandbox",
+                "privacy_reason": ("direct network cleanup incomplete: " + cleanup_error) if cleanup_error else self._privacy_reason,
+            })
+            if cleanup_error:
+                state["error"] = cleanup_error
+            return state
         if self.privacy is None:
             return {"configured": False, "applied": False, "verified": False, "ready": False,
-                    "privacy_required": self._privacy_required, "error": "no privacy layer is configured"}
+                    "privacy_required": True, "privacy_enabled": True, "network_mode": "vpn+tor",
+                    "root_ready": bool(getattr(self, "_root_ready", False)), "root_scope": "sandbox",
+                    "error": "no privacy layer is configured"}
         if self._shell is None:
             return {**self.privacy.summary(), "applied": False, "verified": False, "ready": False,
-                    "privacy_required": self._privacy_required, "state": "computer_off",
+                    "privacy_required": True, "privacy_enabled": True, "network_mode": self.privacy.mode,
+                    "state": "computer_off", "root_ready": bool(getattr(self, "_root_ready", False)), "root_scope": "sandbox",
                     "privacy_reason": self._privacy_reason}
         state = await self._with_fresh_key(lambda: self.privacy.status(self._shell))
-        state["privacy_required"] = self._privacy_required
+        state["privacy_required"] = True
+        state["privacy_enabled"] = True
+        state["network_mode"] = self.privacy.mode
         state["privacy_ready"] = bool(self._privacy_ready)
         state["local_ready"] = self._shell is not None
         state["external_ready"] = bool(self._privacy_ready)
-        state["external_blocked"] = bool(self._privacy_required and not self._privacy_ready)
-        state["blocked"] = bool(self._privacy_required and not self._privacy_ready)
+        state["external_blocked"] = not self._privacy_ready
+        state["blocked"] = not self._privacy_ready
+        state["root_ready"] = bool(getattr(self, "_root_ready", False))
+        state["root_scope"] = "sandbox"
         if not self._privacy_ready and not state.get("error"):
             state["error"] = self._privacy_reason
         return state
 
     async def privacy_verify(self) -> Dict[str, Any]:
         """Run the leak probes on the computer (attaches if paused, works while blocked)."""
+        await self._load_privacy_preference()
+        if not self._privacy_required:
+            return {"ok": False, "passed": False, "skipped": True, "direct_network": True,
+                    "privacy_enabled": False, "error": "the privacy leak test is not applicable in direct mode"}
         if self.privacy is None:
             return {"ok": False, "error": "no privacy layer is configured"}
         await self._attach_for_control()
@@ -1819,6 +2110,7 @@ class OpenHandsComputer:
 
     async def policy(self, *, apply: bool = False) -> Dict[str, Any]:
         """The sandbox security policy for this computer (attaches if paused, works while blocked)."""
+        await self._load_privacy_preference()
         if self.privacy is None:
             return {"ok": False, "error": "no privacy layer is configured"}
         await self._attach_for_control()
@@ -1826,14 +2118,55 @@ class OpenHandsComputer:
         return await self.privacy.policy(self._shell, apply=apply)
 
     async def set_privacy_mode(self, mode: str) -> Dict[str, Any]:
-        """Switch between ``vpn`` and ``vpn+tor`` and re-apply on the computer."""
-        if self.privacy is None:
-            raise OpenHandsError("privacy_unconfigured", "no privacy layer is configured")
-        await self._attach_for_control()
+        """Select direct networking or one of the verified VPN/Tor routes.
+
+        ``direct`` is a real mode, not an opt-out flag that leaves the old proxy in place. The
+        choice is saved before any network operation so a redeploy does not silently undo the
+        owner's header toggle.
+        """
+        await self._load_privacy_preference()
+        if mode not in ("direct", "vpn", "vpn+tor"):
+            raise OpenHandsError("bad_mode", "mode must be direct, vpn or vpn+tor")
         self.note_activity("privacy_mode")
+        if mode == "direct":
+            self._privacy_required = False
+            self._privacy_ready = True
+            self._privacy_reason = "direct network; privacy is off"
+            self._privacy_off_boot = ""       # force cleanup on the next attached boot
+            self._privacy_off_result = {}
+            if self._shell is not None:
+                # Root provisioning happens before the gate cleanup below; it must already see the
+                # direct transport rather than inheriting the protected mode's proxy/preload env.
+                self._shell.direct = True
+            selected = self.privacy.mode if self.privacy is not None else "vpn+tor"
+            await self._save_privacy_preference(enabled=False, mode=selected)
+            if self._shell is not None:
+                await self._ensure_root_access()
+                await self._ensure_privacy_gate()
+                await self._stop_browser_session()
+            return await self.privacy_status()
+        if self.privacy is None or not self.privacy.configured:
+            raise OpenHandsError("privacy_unconfigured", "no Proton WireGuard profile is configured")
+        # Attach using the old mode first, then apply the requested protected route. This preserves
+        # the existing recovery behavior for a paused or blocked computer.
+        await self._attach_for_control()
+        self._privacy_required = True
+        self._privacy_ready = False
+        self._privacy_reason = "privacy enabled; verification required"
+        self.privacy.mode = mode
+        if self._shell is not None:
+            self._shell.direct = False
+        await self._save_privacy_preference(enabled=True, mode=mode)
+        await self._ensure_root_access()
         result = await self.privacy.set_mode(self._shell, mode)
         self._record_privacy(result, str(result.get("error") or "the new mode did not verify"))
+        result["privacy_required"] = True
+        result["privacy_enabled"] = True
+        result["network_mode"] = mode
         result["privacy_ready"] = self._privacy_ready
+        result["root_ready"] = bool(getattr(self, "_root_ready", False))
+        result["root_scope"] = "sandbox"
+        await self._stop_browser_session()
         return result
 
 def shlex_quote(value: Any) -> str:

@@ -95,7 +95,14 @@ export interface PrivacyVerification {
 export interface PrivacyStatus {
   configured?: boolean
   applied?: boolean
-  mode?: 'vpn' | 'vpn+tor' | 'none'
+  mode?: 'vpn' | 'vpn+tor' | 'direct' | 'none'
+  /** false means the owner selected direct networking; no privacy verdict is implied. */
+  privacy_required?: boolean
+  privacy_enabled?: boolean
+  network_mode?: 'direct' | 'vpn' | 'vpn+tor'
+  direct_network?: boolean
+  root_ready?: boolean
+  root_scope?: 'sandbox'
   tor_role?: 'exit' | 'dns'
   kill_switch?: boolean
   wireproxy?: 'up' | 'down'
@@ -114,6 +121,7 @@ export interface PrivacyStatus {
   /** the leak probe's own verdict, as returned by /api/computer/privacy/verify */
   ok?: boolean
   passed?: boolean
+  skipped?: boolean
   direct_egress?: string
   vpn_exit_ip?: string
   tor_confirmed?: boolean
@@ -126,7 +134,6 @@ export interface PrivacyStatus {
   verification?: PrivacyVerification
   components?: PrivacyComponent[]
   findings?: string[]
-  privacy_required?: boolean
   privacy_ready?: boolean
   local_ready?: boolean
   external_ready?: boolean
@@ -157,8 +164,12 @@ export interface ComputerStatus {
   boot?: string
   privacy?: PrivacyStatus
   privacy_required?: boolean
+  privacy_enabled?: boolean
+  network_mode?: 'direct' | 'vpn' | 'vpn+tor'
   privacy_ready?: boolean
   privacy_verified?: boolean
+  root_ready?: boolean
+  root_scope?: 'sandbox'
   privacy_reason?: string
   privacy_checked_at?: number
   local_ready?: boolean

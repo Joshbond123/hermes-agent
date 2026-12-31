@@ -1271,7 +1271,7 @@ async def computer_policy_apply(request: Request):
 
 
 class PrivacyModeBody(BaseModel):
-    mode: Literal["vpn", "vpn+tor"]
+    mode: Literal["direct", "vpn", "vpn+tor"]
 
 
 @router.post("/api/computer/privacy/mode")

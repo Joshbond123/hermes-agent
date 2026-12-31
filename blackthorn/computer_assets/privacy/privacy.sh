@@ -672,6 +672,21 @@ dns_answers() {
 
 dns_off() { [ -f "$STATE_DIR/resolv.conf.bak" ] && as_root cp "$STATE_DIR/resolv.conf.bak" /etc/resolv.conf; }
 
+# identity.sh disables IPv6 as part of its privacy scrub. That is a network restriction, not a
+# privacy guarantee, so direct mode must not inherit it after the owner turns the layer off. The
+# sysctl file is absent on kernels without IPv6; that is a no-op rather than a cleanup failure.
+ipv6_on() {
+  [ -d /proc/sys/net/ipv6/conf ] || return 0
+  as_root sysctl -q -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
+    >/dev/null 2>&1 || true
+  local f
+  for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+    [ -f "$f" ] || continue
+    as_root sh -c 'printf "0\n" > "$1"' _ "$f" >/dev/null 2>&1 || true
+  done
+  return 0
+}
+
 # ---------------------------------------------------------------------------- proxy env
 write_proxy_env() {
   local http
@@ -1454,17 +1469,42 @@ set_mode() {
 }
 
 off() {
+  # Direct mode is an explicit choice, not a half-applied privacy layer. Remove every piece of
+  # state that can make a later command wait for, or accidentally inherit, the old proxy. The
+  # quarantine marker is especially important: a failed protected-mode probe must not leave the
+  # machine default-deny after the owner turns privacy off.
+  pkill -f "privacy.sh watch" >/dev/null 2>&1
   drop_kill
   dns_off
+  ipv6_on
   clear_installer_proxy
-  pkill -f "privacy.sh watch" >/dev/null 2>&1
   pkill -x wireproxy >/dev/null 2>&1
   pkill -x tor >/dev/null 2>&1
   as_root pkill -x privoxy >/dev/null 2>&1
   stop_hop || true
   stop_tor_relay || true
   stop_dns_relay || true
-  log "privacy layer stopped"
+  rm -f "$QUARANTINE" "$STATE_DIR/proxy.env" "$STATE_DIR/status.json" \
+    "$STATE_DIR/watch.json" "$STATE_DIR/verify.json" "$STATE_DIR/identity.env" "$STATE_DIR/env.scrub"
+  # The policy's global uname shim is also a privacy hook. Remove only our entry, preserving any
+  # unrelated preload configured by the image, and remove the file when our entry was the only one.
+  if [ -f /etc/ld.so.preload ] && grep -q 'identity_mask\.so' /etc/ld.so.preload 2>/dev/null; then
+    as_root sed -i '\#identity_mask\.so#d' /etc/ld.so.preload
+    [ -s /etc/ld.so.preload ] || as_root rm -f /etc/ld.so.preload
+  fi
+  for home in /root /home/openhands; do
+    [ -d "$home" ] || continue
+    rm -f "$home/.config/blackthorn/proxy.env" 2>/dev/null || true
+  done
+  log "privacy layer stopped; direct network mode"
+  # `drop_kill` is best-effort for compatibility with older images. Report a real failure instead
+  # of claiming that direct mode is active while the kernel still blocks every connection.
+  if kill_active; then
+    log "privacy cleanup failed: the Blackthorn kill switch is still active"
+    return 1
+  fi
+  [ ! -e "$STATE_DIR/proxy.env" ] || { log "privacy cleanup failed: proxy.env remains"; return 1; }
+  return 0
 }
 
 # Fail-closed emergency state: no resolver and a default-deny output policy. Called by the control
