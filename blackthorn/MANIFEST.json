@@ -3,7 +3,7 @@
   "blackthorn/COMPUTER_DRIVE.md": "eb143a189c0bf88482027c6a474b799c2d7d52303f23748258cd01a2417ab5da",
   "blackthorn/MIGRATION_ACCEPTANCE.md": "41112e95f1cade4f0521b4ec55176361624f731919e25cf31ef20fc53ce07615",
   "blackthorn/README.md": "0f9216d49714471258bbf21fbd6617de6eb578fff8b2c4a416602d6eb6f1a407",
-  "blackthorn/__init__.py": "103f71bd53adab4fc4cafdeefe8ac45fd410a430146f776df5891aa9d1ed23a0",
+  "blackthorn/__init__.py": "fb5118869def19b92db214d8ec22a961ab364be251d4b0e608de147df0ed1e1f",
   "blackthorn/agent.py": "51e0a64b27b035449c8cfded9290892da23cbb22d162a7d2931b70c35333023a",
   "blackthorn/api.py": "b18cece80cd8b27d16c970759dc1d4721e4ff00b9a09a375d99eeb63cdbd2848",
   "blackthorn/app.py": "70f6d4f0d6ef267c8c6b53cfc2ee78fbc37e6f02d7e9b4d1b5daf8c8d75588d4",
@@ -46,7 +46,7 @@
   "blackthorn/malware_analyzer.py": "83187436a3a5fa9a6537120bc4e8c35213367e7b4245d909b38d04161c7e3fb4",
   "blackthorn/malware_lab.py": "34a8e41848033dcef01045bb5987fce76f85bedfbf7f157ed4574694db2c52ca",
   "blackthorn/migrate.py": "38541cac880cbac74f9edd9879f2fbbd06a42d0020f798cfbef2c679eda09fbb",
-  "blackthorn/openhands_computer.py": "b1a4e95b76d42f243dd180a08ee76c63c3256fd4daa5673a675f153c526b5eda",
+  "blackthorn/openhands_computer.py": "200af432ee1bfe4ab5ad764248d23a8b4d17497bcc5453a0004bce463df3e413",
   "blackthorn/privacy.py": "35611354c872b62a574cd6a181779f5f6bfa276c5861af101f06f5425ddabfc6",
   "blackthorn/prompts.py": "488a2b835394c6edeb1eac6288a7b39be09738bc54a7c970fbfbc6dfd9427f82",
   "blackthorn/recovery.py": "a48158ac504e79325ed2f2337cafabfc3bc78c6553ce3d545fb4e023c315510e",
@@ -84,7 +84,7 @@
   "blackthorn/store.py": "df9d72eef2d40415e939bef5d46375d1b106bf0fdb1853cd79130d8ebf5c00cb",
   "blackthorn/tools/__init__.py": "2ff4c6d586869e4eb211b7d581b52e51c0c3a3141e264d9cc785101bec52f9ad",
   "blackthorn/tools/base.py": "ae7ba800f5b90cdafca9b65192dcea4d2dd1edd354d644445edeb2965d2e635e",
-  "blackthorn/tools/computer.py": "9a2833f3a3c7d24f20c1f0a46aa93df650d6beda03819e82c8d7830ede9f354f",
+  "blackthorn/tools/computer.py": "b9473b8e45914f071a3639ad9ad9821f1999b3716b3be2183ad3b4079db6efbd",
   "blackthorn/tools/lab.py": "baf159140f591e736a823e62605b670613c7e89643d9d8a1dcc05c8dc5be0c1a",
   "blackthorn/tools/memory.py": "80022d0d7d323c406e538f49e59c16202ef0024d7998b9f9f25c1973477525ff",
   "blackthorn/tools/security.py": "bc97306cdd9e4b46cf5d5248b61dfbd0b9cc2cf1e002c80634ecdc0629cdd510",
@@ -95,5 +95,5 @@
   "blackthorn/workspace_files.py": "0bfd918eacfe7480289697d6587321cc50fa3bedd3eebf62b4944887b61e6cea",
   "blackthorn_start.py": "c571656fb215f842b1bc843df55c857af7c8a8ae19d26049004b699a8616961c"
  },
- "version": "5.22.3"
+ "version": "5.22.4"
 }

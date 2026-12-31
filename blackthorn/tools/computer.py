@@ -7,7 +7,10 @@ The computer is an OpenHands sandbox; ``ctx.computer`` is whatever client implem
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shlex
+import time
 from typing import Any, Dict, Optional
 
 import httpx
@@ -32,9 +35,20 @@ def _need(data: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
-FOREGROUND_MAX_S = 300          # longer work goes to a background job so one HTTP call never has to hold for minutes
-JOBS_DIR = ".blackthorn_jobs"   # relative to the computer workspace root
+FOREGROUND_MAX_S = 300          # maximum time a foreground call waits before returning a job handle
+JOBS_DIR = ".blackthorn_jobs"   # relative to the computer workspace root; never relative to the agent's cwd
 JOB_ID = re.compile(r"^bg-[0-9a-f]{10}$")
+
+
+def _jobs_root(ctx: ToolContext) -> str:
+    """Absolute job directory, independent of the agent server's current directory.
+
+    The agent server starts in ``/workspace/project`` on the current image, while file tools resolve
+    relative paths from the logical workspace.  A relative job directory therefore made the script,
+    log and PID file disagree.  Keep every job file under one absolute root instead.
+    """
+    workspace = str(getattr(ctx.computer, "workspace", "") or "/workspace")
+    return os.path.join(workspace, JOBS_DIR)
 
 
 def _deny(cmd: str) -> Optional[ToolResult]:
@@ -127,85 +141,214 @@ async def _record_installs(cmd: str, ctx: ToolContext) -> None:
         log.debug("install ledger write skipped: %s", type(exc).__name__)
 
 
-async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
-    cmd = args["command"].strip()
-    refused = _deny(cmd)
-    if refused is not None:
-        return refused
-    requested = int(args.get("timeout_seconds") or 90)
-    if args.get("background") or requested > FOREGROUND_MAX_S:
-        return await _start_background(cmd, args.get("cwd") or ".", ctx)
-    # Floor command timeout: short model-chosen values were the main source of "did not answer" errors.
-    timeout = max(60, requested)
-    data = await ctx.computer.call("/computer/exec",
-                                   {"command": _honest_pipeline(cmd), "timeout_seconds": timeout,
-                                    "cwd": args.get("cwd") or "."},
-                                   timeout=float(timeout + 60), idempotent=False)
-    out = str(data.get("output") or "")
-    code = data.get("exit_code", -1)
-    ok = bool(data.get("ok", True)) and code == 0
-    escalated = False
-    if not ok and _escalatable(cmd) and _needs_root(out):
-        # Retry once with the root the machine already grants. Doing it here, rather than asking
-        # the model to remember a flag, is the difference between "the computer cannot install
-        # tools" and an install that just works.
-        retry = await ctx.computer.call("/computer/exec",
-                                        {"command": _honest_pipeline("sudo -n " + cmd),
-                                         "timeout_seconds": timeout, "cwd": args.get("cwd") or "."},
-                                        timeout=float(timeout + 60), idempotent=False)
-        retry_out = str(retry.get("output") or "")
-        retry_code = retry.get("exit_code", -1)
-        if bool(retry.get("ok", True)) and retry_code == 0:
-            out, code, ok, escalated = retry_out, retry_code, True, True
-        elif retry_out:
-            out = (out + "\n--- re-run with sudo -n ---\n" + retry_out).strip()
-            code = retry_code
+async def _command_result(cmd: str, out: str, code: Any, ctx: ToolContext, *,
+                          job_id: str = "", truncated: bool = False) -> ToolResult:
+    """Turn a finished job's output and marker into the same result as a foreground command."""
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = -1
+    ok = code == 0
     body, cut = clip(out, ctx.settings.tool_result_chars, "ends")
+    cut = cut or truncated
     head = f"exit code {code}" + ("" if ok else " (command failed)")
     ui, _ = clip(out.strip(), ctx.settings.ui_result_chars, "ends")
-    if escalated:
-        # Both audiences get it: the model so it learns the escalation exists, the UI so the owner
-        # can see the machine was never locked.
-        ui = (ui + "\n(the first attempt failed for permissions; re-run with sudo -n)").strip()
+    extra = {"job_id": job_id} if job_id else {}
     if not ok:
-        # A command that exited non-zero is a FAILED tool call, not a successful one that
-        # happens to contain bad news. Reporting it as ``ok`` used to hide the failure from
-        # the loop's own accounting (no strike, no error part, kept as "progress"), which is
-        # how a failing build became "I fixed it" over and over. The output still reaches
-        # the model verbatim — that is where the compiler error lives.
+        # A non-zero exit is a real command result, not a successful call containing bad news.
         hint = _download_hint(out)
         if "sudo -n" in out and "re-run with sudo" not in out and _needs_root(out):
             hint = (hint + " " if hint else "") + "hint: the command was retried with sudo -n and failed again."
         return ToolResult(ok=False, content=f"{head}\n{body}" + (f"\n{hint}" if hint else ""),
                           summary=head, error=head, truncated=cut,
                           data={"kind": "command_failed", "exit_code": code, "output": ui,
-                                **({"hint": hint} if hint else {})})
+                                **extra, **({"hint": hint} if hint else {})})
+    await _record_installs(cmd, ctx)
+    return ToolResult(ok=True, content=f"{head}\n{body}", summary=head, truncated=cut,
+                      data={"exit_code": code, "output": ui, **extra})
+
+
+async def _running_result(job_id: str, out: str, timeout: int, ctx: ToolContext) -> ToolResult:
+    """Report a live job without claiming that its command has finished or killing it."""
+    body, cut = clip(out.strip(), ctx.settings.tool_result_chars, "ends")
+    content = (f"Command {job_id} is still running after {timeout} seconds. It was not killed; "
+               f"poll job_status with job_id={job_id} (wait_seconds up to 40) for its final exit code and output.")
+    if body:
+        content += f"\n{body}"
+    return ToolResult(ok=True, content=content, summary=f"{job_id}: RUNNING", truncated=cut,
+                      data={"kind": "command_running", "job_id": job_id, "state": "RUNNING",
+                            "finished": False, "output": body})
+
+
+async def _wait_for_job(cmd: str, job_id: str, ctx: ToolContext, timeout: int) -> ToolResult:
+    """Wait for a managed command, leaving it alive if the foreground wait expires."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        # Always allow one second for a fast command to write its marker, even on the last poll.
+        wait = min(40, max(1, int(remaining) + 1))
+        status = await job_status({"job_id": job_id, "wait_seconds": wait}, ctx)
+        if not status.ok:
+            return status
+        state = str(status.data.get("state") or "LOST")
+        out = str(status.data.get("output") or "")
+        code = status.data.get("exit_code")
+        if state == "RUNNING":
+            if time.monotonic() >= deadline:
+                return await _running_result(job_id, out, timeout, ctx)
+            continue
+        if state == "EXITED" and code is not None:
+            return await _command_result(cmd, out, code, ctx, job_id=job_id,
+                                         truncated=bool(status.data.get("truncated")))
+        return ToolResult.failure(
+            f"background job {job_id} ended without a readable exit code (state={state})",
+            hint="Check the job log and the computer state; do not report the command as successful.",
+            data={"kind": "command_failed", "job_id": job_id, "state": state, "output": out})
+
+
+async def _run_managed(cmd: str, cwd: str, ctx: ToolContext, timeout: int,
+                       *, allow_escalation: bool = True) -> ToolResult:
+    """Run a command as a job and wait, retaining it when the wait expires."""
+    started = await _start_background(cmd, cwd, ctx)
+    if not started.ok or not started.data.get("job_id"):
+        return started
+    result = await _wait_for_job(cmd, started.data["job_id"], ctx, timeout)
+    if result.ok or not allow_escalation or result.data.get("kind") == "command_running":
+        return result
+    out = str(result.data.get("output") or "")
+    if not _escalatable(cmd) or not _needs_root(out):
+        return result
+    # Preserve root recovery without repeating a foreground command which may have side effects.
+    retry = await _run_managed("sudo -n " + cmd, cwd, ctx, timeout, allow_escalation=False)
+    if retry.ok:
+        retry.data["escalated"] = True
+        retry.content += "\n(the first attempt failed for permissions; re-run with sudo -n)"
+    return retry
+
+
+def _is_git_transfer(cmd: str) -> bool:
+    """Whether a command is a Git operation that can legitimately take minutes.
+
+    These operations are managed from the start so a full clone is never killed at the foreground
+    deadline. Other commands retain their original foreground/root-escalation behavior; callers can
+    explicitly request background execution for them.
+    """
+    return bool(re.search(r"\bgit\s+(?:clone|fetch|pull|submodule)\b", cmd, re.I))
+
+
+async def _foreground_command(cmd: str, cwd: str, ctx: ToolContext, timeout: int) -> ToolResult:
+    """The original foreground contract for ordinary commands, with an honest limit error."""
+    data = await ctx.computer.call("/computer/exec",
+                                   {"command": _honest_pipeline(cmd), "timeout_seconds": timeout, "cwd": cwd},
+                                   timeout=float(timeout + 60), idempotent=False)
+    out = str(data.get("output") or "")
+    code = data.get("exit_code", -1)
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = -1
+    ok = bool(data.get("ok", True)) and code == 0
+    escalated = False
+    if not ok and code != -1 and _escalatable(cmd) and _needs_root(out):
+        retry = await ctx.computer.call("/computer/exec",
+                                        {"command": _honest_pipeline("sudo -n " + cmd),
+                                         "timeout_seconds": timeout, "cwd": cwd},
+                                        timeout=float(timeout + 60), idempotent=False)
+        retry_out = str(retry.get("output") or "")
+        retry_code = retry.get("exit_code", -1)
+        try:
+            retry_code = int(retry_code)
+        except (TypeError, ValueError):
+            retry_code = -1
+        if bool(retry.get("ok", True)) and retry_code == 0:
+            out, code, ok, escalated = retry_out, retry_code, True, True
+        elif retry_out:
+            out = (out + "\n--- re-run with sudo -n ---\n" + retry_out).strip()
+            code = retry_code
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = -1
+    body, cut = clip(out, ctx.settings.tool_result_chars, "ends")
+    timed_out = code == -1
+    if timed_out:
+        # Do not say "timeout" in the error: recovery must not blindly repeat a command which may
+        # have side effects. The managed Git path above avoids this case for clones.
+        head = f"command exceeded the {timeout}-second limit (exit code -1)"
+    else:
+        head = f"exit code {code}" + ("" if ok else " (command failed)")
+    ui, _ = clip(out.strip(), ctx.settings.ui_result_chars, "ends")
+    if escalated:
+        ui = (ui + "\n(the first attempt failed for permissions; re-run with sudo -n)").strip()
+    if not ok:
+        hint = _download_hint(out)
+        if timed_out:
+            hint = ((hint + " " if hint else "") +
+                    "hint: the command was stopped at the limit. Use background=true from the start for a long "
+                    "clone, install or build, then poll job_status; do not assume the tool is missing.")
+        if "sudo -n" in out and "re-run with sudo" not in out and _needs_root(out):
+            hint = (hint + " " if hint else "") + "hint: the command was retried with sudo -n and failed again."
+        return ToolResult(ok=False, content=f"{head}\n{body}" + (f"\n{hint}" if hint else ""),
+                          summary=head, error=head, truncated=cut,
+                          data={"kind": "command_failed", "exit_code": code, "output": ui,
+                                "timed_out": timed_out, **({"hint": hint} if hint else {})})
     await _record_installs(cmd, ctx)
     note = "\n(the command failed for permissions and was re-run with sudo -n)" if escalated else ""
     return ToolResult(ok=True, content=f"{head}\n{body}{note}", summary=head, truncated=cut,
-                      data={"exit_code": code, "output": ui, **({"escalated": True} if escalated else {})})
+                      data={"exit_code": code, "output": ui, "timed_out": False,
+                            **({"escalated": True} if escalated else {})})
+
+
+async def run_command(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
+    cmd = args["command"].strip()
+    refused = _deny(cmd)
+    if refused is not None:
+        return refused
+    requested = int(args.get("timeout_seconds") or FOREGROUND_MAX_S)
+    cwd = args.get("cwd") or "."
+    if args.get("background") or requested > FOREGROUND_MAX_S:
+        return await _start_background(cmd, cwd, ctx)
+    timeout = max(60, requested)
+    if _is_git_transfer(cmd):
+        return await _run_managed(cmd, cwd, ctx, timeout)
+    return await _foreground_command(cmd, cwd, ctx, timeout)
 
 
 async def _start_background(cmd: str, cwd: str, ctx: ToolContext) -> ToolResult:
-    """Run a long command detached on the computer. Output goes to a log file and the exit code to
-    a marker file, so the job survives the agent's HTTP call, a relay drop, or a Render restart."""
-    import shlex
+    """Start a detached command with an absolute script, log, PID and exit-marker path.
+
+    The outer shell writes the marker after bash exits, so even a command containing ``exit`` leaves
+    a readable result. No relative path is used: the agent server's cwd is not the workspace root.
+    """
     import uuid
     job_id = "bg-" + uuid.uuid4().hex[:10]
-    base = f"{JOBS_DIR}/{job_id}"
-    script = f"#!/usr/bin/env bash\ncd {shlex.quote(cwd)} || exit 97\n{cmd}\n"
-    await ctx.computer.call("/computer/write_file", {"path": f"{base}.sh", "content": script}, idempotent=True)
-    start = (f"mkdir -p {JOBS_DIR} && nohup sh -c 'bash \"$0\"; echo $? > \"$1.exit\"' {base}.sh {base} "
-             f"> {base}.log 2>&1 < /dev/null & echo $! > {base}.pid && echo started")
+    root = _jobs_root(ctx)
+    base = f"{root}/{job_id}"
+    script_path, log_path = f"{base}.sh", f"{base}.log"
+    pid_path, exit_path = f"{base}.pid", f"{base}.exit"
+    script = f"#!/usr/bin/env bash\ncd {shlex.quote(cwd)} || exit 97\n{_honest_pipeline(cmd)}\n"
+    written = await ctx.computer.call("/computer/write_file", {"path": script_path, "content": script}, idempotent=True)
+    if written.get("ok") is False or written.get("error"):
+        return ToolResult.failure(f"could not write the background job script: {str(written.get('error') or written.get('output') or '')[:300]}",
+                                  data={"kind": "failed"})
+    # Group the background launch with its PID write. Without the braces, shell `&` can background
+    # the mkdir as well and race the PID redirection. All paths are absolute and shell-quoted.
+    start = (f"mkdir -p {shlex.quote(root)} && "
+             f"{{ nohup sh -c 'bash \"$0\"; echo $? > \"$1.exit\"' "
+             f"{shlex.quote(script_path)} {shlex.quote(base)} "
+             f"> {shlex.quote(log_path)} 2>&1 < /dev/null & "
+             f"echo $! > {shlex.quote(pid_path)}; }} && test -s {shlex.quote(pid_path)} && echo started")
     data = await ctx.computer.call("/computer/exec", {"command": start, "timeout_seconds": 60, "cwd": "."},
                                    timeout=90.0, idempotent=False)
     if data.get("exit_code", 1) != 0:
         return ToolResult.failure(f"could not start the background job: {str(data.get('output') or '')[:300]}",
-                                  data={"kind": "failed"})
+                                  data={"kind": "failed", "job_id": job_id})
     return ToolResult(ok=True, content=(
         f"Started background job {job_id} on the computer. It keeps running if this step ends. "
         f"Check it with job_status (job_id={job_id})."),
-        summary=f"background job {job_id} started", data={"job_id": job_id, "state": "RUNNING"})
+        summary=f"background job {job_id} started",
+        data={"job_id": job_id, "state": "RUNNING", "script": script_path, "log": log_path,
+              "pid": pid_path, "exit": exit_path})
 
 
 async def job_status(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -213,26 +356,32 @@ async def job_status(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
     if not JOB_ID.match(job_id):
         return ToolResult.failure("job_id must look like bg-0123456789", data={"kind": "invalid"})
     wait = max(0, min(40, int(args.get("wait_seconds") or 0)))
-    base = f"{JOBS_DIR}/{job_id}"
+    base = f"{_jobs_root(ctx)}/{job_id}"
+    exit_path, pid_path, log_path = f"{base}.exit", f"{base}.pid", f"{base}.log"
+    exit_q, pid_q, log_q = shlex.quote(exit_path), shlex.quote(pid_path), shlex.quote(log_path)
     check = (f"for i in $(seq 0 {wait}); do "
-             f"if [ -f {base}.exit ]; then break; fi; "
-             f"if [ -f {base}.pid ] && ! kill -0 $(cat {base}.pid) 2>/dev/null; then break; fi; "
+             f"if [ -f {exit_q} ]; then break; fi; "
+             f"if [ -f {pid_q} ] && ! kill -0 $(cat {pid_q}) 2>/dev/null; then break; fi; "
              f"sleep 1; done; "
-             f"if [ -f {base}.exit ]; then echo STATE=EXITED; echo CODE=$(cat {base}.exit); "
-             f"elif [ -f {base}.pid ] && kill -0 $(cat {base}.pid) 2>/dev/null; then echo STATE=RUNNING; "
-             f"else echo STATE=LOST; fi; echo ---; tail -c 4000 {base}.log 2>/dev/null")
+             f"if [ -f {exit_q} ]; then echo STATE=EXITED; echo CODE=$(cat {exit_q}); "
+             f"elif [ -f {pid_q} ] && kill -0 $(cat {pid_q}) 2>/dev/null; then echo STATE=RUNNING; "
+             f"else echo STATE=LOST; fi; echo ---; tail -c 12000 {log_q} 2>/dev/null")
     data = await ctx.computer.call("/computer/exec", {"command": check, "timeout_seconds": 60, "cwd": "."},
                                    timeout=float(wait + 60), idempotent=True)
     out = str(data.get("output") or "")
-    state = re.search(r"STATE=(\w+)", out)
-    code = re.search(r"CODE=(-?\d+)", out)
+    # The status header precedes the command log. Parse only that header: a command is allowed to
+    # print STATE= or CODE= itself and must not be able to forge the job's result.
+    header, separator, log_body = out.partition("---")
+    state = re.search(r"STATE=(\w+)", header)
+    code = re.search(r"CODE=(-?\d+)", header)
     state_s = state.group(1) if state else "UNKNOWN"
-    body = out.split("---", 1)[1] if "---" in out else out
+    body = log_body if separator else out
     body, cut = clip(body.strip(), ctx.settings.tool_result_chars, "ends")
     exit_code = int(code.group(1)) if code else None
     summary = f"{job_id}: {state_s}" + (f" (exit {exit_code})" if exit_code is not None else "")
     return ToolResult(ok=True, content=f"{summary}\n{body}", summary=summary, truncated=cut,
-                      data={"job_id": job_id, "state": state_s, "exit_code": exit_code})
+                      data={"job_id": job_id, "state": state_s, "exit_code": exit_code,
+                            "output": body, "truncated": cut})
 
 
 async def list_files(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -313,8 +462,8 @@ async def computer_info(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
 SCHEMAS = {
     "run_command": {"type": "object", "properties": {
         "command": {"type": "string", "minLength": 1, "maxLength": 6000, "description": "bash command"},
-        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 60,
-                            "description": "above 300 the command runs as a background job"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300,
+                            "description": "foreground wait in seconds; Git transfers return a live job id if still running; above 300 starts a background job"},
         "cwd": {"type": "string", "default": ".", "description": "working directory on the computer"},
         "background": {"type": "boolean", "default": False,
                        "description": "true for anything that may take minutes (installs, training, scans, servers)"}}, "required": ["command"]},
@@ -341,7 +490,7 @@ def specs() -> list[ToolSpec]:
     return [
         ToolSpec("job_status", "Check a background job started by run_command: RUNNING, EXITED (with exit code) or LOST, plus the latest output.",
                  SCHEMAS["job_status"], job_status, timeout=90.0, describe=lambda a: str(a.get("job_id") or "")),
-        ToolSpec("run_command", "Run a bash command on the Linux computer (an OpenHands sandbox: Python, git, package installs). Commands over 300s or background=true run as background jobs.",
+        ToolSpec("run_command", "Run a bash command on the Linux computer (Python, git, package installs). Git clones/fetches are managed so a long operation returns a job id instead of being killed. Use background=true or a timeout over 300s for an immediate background job.",
                  SCHEMAS["run_command"], run_command, timeout=3660.0, kind="exec", describe=lambda a: f"$ {a.get('command', '')}"),
         ToolSpec("list_files", "List a remote workspace directory.", SCHEMAS["list_files"], list_files,
                  timeout=45.0, describe=lambda a: str(a.get("path") or ".")),

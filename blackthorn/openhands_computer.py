@@ -1473,7 +1473,12 @@ class OpenHandsComputer:
         path = (path or "").strip()
         if path.startswith("/"):
             return os.path.normpath(path)
-        return os.path.normpath(os.path.join(self.workspace, path.lstrip("./")))
+        # Remove only a leading ``./`` component.  ``lstrip("./")`` also removed the dot from
+        # hidden files such as ``.blackthorn_jobs`` and ``.env``, redirecting writes to a different
+        # directory and breaking the command job protocol.
+        while path.startswith("./"):
+            path = path[2:]
+        return os.path.normpath(os.path.join(self.workspace, path))
 
     async def _proxy_env(self) -> str:
         """Whatever proxy the privacy layer published, so fetches never bypass it."""
